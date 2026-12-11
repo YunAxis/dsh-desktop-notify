@@ -44,6 +44,7 @@ export type RouteId =
   | 'status'
   | 'firefox-pref'
   | 'startup-report'
+  | 'raise'
   | 'fallback'
 
 /**
@@ -128,6 +129,15 @@ export const ROUTES = [
     id: 'startup-report',
     kind: 'exact',
     path: `${ROUTE_PREFIX}/startup-report`,
+    method: 'POST',
+    auth: 'required',
+    token: false,
+    clientHeader: true,
+  },
+  {
+    id: 'raise',
+    kind: 'exact',
+    path: `${ROUTE_PREFIX}/raise`,
     method: 'POST',
     auth: 'required',
     token: false,

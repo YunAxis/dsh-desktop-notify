@@ -29,6 +29,7 @@ import { type NotificationRegistration, showDelivery } from './notify.ts'
 import { createPageNotifier, type PageNotifier } from './page-notify.ts'
 import { installPermissionPrompt, watchPermission } from './permission-prompt.ts'
 import { createPresence, type Presence } from './presence.ts'
+import { raiseDesktopWindow } from './raise.ts'
 import { postPageReport } from './report.ts'
 import { detectRuntime } from './runtime.ts'
 import { createSessionTracker } from './session-tracker.ts'
@@ -146,6 +147,10 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
 
   const pageNotifier: PageNotifier = createPageNotifier({
     focus: () => {
+      // Electron hides the window on close; a renderer focus call cannot show
+      // it. Ask the host for the shell's own raise entrance before restoring
+      // the browser-level focus.
+      raiseDesktopWindow()
       // Firefox restores the window on the first call more reliably when the
       // notification surface is already closing; the second call asserts the
       // focus after that animation. Both are single-shot, not polling.
@@ -222,6 +227,7 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
       void presentDelivery(runtime, delivery, pageNotifier)
     },
     onNavigate: (command) => {
+      raiseDesktopWindow()
       navigation.dispatch(command.target)
     },
   })

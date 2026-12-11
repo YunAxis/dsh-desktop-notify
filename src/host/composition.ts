@@ -47,6 +47,7 @@ import { createEventsHandler } from './routes/events.ts'
 import { createFirefoxPrefHandler } from './routes/firefox-pref.ts'
 import { type RouteHandlers, registerRoutes } from './routes/index.ts'
 import { createPageReportHandler } from './routes/pages.ts'
+import { createRaiseHandler } from './routes/raise.ts'
 import { createStartupReportHandler } from './routes/startup-report.ts'
 import { createStatusHandler } from './routes/status.ts'
 import { createSwHandler } from './routes/sw.ts'
@@ -303,6 +304,7 @@ export async function compose(ctx: HostContext, config: PluginConfig): Promise<C
   const clickLimiter = createRateLimiter({ windowMs: 60_000, limit: 30 })
   const activateLimiter = createRateLimiter({ windowMs: 60_000, limit: 30 })
   const firefoxLimiter = createRateLimiter({ windowMs: 60_000, limit: 12 })
+  const raiseLimiter = createRateLimiter({ windowMs: 60_000, limit: 30 })
 
   const snapshot = (): StatusSnapshot => {
     const pages = registry.snapshot()
@@ -341,6 +343,7 @@ export async function compose(ctx: HostContext, config: PluginConfig): Promise<C
       now,
     }),
     'startup-report': createStartupReportHandler(startupReporter),
+    raise: createRaiseHandler({ launcher, runtime, limiter: raiseLimiter, now }),
     sw: createSwHandler(swLoader, logger),
     events: createEventsHandler(registry, hub, {
       onAttached: () => startupReporter.pageAttached(),
