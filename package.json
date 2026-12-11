@@ -41,7 +41,7 @@
   },
   "engines": {
     "node": ">=24.9.0",
-    "dsh": ">=0.2.2-rc.1 <=0.2.3"
+    "dsh": ">=0.2.2-rc.2 <=0.2.3"
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.10",

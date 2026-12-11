@@ -11,10 +11,11 @@ import { createAckHandler } from '../../src/host/routes/ack.ts'
 import { createEventsHandler } from '../../src/host/routes/events.ts'
 import { type RouteHandlers, registerRoutes } from '../../src/host/routes/index.ts'
 import { createPageReportHandler } from '../../src/host/routes/pages.ts'
+import { createRaiseHandler } from '../../src/host/routes/raise.ts'
 import { createStatusHandler } from '../../src/host/routes/status.ts'
 import { createSwHandler } from '../../src/host/routes/sw.ts'
 import { SseHub } from '../../src/host/sse-channel.ts'
-import type { StatusSnapshot } from '../../src/shared/contract.ts'
+import { ROUTE_PREFIX, ROUTES, type StatusSnapshot } from '../../src/shared/contract.ts'
 import { asPageId } from '../../src/shared/ids.ts'
 import { PLUGIN_VERSION } from '../../src/shared/version.ts'
 
@@ -27,6 +28,7 @@ const silentLogger: LoggerLike = {
 
 interface World {
   readonly base: string
+  readonly webServer: FakeWebServer
   readonly registry: PageRegistry
   readonly hub: SseHub
   readonly onAck: ReturnType<typeof vi.fn>
@@ -46,6 +48,11 @@ class FakeWebServer {
 
   getOrigin(): string {
     return this.origin
+  }
+
+  /** Every registration, in registration order. */
+  get registrations(): readonly WebRouteLike[] {
+    return this.routes
   }
 
   match(pathname: string): WebRouteLike | undefined {
@@ -114,6 +121,12 @@ async function createWorld(): Promise<World> {
       logger: silentLogger,
       onAck,
     }),
+    raise: createRaiseHandler({
+      launcher: { open: async () => ({ ok: true }) },
+      runtime: () => 'desktop',
+      limiter: createRateLimiter({ windowMs: 60_000, limit: 30 }),
+      now: () => now,
+    }),
   }
 
   const ctx: HostContext = {
@@ -167,6 +180,7 @@ async function createWorld(): Promise<World> {
 
   return {
     base: webServer.origin,
+    webServer,
     registry,
     hub,
     onAck,
@@ -278,6 +292,46 @@ describe('route admission', () => {
     const response = await fetch(`${w.base}/dnotify/status`, { method: 'POST', headers: owner })
     expect(response.status).toBe(405)
     expect(response.headers.get('allow')).toBe('GET')
+  })
+})
+
+describe('route table admission policy', () => {
+  it('registers every measured route with the policy the contract declares', async () => {
+    const w = await world()
+    for (const route of w.webServer.registrations) {
+      if (route.kind !== 'exact') continue
+      const spec = ROUTES.find(
+        (candidate) => candidate.kind === 'exact' && candidate.path === route.path,
+      )
+      expect(spec, route.path).toBeDefined()
+      expect(route.auth, route.path).toBe(spec?.auth)
+    }
+    const fallback = w.webServer.registrations.find(
+      (route) => route.kind === 'prefix' && route.path === ROUTE_PREFIX,
+    )
+    expect(fallback?.auth).toBe('deny')
+  })
+
+  it('keeps anonymous admission for the worker and the two token entrances only', () => {
+    expect(ROUTES.filter((route) => route.auth === 'anonymous').map((route) => route.id)).toEqual([
+      'sw',
+      'click',
+      'activate',
+    ])
+    expect(ROUTES.filter((route) => route.auth === 'required').map((route) => route.id)).toEqual([
+      'events',
+      'pages-report',
+      'ack',
+      'status',
+      'firefox-pref',
+      'startup-report',
+      'raise',
+    ])
+  })
+
+  it('denies an unknown path even without a credential', async () => {
+    const w = await world()
+    expect((await fetch(`${w.base}/dnotify/unknown`)).status).toBe(403)
   })
 })
 

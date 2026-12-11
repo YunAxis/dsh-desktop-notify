@@ -11,6 +11,7 @@
  */
 
 import type { SelfCheckItem, SelfCheckSnapshot } from '../shared/contract.ts'
+import { isSupportedDshVersion } from './compat.ts'
 
 /** Facts the checks read. */
 export interface SelfCheckInput {
@@ -33,7 +34,11 @@ export function buildSelfCheck(input: SelfCheckInput): SelfCheckSnapshot {
     { name: 'version', ok: input.version.length > 0, detail: input.version },
     {
       name: 'dsh-version',
-      ok: input.dshVersion !== 'unknown',
+      // DSH does not expose its version on every host, so an unknown value is
+      // only a missing fact. A known version outside the range is a real
+      // failure: 0.2.2-rc.1 has no route-level auth, and the data routes would
+      // be anonymous there.
+      ok: input.dshVersion === 'unknown' || isSupportedDshVersion(input.dshVersion),
       detail: input.dshVersion,
     },
     {
@@ -62,8 +67,10 @@ export function buildSelfCheck(input: SelfCheckInput): SelfCheckSnapshot {
       ...(input.entryUrl ? {} : { detail: 'not-captured' }),
     },
   ]
+  const knownUnsupported =
+    input.dshVersion !== 'unknown' && !isSupportedDshVersion(input.dshVersion)
   return {
-    ok: checks.every((check) => !CRITICAL.has(check.name) || check.ok),
+    ok: !knownUnsupported && checks.every((check) => !CRITICAL.has(check.name) || check.ok),
     checks,
   }
 }
