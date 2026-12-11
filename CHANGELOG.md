@@ -6,6 +6,23 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 ## [Unreleased]
 
+### Added
+
+- Desktop page-level notification clicks now ask the host to show the Electron window through `POST /dnotify/raise` before selecting the session. Electron hides the window on close, so the renderer's `window.focus()` alone left the click invisible; the new owner-only route opens the fixed `dsh://open` entrance and is a no-op on web.
+
+### Changed
+
+- The declared DSH lower bound is now `0.2.2-rc.2`. DSH 0.2.2-rc.1 has no route-level `auth` parameter, so the data routes would be anonymous there; rc.2 is the first release whose `webserver/authorize` admission protects them. `connection.requestRejection`, cited by the listing note, was removed in rc.2.
+
+### Fixed
+
+- A known DSH version outside the supported range now fails the startup self-check instead of being reported as healthy; an unknown version remains a non-critical missing fact because not every DSH host exposes it.
+- Edge and other Chromium browsers reached over a LAN `http://` address report notification permission as denied and never show a prompt; the plugin now detects the non-secure context, labels it separately, and explains HTTPS, `localhost`, SSH tunnel, or reverse proxy instead of telling the user to change site permissions.
+
+### Known limitations
+
+- A desktop native Toast can only raise the shell; it cannot select a session. Windows 11 may not deliver `dsh://open` from an unpackaged Toast, so that click can still be a no-op. Page-level clicks on a live page are the supported path.
+
 ## [3.0.0-rc.5] - 2026-12-09
 
 ### Changed
