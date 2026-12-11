@@ -163,6 +163,56 @@ function collect(root: unknown, predicate: (element: HostElement) => boolean): H
   return found
 }
 
+function childText(element: HostElement): string {
+  return element.children.filter((child): child is string => typeof child === 'string').join('')
+}
+
+function buttonLabels(tree: unknown): string[] {
+  return collect(tree, (element) => element.type === 'button').map(childText)
+}
+
+function statusTexts(tree: unknown): string[] {
+  return collect(tree, (element) => element.props.className === 'ddn-status__text').map(childText)
+}
+
+function hintTexts(tree: unknown): string[] {
+  return collect(tree, (element) => element.props.className === 'ddn-row__hint').map(childText)
+}
+
+/** 渲染一份空配置，只为查看权限行与浏览器通道提示。 */
+function renderPermissionSettings(options: {
+  readonly isSecureContext: boolean
+  readonly permission: 'granted' | 'denied' | 'default' | null
+}): unknown {
+  vi.stubGlobal('window', {
+    isSecureContext: options.isSecureContext,
+    addEventListener: vi.fn(),
+    removeEventListener: vi.fn(),
+  })
+  vi.stubGlobal('document', {
+    addEventListener: vi.fn(),
+    removeEventListener: vi.fn(),
+    getElementById: () => null,
+  })
+  if (options.permission === null) {
+    vi.stubGlobal('Notification', undefined)
+  } else {
+    vi.stubGlobal('Notification', { permission: options.permission })
+  }
+  const test = fakeContext({ status: 'ready', revision: 1, writable: true, value: {} })
+  const react = createMiniReact()
+  registerSettingsUi(test.ctx, { react })
+  return renderRegistered(test.ctx, react).tree
+}
+
+function permissionStatus(tree: unknown): HostElement | undefined {
+  return collect(
+    tree,
+    (element) =>
+      element.props.className === 'ddn-status' && typeof element.props.title === 'string',
+  )[0]
+}
+
 function fakeContext(snapshot: ConfigFormSnapshotLike): {
   readonly ctx: ClientContext
   readonly set: ReturnType<typeof vi.fn>
@@ -363,6 +413,60 @@ describe('settings form rendering', () => {
       value: { ...base, browser: true },
     })
     expect(browserSwitch()?.props['aria-checked']).toBe('true')
+  })
+
+  it('explains an insecure context instead of offering a permission request', () => {
+    // 浏览器在该环境通常把权限报告为 denied；不能据此提示用户去改站点权限。
+    const tree = renderPermissionSettings({ isSecureContext: false, permission: 'denied' })
+
+    expect(buttonLabels(tree)).not.toContain('申请')
+    expect(statusTexts(tree)).toContain('不安全上下文')
+    expect(statusTexts(tree)).not.toContain('已被拒绝')
+    expect(statusTexts(tree)).toContain('当前页面不是安全上下文，浏览器通知不可用')
+
+    const status = permissionStatus(tree)
+    expect(status).toBeDefined()
+    expect(status?.props.title).toContain('HTTPS')
+    expect(status?.props.title).toContain('localhost')
+    const dot =
+      status === undefined
+        ? undefined
+        : collect(status, (element) => element.props.className === 'ddn-status__dot')[0]
+    expect(dot?.props['data-tone']).toBe('warn')
+
+    const hints = hintTexts(tree)
+    expect(hints.some((hint) => hint.includes('SSH'))).toBe(true)
+    expect(hints.some((hint) => hint.includes('反向代理'))).toBe(true)
+    expect(hints.some((hint) => hint.includes('站点权限'))).toBe(true)
+  })
+
+  it('keeps the site-permission instruction for a denied permission', () => {
+    const tree = renderPermissionSettings({ isSecureContext: true, permission: 'denied' })
+
+    expect(buttonLabels(tree)).not.toContain('申请')
+    expect(statusTexts(tree)).toContain('已被拒绝')
+    expect(statusTexts(tree)).not.toContain('不安全上下文')
+    expect(statusTexts(tree)).toContain('通知权限已被拒绝，浏览器通知不可用')
+    expect(permissionStatus(tree)?.props.title).toContain('站点权限')
+    expect(hintTexts(tree)).toEqual([])
+  })
+
+  it('distinguishes an unsupported browser from an insecure context', () => {
+    const tree = renderPermissionSettings({ isSecureContext: true, permission: null })
+
+    expect(buttonLabels(tree)).not.toContain('申请')
+    expect(statusTexts(tree)).toContain('不支持')
+    expect(statusTexts(tree)).not.toContain('不安全上下文')
+    expect(statusTexts(tree)).toContain('当前浏览器不支持通知')
+    expect(permissionStatus(tree)?.props.title).toBe('当前浏览器不支持通知')
+  })
+
+  it('offers the request action while the permission is pending', () => {
+    const tree = renderPermissionSettings({ isSecureContext: true, permission: 'default' })
+
+    expect(buttonLabels(tree)).toContain('申请')
+    expect(statusTexts(tree)).toContain('未授权')
+    expect(statusTexts(tree)).toContain('通知权限尚未申请，浏览器通知不可用')
   })
 })
 
