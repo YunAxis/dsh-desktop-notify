@@ -13,6 +13,7 @@
 import { CLIENT_HEADER, CLIENT_HEADER_VALUE } from '../shared/contract.ts'
 
 const MARKET_SUMMARY = '/dsh-market/api/v1/updates/summary'
+const MARKET_NOTIFICATIONS = '/dsh-market/update-notifications'
 const STARTUP_REPORT = '/dnotify/startup-report'
 
 /**
@@ -30,14 +31,46 @@ const RETRY_DELAY_MS = 300
 /** POST timeout; the host route answers with a fixed small body. */
 const REPORT_TIMEOUT_MS = 3_000
 
+/** How long the optional never-remind snapshot may take. */
+const NOTIFICATION_STATE_TIMEOUT_MS = 1_500
+
 function delay(ms: number): Promise<void> {
   return new Promise<void>((resolve) => {
     setTimeout(resolve, ms)
   })
 }
 
+/**
+ * Names the market will not remind about.
+ *
+ * The public v1 summary deliberately counts every available update; the
+ * per-profile "never remind" list is only visible through the market's own
+ * notification snapshot. Read it best-effort so the brief does not announce an
+ * update the user muted. An absent, malformed, or slow snapshot leaves the
+ * public count untouched.
+ */
+async function readQuietUpdates(timeoutMs: number): Promise<ReadonlySet<string>> {
+  try {
+    const response = await fetch(MARKET_NOTIFICATIONS, {
+      credentials: 'same-origin',
+      cache: 'no-store',
+      signal: AbortSignal.timeout(timeoutMs),
+    })
+    if (!response.ok) return new Set()
+    const value: unknown = await response.json()
+    if (typeof value !== 'object' || value === null) return new Set()
+    const exempt = (value as { updateExempt?: unknown }).updateExempt
+    if (!Array.isArray(exempt)) return new Set()
+    const names = exempt.filter((name): name is string => typeof name === 'string')
+    return new Set(names)
+  } catch {
+    return new Set()
+  }
+}
+
 /** One attempt; `null` when the market cannot answer within the budget. */
 async function readMarket(timeoutMs: number): Promise<number | null> {
+  const startedAt = Date.now()
   try {
     const response = await fetch(MARKET_SUMMARY, {
       credentials: 'same-origin',
@@ -47,8 +80,23 @@ async function readMarket(timeoutMs: number): Promise<number | null> {
     if (!response.ok) return null
     const value: unknown = await response.json()
     if (typeof value !== 'object' || value === null) return null
-    const count = (value as { updatable?: unknown }).updatable
-    return typeof count === 'number' && Number.isSafeInteger(count) && count >= 0 ? count : null
+    const summary = value as { updatable?: unknown; packages?: unknown }
+    const count = summary.updatable
+    if (typeof count !== 'number' || !Number.isSafeInteger(count) || count < 0) return null
+    if (count === 0 || !Array.isArray(summary.packages) || summary.packages.length === 0) {
+      return count
+    }
+    const remaining = timeoutMs - (Date.now() - startedAt)
+    if (remaining < 100) return count
+    const quiet = await readQuietUpdates(
+      Math.min(NOTIFICATION_STATE_TIMEOUT_MS, Math.floor(remaining)),
+    )
+    if (quiet.size === 0) return count
+    return summary.packages.reduce((total, row) => {
+      if (typeof row !== 'object' || row === null) return total
+      const name = (row as { name?: unknown }).name
+      return typeof name === 'string' && quiet.has(name) ? total : total + 1
+    }, 0)
   } catch {
     return null
   }
