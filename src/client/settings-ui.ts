@@ -122,9 +122,11 @@ function permissionText(state: PermissionState): string {
     case 'granted':
       return '已开启'
     case 'denied':
-      return '浏览器已拒绝；请在站点权限中允许'
+      return '浏览器已拒绝通知权限；请在站点权限中允许'
     case 'default':
-      return '尚未申请'
+      return '尚未申请通知权限'
+    case 'insecure':
+      return '当前页面不是安全上下文；通知权限只在 HTTPS 或 localhost 下开放，修改站点权限不会生效'
     case 'unsupported':
       return '当前浏览器不支持通知'
   }
@@ -135,17 +137,41 @@ function permissionLabel(state: PermissionState): string {
     case 'granted':
       return '已授权'
     case 'denied':
+      return '已被拒绝'
     case 'default':
       return '未授权'
+    case 'insecure':
+      return '不安全上下文'
     case 'unsupported':
       return '不支持'
   }
 }
 
 function permissionTone(state: PermissionState): 'ok' | 'warn' | 'error' {
-  if (state === 'granted') return 'ok'
-  if (state === 'default') return 'warn'
-  return 'error'
+  switch (state) {
+    case 'granted':
+      return 'ok'
+    case 'default':
+    case 'insecure':
+      return 'warn'
+    case 'denied':
+    case 'unsupported':
+      return 'error'
+  }
+}
+
+/** 浏览器通知因权限不可用时给出的原因；区分用户/策略拒绝、非安全上下文与不支持的浏览器。 */
+function permissionBlockedText(state: Exclude<PermissionState, 'granted'>): string {
+  switch (state) {
+    case 'denied':
+      return '通知权限已被拒绝，浏览器通知不可用'
+    case 'default':
+      return '通知权限尚未申请，浏览器通知不可用'
+    case 'insecure':
+      return '当前页面不是安全上下文，浏览器通知不可用'
+    case 'unsupported':
+      return '当前浏览器不支持通知'
+  }
 }
 
 function normalizedTypes(value: Readonly<Record<string, unknown>>): readonly KindSetting[] {
@@ -665,17 +691,18 @@ export function registerSettingsUi(ctx: ClientContext, options: SettingsUiOption
         : browserOn || nativeOn
           ? 'warn'
           : 'error'
-    const channelLabel = browserBlocked
-      ? permission !== 'granted'
-        ? '权限不足，禁用浏览器通知'
-        : 'Firefox 兼容性未完成，禁用浏览器通知'
-      : browserOn && nativeOn
-        ? '双通知管线运行正常'
-        : browserOn
-          ? '仅浏览器通知，网页关闭后无通知'
-          : nativeOn
-            ? '仅原生通知无精确跳转'
-            : '通知通道已全部关闭'
+    const channelLabel =
+      permission !== 'granted'
+        ? permissionBlockedText(permission)
+        : firefoxGate
+          ? 'Firefox 兼容性未完成，禁用浏览器通知'
+          : browserOn && nativeOn
+            ? '双通知管线运行正常'
+            : browserOn
+              ? '仅浏览器通知，网页关闭后无通知'
+              : nativeOn
+                ? '仅原生通知无精确跳转'
+                : '通知通道已全部关闭'
 
     const write = (
       field: string,
@@ -863,6 +890,11 @@ export function registerSettingsUi(ctx: ClientContext, options: SettingsUiOption
         React.createElement(Row, {
           label: '浏览器通知权限',
           disabled: false,
+          ...(permission === 'insecure'
+            ? {
+                hint: '改用 HTTPS 访问，或通过 SSH 隧道、反向代理映射到本机回环地址；修改站点权限不会生效。',
+              }
+            : {}),
           right: React.createElement(
             'div',
             { className: 'ddn-status', title: permissionText(permission) },

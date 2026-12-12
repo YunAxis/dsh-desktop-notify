@@ -153,6 +153,7 @@ describe('plugin load', () => {
       '/dnotify/events',
       '/dnotify/firefox-pref',
       '/dnotify/pages/report',
+      '/dnotify/raise',
       '/dnotify/startup-report',
       '/dnotify/status',
       '/dnotify/sw.js',

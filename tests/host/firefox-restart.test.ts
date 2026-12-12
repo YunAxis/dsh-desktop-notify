@@ -68,9 +68,9 @@ describe('restartFirefox', () => {
   })
 
   it('passes profile and reopen URL as separate argv entries', () => {
-    expect(firefoxLaunchArgs('C:\\Users\\A B\\profile', 'https://example.test/?a=1')).toEqual([
+    expect(firefoxLaunchArgs('C:\\profiles\\A B\\profile', 'https://example.test/?a=1')).toEqual([
       '-profile',
-      'C:\\Users\\A B\\profile',
+      'C:\\profiles\\A B\\profile',
       '-new-tab',
       'https://example.test/?a=1',
     ])

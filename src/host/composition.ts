@@ -38,7 +38,12 @@ import { selectBackend } from './native/select.ts'
 import { createNativeActivation } from './native-activation.ts'
 import { createNotifier, type Notifier } from './notifier.ts'
 import { PageRegistry } from './page-registry.ts'
-import { notificationIconPath, packageRootFrom, serviceWorkerPath } from './paths.ts'
+import {
+  notificationIconPath,
+  packageRootFrom,
+  raiseWindowScriptPath,
+  serviceWorkerPath,
+} from './paths.ts'
 import { createRateLimiter } from './rate-limit.ts'
 import { createAckHandler } from './routes/ack.ts'
 import { createActivateHandler } from './routes/activate.ts'
@@ -47,6 +52,7 @@ import { createEventsHandler } from './routes/events.ts'
 import { createFirefoxPrefHandler } from './routes/firefox-pref.ts'
 import { type RouteHandlers, registerRoutes } from './routes/index.ts'
 import { createPageReportHandler } from './routes/pages.ts'
+import { createRaiseHandler } from './routes/raise.ts'
 import { createStartupReportHandler } from './routes/startup-report.ts'
 import { createStatusHandler } from './routes/status.ts'
 import { createSwHandler } from './routes/sw.ts'
@@ -57,6 +63,7 @@ import { SseHub } from './sse-channel.ts'
 import { createStartupReporter } from './startup.ts'
 import { createSwAssetLoader } from './sw-asset.ts'
 import { createTokenService, loadOrCreateSecret, type TokenService, tokenKeyPath } from './token.ts'
+import { createWindowRaiser } from './window-raise.ts'
 
 /** The wired plugin. */
 export interface Composition {
@@ -301,6 +308,12 @@ export async function compose(ctx: HostContext, config: PluginConfig): Promise<C
   const clickLimiter = createRateLimiter({ windowMs: 60_000, limit: 30 })
   const activateLimiter = createRateLimiter({ windowMs: 60_000, limit: 30 })
   const firefoxLimiter = createRateLimiter({ windowMs: 60_000, limit: 12 })
+  const raiseLimiter = createRateLimiter({ windowMs: 60_000, limit: 30 })
+  const windowRaiser = createWindowRaiser({
+    platform: process.platform,
+    launcher,
+    scriptPath: raiseWindowScriptPath(root),
+  })
 
   const snapshot = (): StatusSnapshot => {
     const pages = registry.snapshot()
@@ -346,6 +359,12 @@ export async function compose(ctx: HostContext, config: PluginConfig): Promise<C
       now,
     }),
     'startup-report': createStartupReportHandler(startupReporter),
+    raise: createRaiseHandler({
+      raiseWindow: () => windowRaiser.raise(),
+      runtime,
+      limiter: raiseLimiter,
+      now,
+    }),
     'uninstall-windows': createUninstallWindowsHandler({
       unregister: async () => (await backend?.unregister?.()) === true,
     }),

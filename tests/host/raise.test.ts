@@ -1,0 +1,107 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 苏拾柒 and 沐云Mvyvn
+
+import { describe, expect, it, vi } from 'vitest'
+import { createRateLimiter } from '../../src/host/rate-limit.ts'
+import { createRaiseHandler } from '../../src/host/routes/raise.ts'
+import type { Runtime } from '../../src/shared/contract.ts'
+import { FakeResponse, fakeRequest } from './fake-http.ts'
+
+const NOW = 1_767_225_600_000
+const owner = { id: 'peer-1', principal: { kind: 'owner' } } as const
+
+function setup(runtime: Runtime = 'desktop', limit = 2) {
+  const raiseWindow = vi.fn(async () => ({ ok: true }))
+  const handler = createRaiseHandler({
+    raiseWindow,
+    runtime: () => runtime,
+    limiter: createRateLimiter({ windowMs: 60_000, limit }),
+    now: () => NOW,
+  })
+  return { raiseWindow, handler }
+}
+
+describe('createRaiseHandler', () => {
+  it('asks the host raise port once', async () => {
+    const test = setup()
+    const response = new FakeResponse()
+    await test.handler(
+      fakeRequest({ url: '/dnotify/raise', method: 'POST' }),
+      response.asResponse(),
+      owner,
+    )
+    expect(response.statusCode).toBe(204)
+    expect(response.headers.get('cache-control')).toBe('no-store')
+    expect(test.raiseWindow).toHaveBeenCalledTimes(1)
+  })
+
+  it('is a no-op on the web runtime', async () => {
+    const test = setup('web')
+    const response = new FakeResponse()
+    await test.handler(
+      fakeRequest({ url: '/dnotify/raise', method: 'POST' }),
+      response.asResponse(),
+      owner,
+    )
+    expect(response.statusCode).toBe(204)
+    expect(test.raiseWindow).not.toHaveBeenCalled()
+  })
+
+  it('refuses a non-owner peer', async () => {
+    const test = setup()
+    const response = new FakeResponse()
+    await test.handler(
+      fakeRequest({ url: '/dnotify/raise', method: 'POST' }),
+      response.asResponse(),
+      { id: 'peer-2', principal: { kind: 'remote' } },
+    )
+    expect(response.statusCode).toBe(403)
+    expect(response.body).toContain('/forbidden')
+    expect(test.raiseWindow).not.toHaveBeenCalled()
+  })
+
+  it('refuses a request that did not arrive over loopback', async () => {
+    const test = setup()
+    const response = new FakeResponse()
+    await test.handler(
+      fakeRequest({ url: '/dnotify/raise', method: 'POST', remoteAddress: '10.0.0.5' }),
+      response.asResponse(),
+      owner,
+    )
+    expect(response.statusCode).toBe(403)
+    expect(test.raiseWindow).not.toHaveBeenCalled()
+  })
+
+  it('reports a failed launcher without exposing details', async () => {
+    const test = setup()
+    vi.mocked(test.raiseWindow).mockResolvedValue({ ok: false })
+    const response = new FakeResponse()
+    await test.handler(
+      fakeRequest({ url: '/dnotify/raise', method: 'POST' }),
+      response.asResponse(),
+      owner,
+    )
+    expect(response.statusCode).toBe(503)
+    expect(response.body).toContain('/server-busy')
+    expect(response.body).not.toContain('spawn-failed')
+  })
+
+  it('rate limits repeated requests', async () => {
+    const test = setup('desktop', 1)
+    const first = new FakeResponse()
+    await test.handler(
+      fakeRequest({ url: '/dnotify/raise', method: 'POST' }),
+      first.asResponse(),
+      owner,
+    )
+    expect(first.statusCode).toBe(204)
+    const second = new FakeResponse()
+    await test.handler(
+      fakeRequest({ url: '/dnotify/raise', method: 'POST' }),
+      second.asResponse(),
+      owner,
+    )
+    expect(second.statusCode).toBe(429)
+    expect(second.headers.get('retry-after')).toBe('60')
+  })
+})

@@ -7,13 +7,22 @@ import { SUPPORTED_DSH_RANGE } from '../src/shared/version.ts'
 
 describe('DSH compatibility range', () => {
   it('accepts the supported prerelease line and 0.2.3', () => {
-    for (const version of ['0.2.2-rc.1', '0.2.2-rc.5', '0.2.2', '0.2.3']) {
+    for (const version of ['0.2.2-rc.2', '0.2.2-rc.5', '0.2.2', '0.2.3']) {
       expect(isSupportedDshVersion(version), version).toBe(true)
     }
   })
 
   it('rejects versions outside the window', () => {
-    for (const version of ['0.2.1', '0.2.4', '0.3.0', '1.0.0', '0.2.3-rc.1', 'not-a-version', '']) {
+    for (const version of [
+      '0.2.2-rc.1',
+      '0.2.1',
+      '0.2.4',
+      '0.3.0',
+      '1.0.0',
+      '0.2.3-rc.1',
+      'not-a-version',
+      '',
+    ]) {
       expect(isSupportedDshVersion(version), version).toBe(false)
     }
   })

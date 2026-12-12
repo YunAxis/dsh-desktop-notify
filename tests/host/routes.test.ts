@@ -11,13 +11,15 @@ import { createAckHandler } from '../../src/host/routes/ack.ts'
 import { createEventsHandler } from '../../src/host/routes/events.ts'
 import { type RouteHandlers, registerRoutes } from '../../src/host/routes/index.ts'
 import { createPageReportHandler } from '../../src/host/routes/pages.ts'
+import { createRaiseHandler } from '../../src/host/routes/raise.ts'
 import { createStatusHandler } from '../../src/host/routes/status.ts'
 import { createSwHandler } from '../../src/host/routes/sw.ts'
 import { createUninstallWindowsHandler } from '../../src/host/routes/uninstall.ts'
 import { SseHub } from '../../src/host/sse-channel.ts'
-import type { StatusSnapshot } from '../../src/shared/contract.ts'
+import { ROUTE_PREFIX, ROUTES, type StatusSnapshot } from '../../src/shared/contract.ts'
 import { asPageId } from '../../src/shared/ids.ts'
 import { PLUGIN_VERSION } from '../../src/shared/version.ts'
+import { FakeResponse, fakeRequest } from './fake-http.ts'
 
 const silentLogger: LoggerLike = {
   debug: () => undefined,
@@ -28,6 +30,7 @@ const silentLogger: LoggerLike = {
 
 interface World {
   readonly base: string
+  readonly webServer: FakeWebServer
   readonly registry: PageRegistry
   readonly hub: SseHub
   readonly onAck: ReturnType<typeof vi.fn>
@@ -47,6 +50,11 @@ class FakeWebServer {
 
   getOrigin(): string {
     return this.origin
+  }
+
+  /** Every registration, in registration order. */
+  get registrations(): readonly WebRouteLike[] {
+    return this.routes
   }
 
   match(pathname: string): WebRouteLike | undefined {
@@ -116,6 +124,12 @@ async function createWorld(): Promise<World> {
       logger: silentLogger,
       onAck,
     }),
+    raise: createRaiseHandler({
+      raiseWindow: async () => ({ ok: true }),
+      runtime: () => 'desktop',
+      limiter: createRateLimiter({ windowMs: 60_000, limit: 30 }),
+      now: () => now,
+    }),
     'uninstall-windows': createUninstallWindowsHandler({ unregister: async () => true }),
   }
 
@@ -170,6 +184,7 @@ async function createWorld(): Promise<World> {
 
   return {
     base: webServer.origin,
+    webServer,
     registry,
     hub,
     onAck,
@@ -276,6 +291,33 @@ describe('route admission', () => {
     expect(body.type).toContain('/origin-mismatch')
   })
 
+  it('requires an owner and the client header to raise the window', async () => {
+    const w = await world()
+    expect((await fetch(`${w.base}/dnotify/raise`, { method: 'POST' })).status).toBe(401)
+    expect(
+      (await fetch(`${w.base}/dnotify/raise`, { method: 'POST', headers: owner })).status,
+    ).toBe(403)
+    expect(
+      (await fetch(`${w.base}/dnotify/raise`, { method: 'POST', headers: ownerClient })).status,
+    ).toBe(204)
+    expect(
+      (
+        await fetch(`${w.base}/dnotify/raise`, {
+          method: 'POST',
+          headers: { ...ownerClient, origin: 'http://evil.example' },
+        })
+      ).status,
+    ).toBe(403)
+    expect(
+      (
+        await fetch(`${w.base}/dnotify/raise`, {
+          method: 'POST',
+          headers: { cookie: 'dsh-test=1; role=remote', 'x-ddn-client': '1' },
+        })
+      ).status,
+    ).toBe(403)
+  })
+
   it('returns 405 for the wrong method on a known route', async () => {
     const w = await world()
     const response = await fetch(`${w.base}/dnotify/status`, { method: 'POST', headers: owner })
@@ -298,6 +340,57 @@ describe('route admission', () => {
     })
     expect(confirmed.status).toBe(200)
     expect(await confirmed.json()).toEqual({ removed: true })
+  })
+})
+
+describe('route table admission policy', () => {
+  it('refuses a required route that reached the guard without a Peer', async () => {
+    const w = await world()
+    const route = w.webServer.match('/dnotify/status')
+    expect(route).toBeDefined()
+    const response = new FakeResponse()
+    await route?.handler(fakeRequest({ url: '/dnotify/status' }), response.asResponse(), undefined)
+    expect(response.statusCode).toBe(403)
+    expect(response.body).toContain('需要已认证的 DSH 会话')
+  })
+
+  it('registers every measured route with the policy the contract declares', async () => {
+    const w = await world()
+    for (const route of w.webServer.registrations) {
+      if (route.kind !== 'exact') continue
+      const spec = ROUTES.find(
+        (candidate) => candidate.kind === 'exact' && candidate.path === route.path,
+      )
+      expect(spec, route.path).toBeDefined()
+      expect(route.auth, route.path).toBe(spec?.auth)
+    }
+    const fallback = w.webServer.registrations.find(
+      (route) => route.kind === 'prefix' && route.path === ROUTE_PREFIX,
+    )
+    expect(fallback?.auth).toBe('deny')
+  })
+
+  it('keeps anonymous admission for the worker and the two token entrances only', () => {
+    expect(ROUTES.filter((route) => route.auth === 'anonymous').map((route) => route.id)).toEqual([
+      'sw',
+      'click',
+      'activate',
+    ])
+    expect(ROUTES.filter((route) => route.auth === 'required').map((route) => route.id)).toEqual([
+      'events',
+      'pages-report',
+      'ack',
+      'status',
+      'firefox-pref',
+      'startup-report',
+      'raise',
+      'uninstall-windows',
+    ])
+  })
+
+  it('denies an unknown path even without a credential', async () => {
+    const w = await world()
+    expect((await fetch(`${w.base}/dnotify/unknown`)).status).toBe(403)
   })
 })
 

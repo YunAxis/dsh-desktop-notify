@@ -8,8 +8,8 @@ const good: SelfCheckInput = {
   version: '3.0.0-rc.5',
   dshVersion: '0.2.2-rc.5',
   tokenDegraded: false,
-  routeCount: 9,
-  expectedRoutes: 9,
+  routeCount: 10,
+  expectedRoutes: 10,
   swAsset: true,
   nativeBackend: 'win32-toast',
   nativeAvailable: true,
@@ -34,7 +34,7 @@ describe('buildSelfCheck', () => {
   it('fails on a degraded key or a missing worker', () => {
     expect(buildSelfCheck({ ...good, tokenDegraded: true }).ok).toBe(false)
     expect(buildSelfCheck({ ...good, swAsset: false }).ok).toBe(false)
-    expect(buildSelfCheck({ ...good, routeCount: 8 }).ok).toBe(false)
+    expect(buildSelfCheck({ ...good, routeCount: 9 }).ok).toBe(false)
   })
 
   it('reports optional capability gaps without failing the whole check', () => {
@@ -48,5 +48,11 @@ describe('buildSelfCheck', () => {
     expect(result.ok).toBe(true)
     expect(result.checks.find((check) => check.name === 'native')?.ok).toBe(false)
     expect(result.checks.find((check) => check.name === 'entry-url')?.ok).toBe(false)
+  })
+
+  it('fails a known DSH version without route-level auth', () => {
+    const result = buildSelfCheck({ ...good, dshVersion: '0.2.2-rc.1' })
+    expect(result.ok).toBe(false)
+    expect(result.checks.find((check) => check.name === 'dsh-version')?.ok).toBe(false)
   })
 })

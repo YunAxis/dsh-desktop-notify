@@ -18,8 +18,13 @@
 import type { ClientContext } from './dsh-ctx.ts'
 import { ensureStyles } from './styles.ts'
 
-/** What the browser currently allows. */
-export type PermissionState = 'granted' | 'denied' | 'default' | 'unsupported'
+/**
+ * 浏览器当前的通知许可状态。
+ *
+ * `insecure` 表示页面不在安全上下文中：通知权限在该环境不开放，申请不会
+ * 弹出提示，站点权限中的允许也不会生效。
+ */
+export type PermissionState = 'granted' | 'denied' | 'default' | 'insecure' | 'unsupported'
 
 /** Options for the prompt; tests may replace the request function. */
 export interface PermissionPromptOptions {
@@ -28,8 +33,21 @@ export interface PermissionPromptOptions {
 
 const PROMPT_ATTRIBUTE = 'data-ddn-permission-prompt'
 
-/** Read the browser's current permission without touching storage. */
+/**
+ * 页面是否不在安全上下文中。
+ *
+ * 通知 API 只在安全上下文开放：HTTPS、localhost 与回环地址满足条件，局域网
+ * HTTP 地址不满足。浏览器在该环境可能仍暴露 Notification 却把 permission
+ * 固定为 `denied`，也可能完全不暴露该接口；这两种表现都要归为 `insecure`，
+ * 不能当作普通的用户拒绝或浏览器不支持处理。
+ */
+function isInsecureContext(): boolean {
+  return typeof window !== 'undefined' && window.isSecureContext === false
+}
+
+/** 读取浏览器当前的通知许可；不读写页面存储。 */
 export function readPermissionState(): PermissionState {
+  if (isInsecureContext()) return 'insecure'
   if (typeof Notification === 'undefined') return 'unsupported'
   switch (Notification.permission) {
     case 'granted':
@@ -47,8 +65,9 @@ function normalizePermission(value: string): PermissionState {
   return 'default'
 }
 
-/** Ask the browser for notification permission. */
+/** 向浏览器申请通知权限；不安全上下文直接返回该状态，不触发无意义的申请。 */
 export async function requestNotificationPermission(): Promise<PermissionState> {
+  if (isInsecureContext()) return 'insecure'
   if (typeof Notification === 'undefined') return 'unsupported'
   try {
     return normalizePermission(await Notification.requestPermission())
@@ -139,6 +158,15 @@ function copyFor(state: PermissionState): {
   readonly accept: string
   readonly cancel: string
 } {
+  if (state === 'insecure') {
+    return {
+      title: '当前页面不是安全上下文',
+      detail:
+        '浏览器只允许 HTTPS 或 localhost 等本机回环地址的页面申请通知权限。请改用 HTTPS 访问，或通过 SSH 隧道、反向代理把页面映射到本机回环地址；在站点权限中允许通知不会生效。',
+      accept: '知道了',
+      cancel: '关闭',
+    }
+  }
   if (state === 'denied') {
     return {
       title: '通知已被浏览器拒绝',
@@ -254,7 +282,8 @@ export function installPermissionPrompt(
     accept.className = 'ddn-btn ddn-btn--primary'
     accept.textContent = copy.accept
     accept.addEventListener('click', () => {
-      if (state === 'denied') {
+      if (state === 'denied' || state === 'insecure') {
+        dismissed = true
         close()
         return
       }

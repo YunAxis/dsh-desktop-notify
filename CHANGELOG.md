@@ -6,6 +6,26 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 ## [Unreleased]
 
+### Added
+
+- Desktop page-level notification clicks now ask the host to show the Electron window through `POST /dnotify/raise` before selecting the session. Electron hides the window on close, so the renderer's `window.focus()` alone left the click invisible; the new owner-only route restores the Electron window and is a no-op on web.
+
+### Changed
+
+- The declared DSH lower bound is now `0.2.2-rc.2`. DSH 0.2.2-rc.1 has no route-level `auth` parameter, so the data routes would be anonymous there; rc.2 is the first release whose `webserver/authorize` admission protects them. `connection.requestRejection`, cited by the listing note, was removed in rc.2.
+
+### Fixed
+
+- A known DSH version outside the supported range now fails the startup self-check instead of being reported as healthy; an unknown version remains a non-critical missing fact because not every DSH host exposes it.
+- Edge and other Chromium browsers reached over a LAN `http://` address report notification permission as denied and never show a prompt; the plugin now detects the non-secure context, labels it separately, and explains HTTPS, `localhost`, SSH tunnel, or reverse proxy instead of telling the user to change site permissions.
+- `/dnotify/raise` now requires an owner Peer and a loopback request. A required data route also refuses a request that reaches its guard without a Peer, so a host that ignores the route `auth` field (0.2.2-rc.1) cannot expose the data routes anonymously even if the version check is bypassed.
+- The Windows raise helper now verifies `IsWindowVisible`, falls back to `dsh://open` when it cannot restore a window, and coalesces concurrent raises; the page client also coalesces requests and waits long enough for the helper to finish.
+- Desktop page-level clicks now restore the actual Electron main window on Windows: the Host runs a fixed PowerShell helper that enumerates the parent process's `Chrome_WidgetWin_1` windows and calls `ShowWindow`. The earlier `dsh://open` launch returns success but does not reliably reach the owning process when spawned from the Host job object; the protocol remains the fallback on macOS and Linux.
+
+### Known limitations
+
+- A desktop native Toast can only raise the shell; it cannot select a session. Windows 11 may not deliver `dsh://open` from an unpackaged Toast, so that click can still be a no-op. Page-level clicks on a live page are the supported path.
+
 ## [3.0.0-rc.5] - 2026-12-09
 
 ### Changed

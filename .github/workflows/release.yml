@@ -38,6 +38,8 @@ jobs:
           asset=$(ls -1t ./*.tgz | head -n 1)
           tar -tzf "$asset" | grep -qx 'package/lib/index.js'
           tar -tzf "$asset" | grep -qx 'package/lib/client.js'
+          tar -tzf "$asset" | grep -qx 'package/lib/host/routes/raise.js'
+          tar -tzf "$asset" | grep -qx 'package/assets/raise-window.ps1'
           mv "$asset" "dsh-desktop-notify-${TAG#v}.tgz"
           # `releases/latest/download/<file>` resolves the literal file name in
           # the latest release, so a version in the name would 404 on the next
