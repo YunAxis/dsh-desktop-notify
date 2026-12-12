@@ -122,7 +122,7 @@ async function createWorld(): Promise<World> {
       onAck,
     }),
     raise: createRaiseHandler({
-      launcher: { open: async () => ({ ok: true }) },
+      raiseWindow: async () => ({ ok: true }),
       runtime: () => 'desktop',
       limiter: createRateLimiter({ windowMs: 60_000, limit: 30 }),
       now: () => now,

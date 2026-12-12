@@ -8,7 +8,7 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 ### Added
 
-- Desktop page-level notification clicks now ask the host to show the Electron window through `POST /dnotify/raise` before selecting the session. Electron hides the window on close, so the renderer's `window.focus()` alone left the click invisible; the new owner-only route opens the fixed `dsh://open` entrance and is a no-op on web.
+- Desktop page-level notification clicks now ask the host to show the Electron window through `POST /dnotify/raise` before selecting the session. Electron hides the window on close, so the renderer's `window.focus()` alone left the click invisible; the new owner-only route restores the Electron window (a fixed PowerShell helper on Windows, `dsh://open` elsewhere) and is a no-op on web.
 
 ### Changed
 
@@ -18,6 +18,7 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 - A known DSH version outside the supported range now fails the startup self-check instead of being reported as healthy; an unknown version remains a non-critical missing fact because not every DSH host exposes it.
 - Edge and other Chromium browsers reached over a LAN `http://` address report notification permission as denied and never show a prompt; the plugin now detects the non-secure context, labels it separately, and explains HTTPS, `localhost`, SSH tunnel, or reverse proxy instead of telling the user to change site permissions.
+- Desktop page-level clicks now restore the actual Electron main window on Windows: the Host runs a fixed PowerShell helper that enumerates the parent process's `Chrome_WidgetWin_1` windows and calls `ShowWindow`. The earlier `dsh://open` launch returns success but does not reliably reach the owning process when spawned from the Host job object; the protocol remains the fallback on macOS and Linux.
 
 ### Known limitations
 

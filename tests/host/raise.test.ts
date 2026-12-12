@@ -2,8 +2,6 @@
 // Copyright (C) 2026 苏拾柒 and 沐云Mvyvn
 
 import { describe, expect, it, vi } from 'vitest'
-import { DESKTOP_OPEN_URL } from '../../src/host/desktop.ts'
-import type { Launcher } from '../../src/host/launcher.ts'
 import { createRateLimiter } from '../../src/host/rate-limit.ts'
 import { createRaiseHandler } from '../../src/host/routes/raise.ts'
 import type { Runtime } from '../../src/shared/contract.ts'
@@ -12,20 +10,18 @@ import { FakeResponse, fakeRequest } from './fake-http.ts'
 const NOW = 1_767_225_600_000
 
 function setup(runtime: Runtime = 'desktop', limit = 2) {
-  const launcher = {
-    open: vi.fn(async () => ({ ok: true as const })),
-  } as unknown as Launcher
+  const raiseWindow = vi.fn(async () => ({ ok: true }))
   const handler = createRaiseHandler({
-    launcher,
+    raiseWindow,
     runtime: () => runtime,
     limiter: createRateLimiter({ windowMs: 60_000, limit }),
     now: () => NOW,
   })
-  return { launcher, handler }
+  return { raiseWindow, handler }
 }
 
 describe('createRaiseHandler', () => {
-  it('raises the desktop shell through its fixed protocol URL', async () => {
+  it('asks the host raise port once', async () => {
     const test = setup()
     const response = new FakeResponse()
     await test.handler(
@@ -34,7 +30,7 @@ describe('createRaiseHandler', () => {
     )
     expect(response.statusCode).toBe(204)
     expect(response.headers.get('cache-control')).toBe('no-store')
-    expect(test.launcher.open).toHaveBeenCalledWith(DESKTOP_OPEN_URL)
+    expect(test.raiseWindow).toHaveBeenCalledTimes(1)
   })
 
   it('is a no-op on the web runtime', async () => {
@@ -45,12 +41,12 @@ describe('createRaiseHandler', () => {
       response.asResponse(),
     )
     expect(response.statusCode).toBe(204)
-    expect(test.launcher.open).not.toHaveBeenCalled()
+    expect(test.raiseWindow).not.toHaveBeenCalled()
   })
 
   it('reports a failed launcher without exposing details', async () => {
     const test = setup()
-    vi.mocked(test.launcher.open).mockResolvedValue({ ok: false, reason: 'spawn-failed' })
+    vi.mocked(test.raiseWindow).mockResolvedValue({ ok: false })
     const response = new FakeResponse()
     await test.handler(
       fakeRequest({ url: '/dnotify/raise', method: 'POST' }),

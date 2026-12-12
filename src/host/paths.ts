@@ -22,6 +22,11 @@ export function serviceWorkerPath(root: string): string {
   return join(root, 'lib', 'sw.js')
 }
 
+/** Path of the fixed PowerShell helper that restores the Desktop window. */
+export function raiseWindowScriptPath(root: string): string {
+  return join(root, 'assets', 'raise-window.ps1')
+}
+
 /** Path of the official-blue whale PNG used as the notification logo. */
 export function notificationIconPath(root: string): string {
   return join(root, 'assets', 'deepseek-whale.png')

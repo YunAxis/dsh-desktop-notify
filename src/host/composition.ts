@@ -38,7 +38,12 @@ import { selectBackend } from './native/select.ts'
 import { createNativeActivation } from './native-activation.ts'
 import { createNotifier, type Notifier } from './notifier.ts'
 import { PageRegistry } from './page-registry.ts'
-import { notificationIconPath, packageRootFrom, serviceWorkerPath } from './paths.ts'
+import {
+  notificationIconPath,
+  packageRootFrom,
+  raiseWindowScriptPath,
+  serviceWorkerPath,
+} from './paths.ts'
 import { createRateLimiter } from './rate-limit.ts'
 import { createAckHandler } from './routes/ack.ts'
 import { createActivateHandler } from './routes/activate.ts'
@@ -57,6 +62,7 @@ import { SseHub } from './sse-channel.ts'
 import { createStartupReporter } from './startup.ts'
 import { createSwAssetLoader } from './sw-asset.ts'
 import { createTokenService, loadOrCreateSecret, type TokenService, tokenKeyPath } from './token.ts'
+import { createWindowRaiser } from './window-raise.ts'
 
 /** The wired plugin. */
 export interface Composition {
@@ -305,6 +311,11 @@ export async function compose(ctx: HostContext, config: PluginConfig): Promise<C
   const activateLimiter = createRateLimiter({ windowMs: 60_000, limit: 30 })
   const firefoxLimiter = createRateLimiter({ windowMs: 60_000, limit: 12 })
   const raiseLimiter = createRateLimiter({ windowMs: 60_000, limit: 30 })
+  const windowRaiser = createWindowRaiser({
+    platform: process.platform,
+    launcher,
+    scriptPath: raiseWindowScriptPath(root),
+  })
 
   const snapshot = (): StatusSnapshot => {
     const pages = registry.snapshot()
@@ -343,7 +354,12 @@ export async function compose(ctx: HostContext, config: PluginConfig): Promise<C
       now,
     }),
     'startup-report': createStartupReportHandler(startupReporter),
-    raise: createRaiseHandler({ launcher, runtime, limiter: raiseLimiter, now }),
+    raise: createRaiseHandler({
+      raiseWindow: () => windowRaiser.raise(),
+      runtime,
+      limiter: raiseLimiter,
+      now,
+    }),
     sw: createSwHandler(swLoader, logger),
     events: createEventsHandler(registry, hub, {
       onAttached: () => startupReporter.pageAttached(),

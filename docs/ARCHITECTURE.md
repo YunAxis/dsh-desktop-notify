@@ -39,10 +39,10 @@ shared <- client
 | web     | `browser` 开且存在可投递页面 | browser：SSE 到页面，页面级 Notification；Service Worker 仅后备 |
 | web     | `browser` 关或无页面          | native：WinRT Toast 或 D-Bus 通知                              |
 | desktop | `browser` 开且存在**在线**页面 | browser：页面级 Notification；点击留在页面，由页面执行 `openSession` |
-| desktop | 无页面、页面超过在线窗口或 `browser` 关 | native：Linux D-Bus 进程内回调；Windows Toast 使用 `dsh://open` 抬窗（协议投递未真机验证） |
+| desktop | 无页面、页面超过在线窗口或 `browser` 关 | native：Linux D-Bus 进程内回调；Windows Toast 使用 `dsh://open` 抬窗（协议投递未在 Windows 客户端验证） |
 | 任意    | 静默档命中                   | silent                                                         |
 
-桌面端优先使用页面级 Notification：Electron 仍由系统显示通知，但点击处理留在 `dsh-app://app` 页面内，页面执行 `openSession`。Electron 在用户关窗时只 `hide()`，renderer 的 `window.focus()` 不能显示隐藏窗口，所以页面在点击后先请求 `POST /dnotify/raise`：宿主以固定 `dsh://open` 唤起桌面主窗口，页面再切换会话。该路由要求 DSH Peer、同源与 `X-DDN-Client: 1`，不接收载荷，只打开一个常量 URL；web 宿主是 no-op。只有没有已连接页面时才回退原生通道；Linux D-Bus 的 `ActionInvoked` 在宿主进程内回调，Windows Toast 的原生点击最多抬窗，且 Windows 11 未打包 Toast 可能不投递 `dsh://open`，因此原生通道不能替用户选择会话。`/dnotify/click` 在 desktop 返回 `desktop-unsupported`，只作为旧通知的兜底；不再把桌面点击导向浏览器。Web 端 Windows Toast 的点击仍打开 loopback `/dnotify/click`：有页面时投递 SSE，无页面时 302 到已认证深链。自定义 `dsh-notify:` 协议在 Windows 11 未打包 Toast 上不会被投递，`/dnotify/activate` 仅保留兼容入口。桌面端不注册 Service Worker。
+桌面端优先使用页面级 Notification：Electron 仍由系统显示通知，但点击处理留在 `dsh-app://app` 页面内，页面执行 `openSession`。Electron 在用户关窗时只 `hide()`，renderer 的 `window.focus()` 不能显示隐藏窗口，所以页面在点击后先请求 `POST /dnotify/raise`：Windows 宿主用固定 PowerShell helper 按父进程枚举窗口并 `ShowWindow` 恢复主窗口，其他平台走 `dsh://open`；页面再切换会话。该路由要求 DSH Peer、同源与 `X-DDN-Client: 1`，不接收载荷，只操作窗口；web 宿主是 no-op。只有没有已连接页面时才回退原生通道；Linux D-Bus 的 `ActionInvoked` 在宿主进程内回调，Windows Toast 的原生点击最多抬窗，且 Windows 11 未打包 Toast 可能不投递 `dsh://open`，因此原生通道不能替用户选择会话。`/dnotify/click` 在 desktop 返回 `desktop-unsupported`，只作为旧通知的兜底；不再把桌面点击导向浏览器。Web 端 Windows Toast 的点击仍打开 loopback `/dnotify/click`：有页面时投递 SSE，无页面时 302 到已认证深链。自定义 `dsh-notify:` 协议在 Windows 11 未打包 Toast 上不会被投递，`/dnotify/activate` 仅保留兼容入口。桌面端不注册 Service Worker。
 
 浏览器通知权限由插件页的 `plugins.bundle.config` 配置区承担：浏览器通知、原生通知、调试日志、逐项通知与权限状态都在这里；侧边栏不放置通知图标。插件是否加载由插件页顶部的原生开关控制，配置区不再重复总开关。宿主导出的 `Config` 字段是 volatile，`parseConfig` 返回 getter，通知编排每次投递读取最新值，所以开关不需要重载插件。`browser=false` 时 lane 选择跳过浏览器通道并改走原生；`native=false` 时原生通道被拒绝。逐项配置沿用 v2 的 `types: [{ kind, enabled, silence }]`；`normalizeKindSettings` 把旧 v2 kind 名映射到对应 v3 项，并由 `notifier` 在选 lane 前读取该项。`插件启动简报` 固定在列表第一行，静默档强制 `never`、不可选择；`持久终端` 是独立 kind，不再并入后台任务。
 
@@ -75,8 +75,8 @@ Firefox on Windows 的点击投递与前台权互斥：`alerts.useSystemBackend.
 - `/dnotify/firefox-pref` 是 owner-only 数据路由：客户端只发送 `status`/`set`/`revert`（可带 `restart` 与同源 `reopenUrl`），宿主只扫描默认的 Firefox profile 并在 `user.js` 里维护一个带标记的 `user_pref` 块；不接受客户端路径，不修改其它行。`set` 写入 `false`，`revert` 写回 `true`。该行只在 Firefox on Windows 显示，且只对与宿主同机的请求可写：非回环来源或带 `X-Forwarded-For` 的请求按远程处理，不写宿主文件、不重启宿主 Firefox。profile 目录先解析真实路径，再与解析后的 Firefox 根比较；指向根外的 junction 或符号链接不成为写入目标。Windows 上枚举全部可见的 Firefox 顶层窗口，只保留“进程名为 firefox、可执行文件是绝对路径下仍存在的 firefox.exe”的窗口，逐个投递 `WM_CLOSE`；等待这些窗口所属进程退出后用同一份 exe 与 profile 重启，并用 `-new-tab` 打开校验过同源的 `reopenUrl`；任一窗口拒绝关闭或进程仍在时报告失败，不强杀。其它平台不扫描 profile。`user.js` 不存在时创建，profile 目录不存在时不猜路径；超过读取上限、符号链接或不可读时拒绝写入，符号链接的目标仍会被读取用于显示当前值。
 - `/dnotify/startup-report` 接收页面从 dshmarket 读到并校验过的可升级数，host 只把它并入启动简报。页面是唯一的触发器，因此页面一加载就发起检查；页面侧的两次尝试共享 7 秒预算，重试一次以覆盖市场路由晚挂载。清单结算后先等第一个页面（浏览器通道需要页面显示简报，可升级数也需要页面读取，因此最多 5 秒），页面出现后再等这次检查（从页面连上起最多 8 秒），检查失败时页面回报 null 让简报立即发出；没有页面时 5 秒后直接发出。等待由页面连接事件与市场回报驱动，截止时间各用一个可取消的单次定时器，不轮询。页面在清单结算前就上报时，清单就绪后立即发送。页面加载时的上报与首个 SSE hello 共用一次请求，只有加载之后的重新连接才会再读一次市场。
 - 页面 presence 上报 `permission` 与 `browserReady`，并区分两种时钟：`lastSeenMs`（在线，决定能否投递）与 `attentionMs`（最近一次用户事件，决定静默）。`attentionMs` 在首个真实上报前为 `null`：SSE 先连上、或首个上报只是 `beat` 时，都不代表有人看过页面，静默窗口不会因此打开。Web 端只在 `granted` 且 `browserReady !== false`、且在线窗口内（`pageIdleMs`）的页面上选择浏览器通知 lane，否则回退原生；Desktop 页面级通知只要求页面仍有 SSE 连接，权限由页面在显示时处理。页面收到 SSE keepalive 注释时按距上次上报的时间决定是否回一次 `beat`（最多每 `presenceBeatMs` 一次），因此闲置页面不会被判为过期；`beat` 只刷新在线，不刷新 `attentionMs`。键入、单击、滚轮与滚动只写一个“有输入”标志位，下一次 keepalive 回答就按用户事件上报，读长回复时静默窗口不会失效，也不产生额外请求。宿主在报告回复里发现该页面没有 SSE 流时返回 `stream: 'reconnect'`，页面据此重建连接（客户端自己的三次重试只覆盖较短的宿主重启）。只有宿主能确认的本地 Firefox profile 仍需要兼容性偏好时，才关闭浏览器开关；远程浏览器、未找到 profile 或 `user.js` 不可读只显示提示，不冒充“已确认”。权限未授权时主状态按原因显示：普通拒绝为“权限不足，禁用浏览器通知”，局域网 HTTP 等非安全上下文为“不安全上下文，浏览器通知不可用”并给出 HTTPS/隧道/反向代理说明，Firefox 的具体状态见兼容性行。
-- `/dnotify/raise` 是 owner-only 数据路由：浏览器半区在桌面运行时、且窗口未聚焦时发送空 POST，宿主只打开固定 `dsh://open`，由 Electron 的单实例机制恢复并聚焦主窗口；不接收载荷、不接受客户端 URL，web 宿主返回 204 no-op，失败不阻断页面自身的 `openSession`。
-- 数据路由要求 DSH Peer，并校验自定义请求头与同源来源。DSH 0.2.2-rc.2 起路由的 `auth` 由宿主的 `webserver/authorize` 在 handler 之前裁决；0.2.2-rc.1 没有该参数，因此本插件的 `engines.dsh` 下限是 `0.2.2-rc.2`。`connection.requestRejection` 已在 rc.2 移除，不能作为路由准入接口。
+- `/dnotify/raise` 是 owner-only 数据路由：浏览器半区在桌面运行时、且窗口未聚焦时发送空 POST，Windows 宿主运行固定 PowerShell helper，按父进程找到最大的 `Chrome_WidgetWin_1` 窗口并 `ShowWindow` 恢复；其他平台打开固定 `dsh://open`。不接收载荷、不接受客户端 URL，web 宿主返回 204 no-op，失败不阻断页面自身的 `openSession`。
+- 数据路由要求 DSH Peer，并校验自定义请求头与同源来源。DSH 0.2.2-rc.2 起路由的 `auth` 由宿主的 `webserver/authorize` 在 handler 之前裁决；0.2.2-rc.1 没有该参数，因此本插件的 `engines.dsh` 下限是 `0.2.2-rc.2`。guard 另外拒绝“required 但没有 Peer”的请求，所以即使版本被豁免、宿主未暴露版本号，rc.1 也不会让数据路由匿名可达。`connection.requestRejection` 已在 rc.2 移除，不能作为路由准入接口。
 - 令牌密钥只存在宿主状态目录，权限 0600；不写入日志、通知或账本。读取时先 `lstat` 拒绝符号链接与非普通文件，再按描述符比对设备/文件标识与硬链接数；POSIX 上校验属主与 0600 权限，不符合的文件被替换而不是信任。
 - Web 无页面点击必须先取得 DSH 的已认证入口，再附加目标深链；没有入口时降级并记录。插件晚加载时先向宿主重新收集入口（`webserver/entry-url` 的收集事件，令牌提供方回填当前进程的入口），仍拿不到时才使用裸 origin。从根路径 `?token=` 交换补捕获的规则不变：请求本身不算凭据，只有未携带 DSH 会话 Cookie 的请求、且宿主以 2xx/3xx 结束该响应，才提升为入口基址；401 或中断的连接不生效。
 
@@ -109,7 +109,7 @@ Firefox on Windows 的点击投递与前台权互斥：`alerts.useSystemBackend.
 5. `src` 不使用轮询：`setInterval` 为零，定时器均为可取消的单次定时器；presence 心跳由 SSE keepalive 驱动，不新增定时器。
 6. domain 不依赖 IO、框架或三方包。
 7. 日志与账本不包含令牌、Cookie 或通知正文。
-8. 桌面端不注册 Service Worker；页面级点击通过 `POST /dnotify/raise` 唤起隐藏的 Electron 窗口，再执行 `openSession`。Windows 原生 Toast 仍只能抬窗，不能选择会话，未打包 Toast 对 `dsh://open` 的投递尚未真机验证；Linux D-Bus 的 `ActionInvoked` 直接回调宿主，Windows Toast 的 `/click` 在桌面端返回 `desktop-unsupported`。
+8. 桌面端不注册 Service Worker；页面级点击通过 `POST /dnotify/raise` 唤起隐藏的 Electron 窗口（Windows 用窗口句柄 helper，其他平台用 `dsh://open`），再执行 `openSession`。Windows 原生 Toast 仍只能抬窗，不能选择会话，未打包 Toast 对 `dsh://open` 的投递尚未在 Windows 客户端验证；Linux D-Bus 的 `ActionInvoked` 直接回调宿主，Windows Toast 的 `/click` 在桌面端返回 `desktop-unsupported`。
 9. 对外 API 只经 `notifier.enqueue` 投递，不新增第二条通道或重试路径。
 10. OS 入口令牌一次性；重放不产生第二次激活。Windows Toast 的 helper 进程有并发与排队上限。
 
