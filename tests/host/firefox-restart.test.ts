@@ -7,7 +7,6 @@ import {
   parseRestartOutput,
   restartFirefox,
   WINDOWS_SCRIPT,
-  windowsScript,
 } from '../../src/host/firefox-restart.ts'
 
 describe('restartFirefox', () => {
@@ -56,24 +55,21 @@ describe('restartFirefox', () => {
     expect(WINDOWS_SCRIPT).toContain('foreach ($window in $verified)')
   })
 
-  it('leaves windows opened with another profile alone', () => {
-    expect(WINDOWS_SCRIPT).toContain('-profile')
-    expect(WINDOWS_SCRIPT).toContain('$targetProfile.TrimEnd([char]92)')
-    const script = windowsScript("C:\\Users\\O'Brien\\Profiles\\p1")
-    expect(script).toContain("C:\\Users\\O''Brien\\Profiles\\p1")
-    expect(script).not.toContain('__DDN_PROFILE__')
-    // The helper is a JavaScript template, so the PowerShell regex must still
-    // receive a real `\s` escape rather than the letter `s`.
-    expect(script).toContain('\\s)-profile\\s+')
+  it('closes every Firefox window and waits for every Firefox process', () => {
+    expect(WINDOWS_SCRIPT).not.toContain('$targetProfile')
+    expect(WINDOWS_SCRIPT).not.toContain('Win32_Process')
+    expect(WINDOWS_SCRIPT).toContain('Get-Process -Name firefox')
+    expect(WINDOWS_SCRIPT).toContain('still-running')
   })
 
-  it('passes profile and reopen URL as separate argv entries', () => {
+  it('passes a new instance, profile, and reopen URL as separate argv entries', () => {
     expect(firefoxLaunchArgs('C:\\profiles\\A B\\profile', 'https://example.test/?a=1')).toEqual([
+      '-new-instance',
       '-profile',
       'C:\\profiles\\A B\\profile',
       '-new-tab',
       'https://example.test/?a=1',
     ])
-    expect(firefoxLaunchArgs('/tmp/profile')).toEqual(['-profile', '/tmp/profile'])
+    expect(firefoxLaunchArgs('/tmp/profile')).toEqual(['-new-instance', '-profile', '/tmp/profile'])
   })
 })

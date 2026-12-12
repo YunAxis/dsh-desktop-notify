@@ -793,12 +793,17 @@ export function registerSettingsUi(ctx: ClientContext, options: SettingsUiOption
             {
               type: 'button',
               className: 'ddn-btn ddn-btn--sm',
-              title: '将写入 Firefox user.js 并重启 Firefox；未保存的页面可能丢失。',
+              title: '将写入 Firefox user.js，关闭所有 Firefox 窗口并重启；未保存的页面可能丢失。',
               disabled: firefoxBusy,
               onClick: () => {
                 const action = firefox.configured ? 'revert' : 'set'
                 const verb = action === 'set' ? '设置' : '撤回设置'
-                if (!window.confirm(`将${verb}并重启 Firefox，未保存的页面可能丢失。继续？`)) return
+                if (
+                  !window.confirm(
+                    `将${verb}并关闭所有 Firefox 窗口后重启，未保存的页面可能丢失。继续？`,
+                  )
+                )
+                  return
                 const url = new URL(window.location.href)
                 url.searchParams.delete('token')
                 const reopenUrl = url.href
@@ -814,7 +819,9 @@ export function registerSettingsUi(ctx: ClientContext, options: SettingsUiOption
                     setFirefox(next)
                     cachedFirefoxPref = next
                     if (next.restart === 'failed') {
-                      setFirefoxError('已写入，但自动重启 Firefox 失败，请手动重启。')
+                      setFirefoxError(
+                        '已写入，但自动重启 Firefox 失败，请关闭所有 Firefox 窗口后手动重启。',
+                      )
                     } else if (next.restart === 'unsupported') {
                       setFirefoxError('已写入，当前平台需手动重启 Firefox。')
                     } else if (next.restart === 'no-profile') {

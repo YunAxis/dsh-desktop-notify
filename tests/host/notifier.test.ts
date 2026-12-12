@@ -191,6 +191,37 @@ describe('createNotifier', () => {
     expect(item.activationUrl).toBeNull()
   })
 
+  it('drops a launch target discovered missing during the first probe', async () => {
+    const test = setup('desktop')
+    let launch: 'unknown' | 'unavailable' = 'unknown'
+    ;(
+      test.backend as NotificationBackend & { launchStatus: () => 'unknown' | 'unavailable' }
+    ).launchStatus = () => launch
+    const notifier = createNotifier({
+      registry: test.registry,
+      hub: test.hub,
+      token: test.token,
+      entry: new EntryUrlCapture(() => ORIGIN),
+      metrics: test.metrics,
+      native: {
+        backend: test.backend,
+        ensureAvailable: async () => {
+          launch = 'unavailable'
+          return true
+        },
+      },
+      config,
+      now: () => NOW,
+      log: logger,
+      runtime: () => 'desktop',
+      origin: () => ORIGIN,
+    })
+    const outcome = await notifier.notify(intent)
+    expect(outcome).toEqual({ lane: 'native', delivered: true })
+    const item = test.backend.show.mock.calls[0]?.[0] as { activationUrl: string | null }
+    expect(item.activationUrl).toBeNull()
+  })
+
   it('drops a failed browser write instead of falling back to native', async () => {
     const test = setup()
     attach(test.registry, 'session-b')
@@ -280,7 +311,30 @@ describe('createNotifier', () => {
     })
   })
 
-  it('drops when the native probe never becomes available', async () => {
+  it('drops a non-Windows notification when its probe never becomes available', async () => {
+    const test = setup()
+    const offline = createNotifier({
+      registry: test.registry,
+      hub: test.hub,
+      token: test.token,
+      entry: new EntryUrlCapture(() => ORIGIN),
+      metrics: test.metrics,
+      native: {
+        backend: { ...test.backend, kind: 'linux-dbus' } as NotificationBackend,
+        ensureAvailable: async () => false,
+      },
+      config,
+      now: () => NOW,
+      log: logger,
+      runtime: () => 'web',
+      origin: () => ORIGIN,
+    })
+    const outcome = await offline.notify(intent)
+    expect(outcome).toEqual({ lane: 'native', delivered: false, reason: 'unavailable' })
+    expect(test.backend.show).not.toHaveBeenCalled()
+  })
+
+  it('still attempts a Windows show when the probe reports unavailable once', async () => {
     const test = setup()
     const offline = createNotifier({
       registry: test.registry,
@@ -296,8 +350,8 @@ describe('createNotifier', () => {
       origin: () => ORIGIN,
     })
     const outcome = await offline.notify(intent)
-    expect(outcome).toEqual({ lane: 'native', delivered: false, reason: 'unavailable' })
-    expect(test.backend.show).not.toHaveBeenCalled()
+    expect(outcome).toEqual({ lane: 'native', delivered: true })
+    expect(test.backend.show).toHaveBeenCalledTimes(1)
   })
 
   it('enqueues a browser intent synchronously', () => {

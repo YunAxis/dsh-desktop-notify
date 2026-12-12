@@ -186,12 +186,32 @@ async function showNative(
   backend: NotificationBackend,
   laneReason: NativeReason,
 ): Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: string }> {
-  if (!(await deps.native.ensureAvailable())) {
-    deps.metrics.increment('dropped')
-    deps.log.warn({ reason: 'unavailable', lane: laneReason }, 'delivery.native-disabled')
-    return { ok: false, reason: 'unavailable' }
+  const available = await deps.native.ensureAvailable()
+  if (!available) {
+    // A Windows probe performs an extra PowerShell start and can fail
+    // transiently. Dropping the notification on that first answer loses a real
+    // event even though the following `show` may still work; try it once. A
+    // backend that genuinely cannot show reports failure below. Other backends
+    // keep the fail-closed path because their probe is the only availability
+    // signal.
+    if (backend.kind !== 'win32-toast') {
+      deps.metrics.increment('dropped')
+      deps.log.warn({ reason: 'unavailable', lane: laneReason }, 'delivery.native-disabled')
+      return { ok: false, reason: 'unavailable' }
+    }
+    deps.log.warn({ reason: 'probe-failed', lane: laneReason }, 'delivery.native-probe-failed')
   }
-  const result = await backend.show(item)
+  // The first Windows probe is what learns whether `dsh://` exists. The item
+  // was assembled before that probe, so re-read the status here and drop a
+  // now-known-dead launch target without dropping the toast itself.
+  const shownItem =
+    deps.runtime() === 'desktop' &&
+    backend.kind === 'win32-toast' &&
+    item.activationUrl === DESKTOP_OPEN_URL &&
+    backend.launchStatus?.() === 'unavailable'
+      ? { ...item, activationUrl: null }
+      : item
+  const result = await backend.show(shownItem)
   if (!result.ok) {
     deps.metrics.increment('dropped')
     deps.log.warn(

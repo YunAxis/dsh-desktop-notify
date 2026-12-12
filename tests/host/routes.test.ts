@@ -341,6 +341,37 @@ describe('route admission', () => {
     expect(confirmed.status).toBe(200)
     expect(await confirmed.json()).toEqual({ removed: true })
   })
+
+  it('requires the owner and a loopback request to unregister Windows keys', async () => {
+    const w = await world()
+    const body = JSON.stringify({ confirm: true })
+    expect(
+      (
+        await fetch(`${w.base}/dnotify/uninstall-windows`, {
+          method: 'POST',
+          headers: {
+            ...ownerClient,
+            'content-type': 'application/json',
+            origin: 'http://evil.example',
+          },
+          body,
+        })
+      ).status,
+    ).toBe(403)
+    expect(
+      (
+        await fetch(`${w.base}/dnotify/uninstall-windows`, {
+          method: 'POST',
+          headers: {
+            cookie: 'dsh-test=1; role=remote',
+            'x-ddn-client': '1',
+            'content-type': 'application/json',
+          },
+          body,
+        })
+      ).status,
+    ).toBe(403)
+  })
 })
 
 describe('route table admission policy', () => {

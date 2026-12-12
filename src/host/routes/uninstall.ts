@@ -11,8 +11,15 @@
  * clearing the toast history stays part of normal disposal.
  */
 
-import type { WebRouteLike } from '../dsh.ts'
-import { isJsonContentType, parseJson, readBoundedBody, sendJson, sendProblem } from './http.ts'
+import type { PeerScope, WebRouteLike } from '../dsh.ts'
+import {
+  isJsonContentType,
+  isLoopbackRequest,
+  parseJson,
+  readBoundedBody,
+  sendJson,
+  sendProblem,
+} from './http.ts'
 
 /** Smallest body that can carry the confirmation. */
 const BODY_MAX_BYTES = 256
@@ -25,7 +32,28 @@ export interface UninstallWindowsDeps {
 
 /** Build the handler. */
 export function createUninstallWindowsHandler(deps: UninstallWindowsDeps): WebRouteLike['handler'] {
-  return async (req, res) => {
+  return async (req, res, peer?: PeerScope) => {
+    // The route removes a HKCU key, so it is restricted to the local owner even
+    // though the route table already requires a Peer. A delegated or shared
+    // browser session must not be able to mutate the host profile.
+    if (peer?.principal.kind !== 'owner') {
+      sendProblem(
+        res,
+        'forbidden',
+        '仅本机所有者可卸载 Windows 注册项。',
+        '/dnotify/uninstall-windows',
+      )
+      return
+    }
+    if (!isLoopbackRequest(req)) {
+      sendProblem(
+        res,
+        'forbidden',
+        '仅宿主本机可卸载 Windows 注册项。',
+        '/dnotify/uninstall-windows',
+      )
+      return
+    }
     if (!isJsonContentType(req)) {
       sendProblem(
         res,
