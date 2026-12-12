@@ -6,6 +6,8 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 ## [Unreleased]
 
+## [3.0.0-rc.6] - 2026-12-12
+
 ### Added
 
 - Desktop page-level notification clicks now ask the host to show the Electron window through `POST /dnotify/raise` before selecting the session. Electron hides the window on close, so the renderer's `window.focus()` alone left the click invisible; the new owner-only route restores the Electron window and is a no-op on web.
