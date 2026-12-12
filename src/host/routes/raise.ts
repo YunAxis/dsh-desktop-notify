@@ -15,10 +15,10 @@
  */
 
 import type { Runtime } from '../../shared/contract.ts'
-import type { WebRouteLike } from '../dsh.ts'
+import type { PeerScope, WebRouteLike } from '../dsh.ts'
 import type { RateLimiter } from '../rate-limit.ts'
 import { remoteKey } from './admission.ts'
-import { sendEmpty, sendProblem } from './http.ts'
+import { isLoopbackRequest, sendEmpty, sendProblem } from './http.ts'
 
 /** Dependencies of the raise route. */
 export interface RaiseRouteDeps {
@@ -30,9 +30,17 @@ export interface RaiseRouteDeps {
 
 /** Build the desktop window raise handler. */
 export function createRaiseHandler(deps: RaiseRouteDeps): WebRouteLike['handler'] {
-  return async (req, res) => {
+  return async (req, res, peer?: PeerScope) => {
     // The page sends no body; drain it so the socket can be reused.
     req.resume()
+    if (peer?.principal.kind !== 'owner') {
+      sendProblem(res, 'forbidden', '仅本机所有者可唤起桌面窗口。', '/dnotify/raise')
+      return
+    }
+    if (!isLoopbackRequest(req)) {
+      sendProblem(res, 'forbidden', '仅宿主本机可唤起桌面窗口。', '/dnotify/raise')
+      return
+    }
     if (deps.runtime() !== 'desktop') {
       sendEmpty(res, 204)
       return

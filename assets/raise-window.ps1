@@ -22,6 +22,7 @@ public class DdnRaiseWindow {
   [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
   [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
   [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
   public struct RECT { public int Left, Top, Right, Bottom; }
 }
@@ -30,7 +31,7 @@ public class DdnRaiseWindow {
 $windows = New-Object System.Collections.Generic.List[object]
 $callback = {
   param($handle, $state)
-  $ownerPid = 0
+  [uint32]$ownerPid = 0
   [void][DdnRaiseWindow]::GetWindowThreadProcessId($handle, [ref]$ownerPid)
   if ($ownerPid -ne $ParentPid) { return $true }
   $className = New-Object System.Text.StringBuilder 128
@@ -49,4 +50,5 @@ $target = $windows | Sort-Object -Property Area -Descending | Select-Object -Fir
 if ($null -eq $target) { exit 2 }
 [void][DdnRaiseWindow]::ShowWindow($target.Handle, 9)
 [void][DdnRaiseWindow]::SetForegroundWindow($target.Handle)
+if (-not [DdnRaiseWindow]::IsWindowVisible($target.Handle)) { exit 3 }
 exit 0

@@ -42,7 +42,21 @@ export function createWindowRaiser(options: WindowRaiserOptions): WindowRaiser {
       ...(options.spawn === undefined ? {} : { spawn: options.spawn }),
       ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
     })
-    return { raise }
+    return {
+      async raise() {
+        const primary = await raise()
+        if (primary.ok) return primary
+        // A missing or failed helper must not make the Windows path worse than
+        // the previous protocol entrance; try it once as a fallback.
+        let fallback: Awaited<ReturnType<Launcher['open']>>
+        try {
+          fallback = await options.launcher.open(DESKTOP_OPEN_URL)
+        } catch {
+          return primary
+        }
+        return fallback.ok ? { ok: true } : primary
+      },
+    }
   }
   return {
     async raise() {

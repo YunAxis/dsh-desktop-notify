@@ -283,6 +283,7 @@ export function installPermissionPrompt(
     accept.textContent = copy.accept
     accept.addEventListener('click', () => {
       if (state === 'denied' || state === 'insecure') {
+        dismissed = true
         close()
         return
       }

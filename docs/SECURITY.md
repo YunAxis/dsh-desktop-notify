@@ -35,7 +35,7 @@ https://github.com/YunAxis/dsh-desktop-notify/security/advisories/new
 - 令牌一次性：`/click`、`/activate` 与原生激活共用一个 `jti` 账本，激活前占用，重放返回 409 `token-reused`。没有产生效果的尝试（页面刚断开、打开失败）归还预留，重试语义不变。预留追加写入 `$DSH_HOME/state/dsh-desktop-notify/consumed.jsonl`（0600，写入后 fsync）并在启动时重放，所以重启前用过的令牌在重启后仍被拒绝；重放时清理过期记录，崩溃留下的半行记录被丢弃。有效预留达到 4096 条，或日志不可读、不可写、含损坏的完整行时按 fail-closed 返回 503 `token-store-unavailable`，不淘汰仍有效的记录；恢复方式是修复或删除该日志后重启，删除等于放弃跨重启的重放保护。
 - 令牌密钥保存在 DSH 状态目录，权限 0600；不进入日志、通知、账本或配置。读取时先 `lstat` 拒绝符号链接（含 Windows 重解析点），再按描述符校验设备/文件标识与单一硬链接；POSIX 上还要求当前用户所有、权限 0600（宽松时 `fchmod` 收敛），Windows 上由状态目录 ACL 承担属主隔离。不符合的文件被替换而不是信任。
 - 数据路由要求 DSH Peer、同源来源与自定义请求头。跨站表单不能设置自定义头；跨站 fetch 触发预检，而插件不返回 CORS 头。
-- `POST /dnotify/raise` 是 owner-only 数据路由，只接受空请求体；Windows 上运行固定 PowerShell helper 恢复父进程的 Electron 主窗口，其他平台只打开固定 `dsh://open`；不接受客户端 URL，不作为通用启动器。web 宿主直接返回 204，失败不改变导航结果。
+- `POST /dnotify/raise` 是 owner-only、仅回环的数据路由，忽略请求体；Windows 上运行固定 PowerShell helper 恢复父进程的 Electron 主窗口，其他平台只打开固定 `dsh://open`；不接受客户端 URL，不作为通用启动器。web 宿主直接返回 204，失败不改变导航结果。
 - `desktopNotify` 是进程内 Cordis 服务，不暴露 HTTP；插件页「对外 API」关闭后服务仍可读，但推送被拒绝。
 - Web 无页面激活需要 DSH 的已认证入口；入口令牌是进程级完整访问凭据，只存内存，只出现在一次 302 的 `Location` 中。插件晚加载时从根路径 `?token=` 交换补捕获，但请求本身不是凭据：只有未携带 DSH 会话 Cookie 的请求、且宿主以 2xx/3xx 结束该响应，才提升为入口基址；401 或中断的连接不生效。
 

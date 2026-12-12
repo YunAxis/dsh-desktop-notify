@@ -3,13 +3,14 @@
 
 import type { ChildProcess } from 'node:child_process'
 import { EventEmitter } from 'node:events'
+import { readFile } from 'node:fs/promises'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { Launcher } from '../../src/host/launcher.ts'
 import { windowsPowerShellPath } from '../../src/host/native/system-paths.ts'
 import { createWin32WindowRaiser } from '../../src/host/native/win32-window.ts'
 import { createWindowRaiser } from '../../src/host/window-raise.ts'
 
-const SCRIPT = 'C:\\plugin\\assets\\raise-window.ps1'
+const SCRIPT = 'C:\\Program Files\\DDN\\assets\\raise-window.ps1'
 
 function child(): ChildProcess {
   const emitter = new EventEmitter() as ChildProcess
@@ -25,7 +26,12 @@ describe('createWin32WindowRaiser', () => {
   it('runs the fixed PowerShell helper for the parent process', async () => {
     const fake = child()
     const spawn = vi.fn(() => fake)
-    const raise = createWin32WindowRaiser({ scriptPath: SCRIPT, parentPid: 4242, spawn })
+    const raise = createWin32WindowRaiser({
+      scriptPath: SCRIPT,
+      parentPid: 4242,
+      spawn,
+      scriptExists: () => true,
+    })
     const pending = raise()
     fake.emit('exit', 0)
     await expect(pending).resolves.toEqual({ ok: true })
@@ -53,6 +59,7 @@ describe('createWin32WindowRaiser', () => {
       scriptPath: SCRIPT,
       parentPid: 1,
       spawn: () => fake,
+      scriptExists: () => true,
     })
     const pending = raise()
     fake.emit('exit', 2)
@@ -67,6 +74,7 @@ describe('createWin32WindowRaiser', () => {
       parentPid: 1,
       timeoutMs: 100,
       spawn: () => fake,
+      scriptExists: () => true,
     })
     const pending = raise()
     await vi.advanceTimersByTimeAsync(101)
@@ -74,9 +82,39 @@ describe('createWin32WindowRaiser', () => {
     expect(fake.kill).toHaveBeenCalled()
   })
 
+  it('reports a child error without throwing', async () => {
+    const fake = child()
+    const raise = createWin32WindowRaiser({
+      scriptPath: SCRIPT,
+      parentPid: 1,
+      spawn: () => fake,
+      scriptExists: () => true,
+    })
+    const pending = raise()
+    fake.emit('error', new Error('blocked'))
+    await expect(pending).resolves.toEqual({ ok: false, reason: 'spawn-failed' })
+  })
+
+  it('keeps one helper in flight for concurrent callers', async () => {
+    const fake = child()
+    const spawn = vi.fn(() => fake)
+    const raise = createWin32WindowRaiser({
+      scriptPath: SCRIPT,
+      parentPid: 1,
+      spawn,
+      scriptExists: () => true,
+    })
+    const first = raise()
+    const second = raise()
+    expect(spawn).toHaveBeenCalledTimes(1)
+    fake.emit('exit', 0)
+    await expect(Promise.all([first, second])).resolves.toEqual([{ ok: true }, { ok: true }])
+  })
+
   it('turns a spawn failure into a value', async () => {
     const raise = createWin32WindowRaiser({
       scriptPath: SCRIPT,
+      scriptExists: () => true,
       spawn: () => {
         throw new Error('blocked')
       },
@@ -95,15 +133,40 @@ describe('createWindowRaiser', () => {
     expect(launcher.open).toHaveBeenCalledWith('dsh://open')
   })
 
+  it('falls back to the shell entrance when the Windows helper fails', async () => {
+    const launcher = { open: vi.fn(async () => ({ ok: true as const })) } as unknown as Launcher
+    const raiser = createWindowRaiser({
+      platform: 'win32',
+      launcher,
+      scriptPath: 'C:\\missing.ps1',
+      spawn: () => child(),
+      scriptExists: () => false,
+    })
+    await expect(raiser.raise()).resolves.toEqual({ ok: true })
+    expect(launcher.open).toHaveBeenCalledWith('dsh://open')
+  })
+
   it('does not call the Windows helper when the script path is empty', async () => {
     const spawn = vi.fn()
     const raiser = createWindowRaiser({
       platform: 'win32',
-      launcher: { open: vi.fn() } as unknown as Launcher,
+      launcher: {
+        open: vi.fn(async () => ({ ok: false as const, reason: 'exit' })),
+      } as unknown as Launcher,
       scriptPath: '',
       spawn,
     })
     await expect(raiser.raise()).resolves.toEqual({ ok: false, reason: 'helper-missing' })
     expect(spawn).not.toHaveBeenCalled()
+  })
+})
+
+describe('raise helper asset', () => {
+  it('contains the fixed parent-pid and visibility contract', async () => {
+    const script = await readFile(new URL('../../assets/raise-window.ps1', import.meta.url), 'utf8')
+    expect(script).toContain('ParentPid')
+    expect(script).toContain('Chrome_WidgetWin_1')
+    expect(script).toContain('IsWindowVisible')
+    expect(script).toContain('exit 3')
   })
 })

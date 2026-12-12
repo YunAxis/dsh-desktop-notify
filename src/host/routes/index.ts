@@ -42,6 +42,13 @@ function guard(
       sendMethodNotAllowed(res, method)
       return
     }
+    // rc.2+ guarantees a Peer for a required route; rc.1 has no route-level
+    // auth and passes undefined. Refuse here so a forced install on an
+    // unsupported host cannot reach a handler anonymously.
+    if (spec.auth === 'required' && peer === undefined) {
+      sendProblem(res, 'forbidden', '需要已认证的 DSH 会话。', spec.path)
+      return
+    }
     if (spec.auth === 'required') {
       let allowedOrigin: string | undefined
       try {

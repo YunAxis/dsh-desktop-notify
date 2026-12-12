@@ -8,6 +8,7 @@ import type { Runtime } from '../../src/shared/contract.ts'
 import { FakeResponse, fakeRequest } from './fake-http.ts'
 
 const NOW = 1_767_225_600_000
+const owner = { id: 'peer-1', principal: { kind: 'owner' } } as const
 
 function setup(runtime: Runtime = 'desktop', limit = 2) {
   const raiseWindow = vi.fn(async () => ({ ok: true }))
@@ -27,6 +28,7 @@ describe('createRaiseHandler', () => {
     await test.handler(
       fakeRequest({ url: '/dnotify/raise', method: 'POST' }),
       response.asResponse(),
+      owner,
     )
     expect(response.statusCode).toBe(204)
     expect(response.headers.get('cache-control')).toBe('no-store')
@@ -39,8 +41,34 @@ describe('createRaiseHandler', () => {
     await test.handler(
       fakeRequest({ url: '/dnotify/raise', method: 'POST' }),
       response.asResponse(),
+      owner,
     )
     expect(response.statusCode).toBe(204)
+    expect(test.raiseWindow).not.toHaveBeenCalled()
+  })
+
+  it('refuses a non-owner peer', async () => {
+    const test = setup()
+    const response = new FakeResponse()
+    await test.handler(
+      fakeRequest({ url: '/dnotify/raise', method: 'POST' }),
+      response.asResponse(),
+      { id: 'peer-2', principal: { kind: 'remote' } },
+    )
+    expect(response.statusCode).toBe(403)
+    expect(response.body).toContain('/forbidden')
+    expect(test.raiseWindow).not.toHaveBeenCalled()
+  })
+
+  it('refuses a request that did not arrive over loopback', async () => {
+    const test = setup()
+    const response = new FakeResponse()
+    await test.handler(
+      fakeRequest({ url: '/dnotify/raise', method: 'POST', remoteAddress: '10.0.0.5' }),
+      response.asResponse(),
+      owner,
+    )
+    expect(response.statusCode).toBe(403)
     expect(test.raiseWindow).not.toHaveBeenCalled()
   })
 
@@ -51,6 +79,7 @@ describe('createRaiseHandler', () => {
     await test.handler(
       fakeRequest({ url: '/dnotify/raise', method: 'POST' }),
       response.asResponse(),
+      owner,
     )
     expect(response.statusCode).toBe(503)
     expect(response.body).toContain('/server-busy')
@@ -60,10 +89,18 @@ describe('createRaiseHandler', () => {
   it('rate limits repeated requests', async () => {
     const test = setup('desktop', 1)
     const first = new FakeResponse()
-    await test.handler(fakeRequest({ url: '/dnotify/raise', method: 'POST' }), first.asResponse())
+    await test.handler(
+      fakeRequest({ url: '/dnotify/raise', method: 'POST' }),
+      first.asResponse(),
+      owner,
+    )
     expect(first.statusCode).toBe(204)
     const second = new FakeResponse()
-    await test.handler(fakeRequest({ url: '/dnotify/raise', method: 'POST' }), second.asResponse())
+    await test.handler(
+      fakeRequest({ url: '/dnotify/raise', method: 'POST' }),
+      second.asResponse(),
+      owner,
+    )
     expect(second.statusCode).toBe(429)
     expect(second.headers.get('retry-after')).toBe('60')
   })

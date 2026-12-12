@@ -18,6 +18,7 @@ import { SseHub } from '../../src/host/sse-channel.ts'
 import { ROUTE_PREFIX, ROUTES, type StatusSnapshot } from '../../src/shared/contract.ts'
 import { asPageId } from '../../src/shared/ids.ts'
 import { PLUGIN_VERSION } from '../../src/shared/version.ts'
+import { FakeResponse, fakeRequest } from './fake-http.ts'
 
 const silentLogger: LoggerLike = {
   debug: () => undefined,
@@ -287,6 +288,33 @@ describe('route admission', () => {
     expect(body.type).toContain('/origin-mismatch')
   })
 
+  it('requires an owner and the client header to raise the window', async () => {
+    const w = await world()
+    expect((await fetch(`${w.base}/dnotify/raise`, { method: 'POST' })).status).toBe(401)
+    expect(
+      (await fetch(`${w.base}/dnotify/raise`, { method: 'POST', headers: owner })).status,
+    ).toBe(403)
+    expect(
+      (await fetch(`${w.base}/dnotify/raise`, { method: 'POST', headers: ownerClient })).status,
+    ).toBe(204)
+    expect(
+      (
+        await fetch(`${w.base}/dnotify/raise`, {
+          method: 'POST',
+          headers: { ...ownerClient, origin: 'http://evil.example' },
+        })
+      ).status,
+    ).toBe(403)
+    expect(
+      (
+        await fetch(`${w.base}/dnotify/raise`, {
+          method: 'POST',
+          headers: { cookie: 'dsh-test=1; role=remote', 'x-ddn-client': '1' },
+        })
+      ).status,
+    ).toBe(403)
+  })
+
   it('returns 405 for the wrong method on a known route', async () => {
     const w = await world()
     const response = await fetch(`${w.base}/dnotify/status`, { method: 'POST', headers: owner })
@@ -296,6 +324,16 @@ describe('route admission', () => {
 })
 
 describe('route table admission policy', () => {
+  it('refuses a required route that reached the guard without a Peer', async () => {
+    const w = await world()
+    const route = w.webServer.match('/dnotify/status')
+    expect(route).toBeDefined()
+    const response = new FakeResponse()
+    await route?.handler(fakeRequest({ url: '/dnotify/status' }), response.asResponse(), undefined)
+    expect(response.statusCode).toBe(403)
+    expect(response.body).toContain('需要已认证的 DSH 会话')
+  })
+
   it('registers every measured route with the policy the contract declares', async () => {
     const w = await world()
     for (const route of w.webServer.registrations) {

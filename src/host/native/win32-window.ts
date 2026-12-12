@@ -13,6 +13,7 @@
  */
 
 import { type ChildProcess, spawn } from 'node:child_process'
+import { existsSync } from 'node:fs'
 import { windowsPowerShellPath } from './system-paths.ts'
 
 /** Result of one window raise. */
@@ -34,6 +35,8 @@ export interface Win32WindowRaiserOptions {
   readonly parentPid?: number
   readonly spawn?: WindowSpawnLike
   readonly timeoutMs?: number
+  /** Test seam; production checks the packaged asset on disk. */
+  readonly scriptExists?: () => boolean
 }
 
 /** Build the Windows-only raise function. */
@@ -42,8 +45,10 @@ export function createWin32WindowRaiser(
 ): () => Promise<WindowRaiseResult> {
   const spawnImpl = options.spawn ?? spawn
   const timeoutMs = options.timeoutMs ?? 8_000
-  return () => {
-    if (options.scriptPath.length === 0) {
+  const scriptExists = options.scriptExists ?? (() => existsSync(options.scriptPath))
+  let inFlight: Promise<WindowRaiseResult> | undefined
+  const run = (): Promise<WindowRaiseResult> => {
+    if (options.scriptPath.length === 0 || !scriptExists()) {
       return Promise.resolve({ ok: false, reason: 'helper-missing' })
     }
     const parentPid = options.parentPid ?? process.ppid
@@ -87,5 +92,12 @@ export function createWin32WindowRaiser(
         finish(code === 0 ? { ok: true } : { ok: false, reason: 'exit' })
       })
     })
+  }
+  return () => {
+    if (inFlight !== undefined) return inFlight
+    inFlight = run().finally(() => {
+      inFlight = undefined
+    })
+    return inFlight
   }
 }
