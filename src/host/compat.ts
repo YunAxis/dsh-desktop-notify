@@ -9,12 +9,12 @@ import { SUPPORTED_DSH_RANGE } from '../shared/version.ts'
 /**
  * Whether this runtime version is inside the published compatibility window.
  *
- * A prerelease is accepted only when the comparator names a prerelease of the
- * same version tuple, which is how semver keeps `0.2.3-rc.1` from being
- * silently treated as `0.2.3`.
+ * DSH itself evaluates plugin `engines.dsh` with `includePrerelease: true`;
+ * match that so a prerelease host line such as `0.3.0-rc.1` is accepted by the
+ * self-check exactly when the host accepts the plugin.
  */
 export function isSupportedDshVersion(version: string): boolean {
   const normalized = version.trim()
   if (valid(normalized) === null) return false
-  return satisfies(normalized, SUPPORTED_DSH_RANGE)
+  return satisfies(normalized, SUPPORTED_DSH_RANGE, { includePrerelease: true })
 }

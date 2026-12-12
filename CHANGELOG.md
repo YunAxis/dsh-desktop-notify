@@ -13,6 +13,8 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 ### Changed
 
 - The declared DSH lower bound is now `0.2.2-rc.2`. DSH 0.2.2-rc.1 has no route-level `auth` parameter, so the data routes would be anonymous there; rc.2 is the first release whose `webserver/authorize` admission protects them. `connection.requestRejection`, cited by the listing note, was removed in rc.2.
+- The declared DSH window now extends to `0.3.1`. The self-check evaluates prereleases with `includePrerelease`.
+- `engines.node` now declares both LTS baselines: `^24.9.0 || >=26.0.0`. CI verifies the minimum and current Node 24/26 releases.
 
 ### Fixed
 
@@ -21,6 +23,10 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 - `/dnotify/raise` now requires an owner Peer and a loopback request. A required data route also refuses a request that reaches its guard without a Peer, so a host that ignores the route `auth` field (0.2.2-rc.1) cannot expose the data routes anonymously even if the version check is bypassed.
 - The Windows raise helper now verifies `IsWindowVisible`, falls back to `dsh://open` when it cannot restore a window, and coalesces concurrent raises; the page client also coalesces requests and waits long enough for the helper to finish.
 - Desktop page-level clicks now restore the actual Electron main window on Windows: the Host runs a fixed PowerShell helper that enumerates the parent process's `Chrome_WidgetWin_1` windows and calls `ShowWindow`. The earlier `dsh://open` launch returns success but does not reliably reach the owning process when spawned from the Host job object; the protocol remains the fallback on macOS and Linux.
+- The Firefox restart helper now closes all visible Firefox windows and waits for every Firefox process to exit before relaunching the target profile with `-new-instance`.
+- `/dnotify/uninstall-windows` now also requires the local owner and a loopback request.
+- A failed Windows native probe now attempts one `show` instead of dropping the first notification; a real backend failure is still reported.
+- The startup brief now subtracts plugins the market is set never to remind about. It reads the market notification snapshot best-effort and falls back to the public count when unavailable.
 
 ### Known limitations
 
@@ -174,7 +180,7 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 - DSH Desktop paths have not been tested on a real desktop build.
 - DSH Desktop without an attached page can only raise the shell window; `dsh://open` carries no session parameter.
 - DSH Desktop native clicks have not been exercised end-to-end: Windows Toast reaches `/dnotify/click`, which reports `desktop-unsupported`; the `/dnotify/activate` raise-and-deliver path is covered by tests, not by a real desktop click.
-- DSH 0.2.3 is inside the declared compatibility range but has not been exercised.
+- DSH 0.3.0-rc.1 host APIs were checked statically; the packaged desktop shell was not exercised end-to-end.
 - DSH 0.2.2 has no public client entry for the Settings dialog, so the `settings-plugins` target reports unavailable instead of guessing at DOM.
 - Windows Toast display costs roughly 600 ms per notification because the helper is a short-lived PowerShell process.
 - Firefox on Windows: keep `alerts.useSystemBackend.windows.notificationserver.enabled=false`. With `false`, the click reaches the page and restores the window, but Windows does not grant the browser foreground permission, so the window may stay behind other applications. With `true`, the Windows Notification Server owns the click and the page/Service Worker never receives it; even the restore does not happen. The plugin keeps the `false` behavior and does not forge foreground rights.

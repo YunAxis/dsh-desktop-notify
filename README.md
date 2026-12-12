@@ -6,8 +6,8 @@ DDN 为 DSH 会话事件推送桌面通知，并附带快捷跳转和聚焦静�
 
 ## 兼容性
 
-- DSH `0.2.2-rc.5`；声明兼容 `>=0.2.2-rc.2 <=0.2.3`；
-- Node.js `24.9` 或更新版本；
+- DSH `0.3.0-rc.1`；声明兼容 `>=0.2.2-rc.2 <=0.3.1`；
+- Node.js `^24.9.0 || >=26.0.0`；
 - 支持平台 Windows 10/11、Linux；
 
 ## 通知格式
@@ -65,7 +65,7 @@ Release 附件中的 `dsh-desktop-notify-<版本>.tgz` 是预构建包，安装�
 
 ### Firefox 问题
 
-仅 Firefox on Windows 显示「Firefox 兼容性设置」；只有浏览器与 DSH 宿主在同一台机器时可写入。「设置并重启」在默认 profile 的 `user.js` 写入 `alerts.useSystemBackend.windows.notificationserver.enabled=false` 的标记块，并先删除块外同名的 `user_pref` 行，保证标记块里的值生效；随后只关闭使用该 profile 的 Firefox 窗口并正常重启，其它 profile 的 Firefox 保持运行。「撤回并重启」把标记块里的值写回 `true`。关闭失败或进程仍在时需手动重启，插件不强杀。
+仅 Firefox on Windows 显示「Firefox 兼容性设置」；只有浏览器与 DSH 宿主在同一台机器时可写入。「设置并重启」在默认 profile 的 `user.js` 写入 `alerts.useSystemBackend.windows.notificationserver.enabled=false` 的标记块，并删除块外同名的 `user_pref` 行。随后关闭所有 Firefox 窗口，等待全部 Firefox 进程退出，再用 `-new-instance` 和该 profile 重启并打开 DSH 页面。任一窗口拒绝关闭或进程未退出时不重启，需手动关闭 Firefox 后重试，插件不强杀。「撤回并重启」把标记块里的值写回 `true`。
 
 浏览器与 DSH 不在同一设备时不写入宿主文件，也不重启宿主 Firefox，需要在该浏览器所在机器手动设置。
 

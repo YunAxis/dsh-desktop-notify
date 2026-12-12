@@ -5,4 +5,4 @@
 export const PLUGIN_VERSION = '3.0.0-rc.5'
 
 /** DSH runtime versions this plugin accepts; mirrored by package.json `engines.dsh`. */
-export const SUPPORTED_DSH_RANGE = '>=0.2.2-rc.2 <=0.2.3'
+export const SUPPORTED_DSH_RANGE = '>=0.2.2-rc.2 <=0.3.1'

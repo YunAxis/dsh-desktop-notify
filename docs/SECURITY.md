@@ -30,7 +30,7 @@ https://github.com/YunAxis/dsh-desktop-notify/security/advisories/new
 
 ## 鉴权模型
 
-- 每条路由显式声明 `anonymous`、`required` 或 `deny`；未知路径拒绝。DSH 0.2.2-rc.2 起宿主在 handler 之前用 `webserver/authorize` 裁决 `auth`；0.2.2-rc.1 没有路由级 `auth` 参数，因此插件把 `engines.dsh` 下限提高到 `0.2.2-rc.2`。`connection.requestRejection` 已在 rc.2 移除，不是可用的路由准入接口。
+- 每条路由显式声明 `anonymous`、`required` 或 `deny`；未知路径拒绝。DSH 0.2.2-rc.2 起宿主在 handler 之前用 `webserver/authorize` 裁决 `auth`；0.2.2-rc.1 没有路由级 `auth` 参数，因此兼容下限是 `0.2.2-rc.2`，上界是 `0.3.1`。
 - OS 入口使用 HMAC-SHA256 令牌：`ddn1.<payload>.<signature>`。payload 绑定目标、受众（origin）、过期时间与随机 id；签名使用常量时间比较。
 - 令牌一次性：`/click`、`/activate` 与原生激活共用一个 `jti` 账本，激活前占用，重放返回 409 `token-reused`。没有产生效果的尝试（页面刚断开、打开失败）归还预留，重试语义不变。预留追加写入 `$DSH_HOME/state/dsh-desktop-notify/consumed.jsonl`（0600，写入后 fsync）并在启动时重放，所以重启前用过的令牌在重启后仍被拒绝；重放时清理过期记录，崩溃留下的半行记录被丢弃。有效预留达到 4096 条，或日志不可读、不可写、含损坏的完整行时按 fail-closed 返回 503 `token-store-unavailable`，不淘汰仍有效的记录；恢复方式是修复或删除该日志后重启，删除等于放弃跨重启的重放保护。
 - 令牌密钥保存在 DSH 状态目录，权限 0600；不进入日志、通知、账本或配置。读取时先 `lstat` 拒绝符号链接（含 Windows 重解析点），再按描述符校验设备/文件标识与单一硬链接；POSIX 上还要求当前用户所有、权限 0600（宽松时 `fchmod` 收敛），Windows 上由状态目录 ACL 承担属主隔离。不符合的文件被替换而不是信任。
@@ -49,7 +49,7 @@ https://github.com/YunAxis/dsh-desktop-notify/security/advisories/new
 ### 本机文件与进程边界
 
 - 令牌密钥、状态目录与 Firefox profile 的写入都先确认目标身份；路径解析与权限检查见上。
-- 重启 Firefox 时只关闭“进程名为 firefox、可执行文件是绝对路径下仍存在的 firefox.exe”的窗口，并用同一份 exe 启动；窗口类名本身不作为身份证明。
+- 重启 Firefox 时关闭所有可见窗口，校验进程名为 firefox、可执行文件是绝对路径下仍存在的 firefox.exe；全部 Firefox 进程退出后用同一份 exe 与 `-new-instance` 启动。窗口类名本身不作为身份证明。
 - `powershell.exe` 与 `reg.exe` 使用 `%SystemRoot%` 下的绝对路径，不经过 `PATH` 查找；缺少该环境变量时回退为程序名。
 - Windows Toast 展示经过并发上限（3 并发、8 排队、5 秒等待）；注册失败后 30 秒内不重试，避免循环调用放大为进程风暴。
 
@@ -76,7 +76,7 @@ https://github.com/YunAxis/dsh-desktop-notify/security/advisories/new
 
 ## 平台约束
 
-- Windows 原生后端在首次原生投递时向当前用户 HKCU 写入 AUMID，并在后台注册兼容用的 `dsh-notify:` 协议；协议键写入 `Owner` 标记，发现属于其它程序时报告冲突而不覆盖，`/dnotify/uninstall-windows` 在确认后只删除本插件所有的键。宿主还把当前监听端口写入 `%LOCALAPPDATA%\dsh-desktop-notify\activate-port`，协议转发脚本只向该端口发送令牌，URI 端口不符即拒绝，避免任意页面借协议把令牌导向其它回环端口。无按钮通知只依赖 AUMID；协议注册失败不阻断显示，由 `/status` 报告 click 失败阶段。Web 运行时的 Toast 点击实际打开回环 `/dnotify/click`，不依赖该协议；桌面端 launch 为 `dsh://open`，宿主未注册该入口时 launch 记为 `unavailable`，Toast 显示但点击不生效。注册内容不含通知正文或令牌。
+- Windows 原生后端在首次原生投递时向当前用户 HKCU 写入 AUMID，并在后台注册兼容用的 `dsh-notify:` 协议；协议键写入 `Owner` 标记，发现属于其它程序时报告冲突而不覆盖，`/dnotify/uninstall-windows` 在确认后只删除本插件所有的键；该路由要求本机 owner 与回环来源。宿主还把当前监听端口写入 `%LOCALAPPDATA%\dsh-desktop-notify\activate-port`，协议转发脚本只向该端口发送令牌，URI 端口不符即拒绝，避免任意页面借协议把令牌导向其它回环端口。无按钮通知只依赖 AUMID；协议注册失败不阻断显示，由 `/status` 报告 click 失败阶段。Web 运行时的 Toast 点击实际打开回环 `/dnotify/click`，不依赖该协议；桌面端 launch 为 `dsh://open`，宿主未注册该入口时 launch 记为 `unavailable`，Toast 显示但点击不生效。注册内容不含通知正文或令牌。
 - DSH Desktop 页面使用 `dsh-app://app`；Service Worker 不可用，页面不能聚焦隐藏窗口。桌面端由宿主抬窗：Windows 使用固定 PowerShell helper 恢复窗口句柄，其他平台走 `dsh://open`；页面点击先请求 `POST /dnotify/raise`，该路由只接受 owner、回环来源与客户端头，不接收 URL 或载荷。有页面时再通过 SSE 投递目标，无页面时只抬窗。
 - 插件不伪造 Windows 前台权，不使用 `SendInput`、`ALT` 或 `AttachThreadInput`。
 - Firefox 通知兼容性偏好只由 Firefox on Windows 触发，并且只接受从宿主本机回环地址到达、没有 `X-Forwarded-For` 的请求；远程浏览器不写宿主 profile、不重启宿主 Firefox。宿主不是 Windows 时不扫描 Firefox profile。`user.js` 超过 1 MiB、是符号链接或读取失败时拒绝写入并保留原文件；符号链接的目标仍会被读取用于显示当前值，成功写入使用临时文件原子替换。
