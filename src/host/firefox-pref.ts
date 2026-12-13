@@ -65,6 +65,10 @@ export interface FirefoxPrefStatusOptions {
 export interface FirefoxApplyResult {
   readonly snapshot: FirefoxPrefSnapshot
   readonly profilePath: string | null
+  /** Name from `profiles.ini`; the restart helper matches `-P <name>`. */
+  readonly profileName: string | null
+  /** Whether a process without `-profile` belongs to this profile. */
+  readonly defaultProfile: boolean
   /** Set when the existing user.js could not be read or replaced safely. */
   readonly error?: FirefoxPrefError
 }
@@ -435,12 +439,14 @@ export function createFirefoxPrefManager(options: FirefoxPrefOptions = {}): Fire
       const profile = profiles()[0]
       const snapshot = snapshotOf(profile, supported, local)
       if (!supported || !local || profile === undefined) {
-        return { snapshot, profilePath: null }
+        return { snapshot, profilePath: null, profileName: null, defaultProfile: false }
       }
       const error = writeBlock(join(profile.path, 'user.js'), action !== 'set')
       return {
         snapshot: snapshotOf(profile, supported, local),
         profilePath: error === null ? profile.path : null,
+        profileName: profile.name,
+        defaultProfile: profile.default,
         ...(error === null ? {} : { error }),
       }
     },

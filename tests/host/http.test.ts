@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 苏拾柒 and 沐云Mvyvn
 
+import type { IncomingMessage } from 'node:http'
+import { Readable } from 'node:stream'
 import { describe, expect, it } from 'vitest'
-import { isLoopbackRequest, isSameOrigin } from '../../src/host/routes/http.ts'
+import { isLoopbackRequest, isSameOrigin, readBoundedBody } from '../../src/host/routes/http.ts'
 import { fakeRequest } from './fake-http.ts'
 
 describe('route origin admission', () => {
@@ -53,5 +55,35 @@ describe('loopback detection', () => {
         }),
       ),
     ).toBe(false)
+  })
+})
+
+describe('bounded body reader', () => {
+  it('reads a body within the limit', async () => {
+    const req = Readable.from([Buffer.from('{"a":1}')]) as unknown as IncomingMessage
+    await expect(readBoundedBody(req, 64)).resolves.toEqual({ ok: true, text: '{"a":1}' })
+  })
+
+  it('drains an oversized body without destroying the stream', async () => {
+    const stream = new Readable({ read() {} })
+    stream.push(Buffer.alloc(64, 0x61))
+    await expect(readBoundedBody(stream as unknown as IncomingMessage, 32)).resolves.toEqual({
+      ok: false,
+      reason: 'too-large',
+    })
+    expect(stream.destroyed).toBe(false)
+    stream.destroy()
+  })
+
+  it('reports a broken stream as unreadable', async () => {
+    const stream = new Readable({
+      read() {
+        this.destroy(new Error('boom'))
+      },
+    })
+    await expect(readBoundedBody(stream as unknown as IncomingMessage, 64)).resolves.toEqual({
+      ok: false,
+      reason: 'unreadable',
+    })
   })
 })

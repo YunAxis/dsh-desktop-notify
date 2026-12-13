@@ -155,25 +155,49 @@ export type BodyRead =
  * Collect a bounded UTF-8 body. The stream is drained after an overflow so the
  * refusal is a readable response instead of a socket reset.
  */
-export async function readBoundedBody(
+export function readBoundedBody(
   req: IncomingMessage,
   maxBytes: number = LIMITS.requestBodyBytes,
 ): Promise<BodyRead> {
-  const chunks: Buffer[] = []
-  let size = 0
-  try {
-    for await (const chunk of req as AsyncIterable<Buffer>) {
+  return new Promise<BodyRead>((resolve) => {
+    const chunks: Buffer[] = []
+    let size = 0
+    let settled = false
+    const cleanup = (): void => {
+      req.off('data', onData)
+      req.off('end', onEnd)
+      req.off('aborted', onAborted)
+      req.off('close', onClose)
+    }
+    const settle = (value: BodyRead): void => {
+      if (settled) return
+      settled = true
+      cleanup()
+      resolve(value)
+    }
+    const onData = (chunk: Buffer): void => {
       size += chunk.byteLength
       if (size > maxBytes) {
+        // Stop collecting but let the rest arrive: a `for await` early return
+        // would destroy the stream and turn the 413 into a connection reset.
+        settle({ ok: false, reason: 'too-large' })
         req.resume()
-        return { ok: false, reason: 'too-large' }
+        return
       }
       chunks.push(chunk)
     }
-  } catch {
-    return { ok: false, reason: 'unreadable' }
-  }
-  return { ok: true, text: Buffer.concat(chunks, size).toString('utf8') }
+    const onEnd = (): void => {
+      settle({ ok: true, text: Buffer.concat(chunks, size).toString('utf8') })
+    }
+    const onError = (): void => settle({ ok: false, reason: 'unreadable' })
+    const onAborted = (): void => settle({ ok: false, reason: 'unreadable' })
+    const onClose = (): void => settle({ ok: false, reason: 'unreadable' })
+    req.on('data', onData)
+    req.on('end', onEnd)
+    req.on('error', onError)
+    req.on('aborted', onAborted)
+    req.on('close', onClose)
+  })
 }
 
 /** Parse a JSON body; a non-JSON body is a validation failure, not an exception. */

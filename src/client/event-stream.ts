@@ -15,6 +15,15 @@
 import type { Delivery, HelloData, NavigateCommand } from '../shared/contract.ts'
 import { type ClickTarget, decodeTarget } from '../shared/target.ts'
 
+/**
+ * A stream that receives no bytes for this long is treated as half-open.
+ * The host writes a keepalive comment every few seconds, so a live stream
+ * never comes close; a socket abandoned by a sleeping laptop or a NAT timeout
+ * would otherwise hang in `read()` forever while `connecting` blocks every
+ * other recovery path.
+ */
+export const STREAM_IDLE_TIMEOUT_MS = 60_000
+
 /** One parsed SSE block. */
 export interface SseMessage {
   readonly event: string
@@ -205,6 +214,7 @@ export function createEventStream(options: EventStreamOptions): EventStream {
   let stopped = false
   let connecting = false
   let open = false
+  let activeReader: ReadableStreamDefaultReader<Uint8Array> | null = null
   let connectSeq = 0
   let failures = 0
 
@@ -295,12 +305,33 @@ export function createEventStream(options: EventStreamOptions): EventStream {
       open = true
       options.onState?.('open')
       const reader = response.body.getReader()
+      activeReader = reader
       const decoder = new TextDecoder()
       const parser = createSseParser(handle, options.onPing)
-      while (!disposed && !stopped) {
-        const { done, value } = await reader.read()
-        if (done) break
-        parser.push(decoder.decode(value, { stream: true }))
+      let idle: ReturnType<typeof setTimeout> | null = null
+      const clearIdle = (): void => {
+        if (idle !== null) {
+          clearTimeout(idle)
+          idle = null
+        }
+      }
+      try {
+        while (!disposed && !stopped) {
+          idle = setTimeout(() => {
+            controllerForRun.abort()
+            void reader.cancel().catch(() => undefined)
+          }, STREAM_IDLE_TIMEOUT_MS)
+          let chunk: ReadableStreamReadResult<Uint8Array>
+          try {
+            chunk = await reader.read()
+          } finally {
+            clearIdle()
+          }
+          if (chunk.done) break
+          parser.push(decoder.decode(chunk.value, { stream: true }))
+        }
+      } finally {
+        clearIdle()
       }
     } catch {
       // Abort and network errors both land here; only a running, not-yet-
@@ -359,6 +390,8 @@ export function createEventStream(options: EventStreamOptions): EventStream {
       disposed = true
       clearRetry()
       controller?.abort()
+      void activeReader?.cancel().catch(() => undefined)
+      activeReader = null
       options.window.removeEventListener('online', onOnline)
       options.document.removeEventListener('visibilitychange', onVisibility)
       listening = false

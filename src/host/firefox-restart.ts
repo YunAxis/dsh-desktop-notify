@@ -7,11 +7,14 @@
  * A preference change is only read when a Firefox process starts. Closing a
  * subset of windows leaves the old process running, and a later launch can be
  * absorbed by that process without reading `user.js`. The helper therefore
- * closes every visible Firefox window with `WM_CLOSE`, waits for every Firefox
- * process to exit, and only then relaunches the target profile with
- * `-new-instance`. It never force-kills a process. If a window refuses to close
- * (a save prompt, a modal) or a process remains, the caller gets a failure and
- * must ask the user to close Firefox manually.
+ * closes the target profile's windows with `WM_CLOSE`, waits for that profile's
+ * processes to exit, and only then relaunches the profile with `-new-instance`.
+ * It never force-kills a process, and never closes a window whose command line
+ * cannot be proven to belong to the target profile: other profiles (or a Beta /
+ * Developer install) might be holding unsaved work. If a window refuses to close
+ * (a save prompt, a modal), a target process stays alive, or the owning command
+ * line cannot be read, the caller gets a failure and must ask the user to close
+ * Firefox manually.
  *
  * The close step runs in PowerShell because only Win32 exposes the window
  * state. The relaunch is a Node `spawn` with an argument array: a profile path
@@ -41,12 +44,29 @@ export interface FirefoxRestartResult {
     | 'no-window'
     | 'no-exe'
     | 'close-failed'
+    | 'close-unknown'
     | 'still-running'
     | 'unsupported'
     | 'spawn-failed'
 }
 
-type ScriptStatus = 'closed' | 'no-window' | 'no-exe' | 'close-failed' | 'still-running'
+/** The profile a restart must target; the executable is relaunched with it. */
+export interface FirefoxRestartTarget {
+  /** Absolute profile directory, as resolved by the preference manager. */
+  readonly path: string
+  /** Profile name from `profiles.ini`, used to match `-P <name>`. */
+  readonly name: string
+  /** Whether this is Firefox's default profile (a process without `-profile`). */
+  readonly default: boolean
+}
+
+type ScriptStatus =
+  | 'closed'
+  | 'no-window'
+  | 'no-exe'
+  | 'close-failed'
+  | 'close-unknown'
+  | 'still-running'
 
 interface ScriptResult {
   readonly status: ScriptStatus
@@ -56,9 +76,13 @@ interface ScriptResult {
 
 export const WINDOWS_SCRIPT = `
 $ErrorActionPreference = 'Stop'
-# A preference change is read only when a new Firefox process starts. Close
-# every visible Firefox window; a launch is allowed only after no Firefox
-# process remains, so the relaunch cannot be absorbed by an old process.
+$TargetPath = $env:DDN_FF_PROFILE
+$TargetName = $env:DDN_FF_NAME
+$TargetDefault = ($env:DDN_FF_DEFAULT -eq '1')
+if ([string]::IsNullOrWhiteSpace($TargetPath) -or -not [System.IO.Path]::IsPathRooted($TargetPath)) {
+  Write-Output 'DDN {"status":"close-unknown"}'
+  exit 5
+}
 Add-Type -TypeDefinition @'
 using System;
 using System.Text;
@@ -99,49 +123,88 @@ $callback = [DdnFirefoxWindows+EnumWindowsProc] {
   return $true
 }
 [void][DdnFirefoxWindows]::EnumWindows($callback, [IntPtr]::Zero)
-if ($windows.Count -eq 0) { Write-Output 'DDN {"status":"no-window"}'; exit 2 }
-$verified = New-Object System.Collections.Generic.List[object]
-$exe = $null
-# A window class is not a process identity: any local process can create a
-# window with that class. Only a window owned by a running firefox.exe whose
-# executable still exists is closed, and that executable is what gets relaunched.
-foreach ($window in $windows) {
-  try {
-    $proc = Get-Process -Id $window.Owner -ErrorAction Stop
-    if ($proc.ProcessName -ne 'firefox') { continue }
-    if ([string]::IsNullOrWhiteSpace($proc.Path)) { continue }
-    $path = $proc.Path
-    if (-not [System.IO.Path]::IsPathRooted($path)) { continue }
-    if ([System.IO.Path]::GetFileName($path) -ne 'firefox.exe') { continue }
-    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
-    if ($null -eq $exe) { $exe = $path }
-    [void]$verified.Add($window)
-  } catch {
-    # A window owner that exits between enumeration and lookup is not fatal.
-  }
+# A window class is not a process identity, and a profile is not a process
+# either. Read every firefox.exe command line, classify the profile it loaded,
+# and close only windows whose process belongs to the requested profile.
+try {
+  $processes = @(Get-CimInstance Win32_Process -Filter "Name = 'firefox.exe'" -ErrorAction Stop)
+} catch {
+  Write-Output 'DDN {"status":"close-unknown"}'
+  exit 5
 }
-if ($verified.Count -eq 0) { Write-Output 'DDN {"status":"no-window"}'; exit 2 }
+$targetPids = New-Object System.Collections.Generic.List[int]
+$exe = $null
+foreach ($process in $processes) {
+  $commandLine = $process.CommandLine
+  if ([string]::IsNullOrWhiteSpace($commandLine)) {
+    # Without a command line the profile is unknown; closing would be a guess.
+    Write-Output 'DDN {"status":"close-unknown"}'
+    exit 5
+  }
+  $profile = [regex]::Match($commandLine, '(?i)(?:^|\\s)-{1,2}profile(?:\\s+|=)(?:"([^"]+)"|(\\S+))')
+  $named = [regex]::Match($commandLine, '(?i)(?:^|\\s)-P(?:\\s+|=)(?:"([^"]+)"|(\\S+))')
+  $isTarget = $false
+  if ($profile.Success) {
+    $value = if ($profile.Groups[1].Success) { $profile.Groups[1].Value } else { $profile.Groups[2].Value }
+    if (-not [System.IO.Path]::IsPathRooted($value)) {
+      Write-Output 'DDN {"status":"close-unknown"}'
+      exit 5
+    }
+    $isTarget = [string]::Equals([System.IO.Path]::GetFullPath($value), [System.IO.Path]::GetFullPath($TargetPath), 'OrdinalIgnoreCase')
+  } elseif ($named.Success) {
+    $value = if ($named.Groups[1].Success) { $named.Groups[1].Value } else { $named.Groups[2].Value }
+    $isTarget = [string]::Equals($value, $TargetName, 'OrdinalIgnoreCase')
+  } else {
+    $isTarget = $TargetDefault
+  }
+  if (-not $isTarget) { continue }
+  $path = $process.ExecutablePath
+  if ([string]::IsNullOrWhiteSpace($path)) {
+    Write-Output 'DDN {"status":"close-unknown"}'
+    exit 5
+  }
+  if (-not [System.IO.Path]::IsPathRooted($path)) {
+    Write-Output 'DDN {"status":"close-unknown"}'
+    exit 5
+  }
+  if ([System.IO.Path]::GetFileName($path) -ne 'firefox.exe') {
+    Write-Output 'DDN {"status":"close-unknown"}'
+    exit 5
+  }
+  if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+    Write-Output 'DDN {"status":"close-unknown"}'
+    exit 5
+  }
+  if ($null -eq $exe) { $exe = $path }
+  [void]$targetPids.Add([int]$process.ProcessId)
+}
+if ($targetPids.Count -eq 0) { Write-Output 'DDN {"status":"no-window"}'; exit 2 }
+$targetWindows = @($windows | Where-Object { $targetPids -contains $_.Owner })
+if ($targetWindows.Count -eq 0) {
+  # Background processes hold the profile lock; WM_CLOSE cannot reach them.
+  Write-Output 'DDN {"status":"still-running"}'
+  exit 4
+}
 $posted = 0
-foreach ($window in $verified) {
+foreach ($window in $targetWindows) {
   if ([DdnFirefoxWindows]::PostMessage($window.Handle, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)) {
     $posted += 1
   }
 }
 if ($posted -eq 0) { Write-Output 'DDN {"status":"close-failed"}'; exit 3 }
-# Wait for every Firefox process, not only the owners of the windows that were
-# closed: a background process or an unenumerated window would keep the old
-# profile loaded and absorb the relaunch without reading user.js.
+# Wait for the target profile's processes only; other profiles keep running.
 $deadline = (Get-Date).AddSeconds(15)
 while ((Get-Date) -lt $deadline) {
   Start-Sleep -Milliseconds 250
-  $alive = @(Get-Process -Name firefox -ErrorAction SilentlyContinue)
+  $alive = @($targetPids | Where-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue })
   if ($alive.Count -eq 0) { break }
 }
-$alive = @(Get-Process -Name firefox -ErrorAction SilentlyContinue)
+$alive = @($targetPids | Where-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue })
 if ($alive.Count -gt 0) {
   Write-Output 'DDN {"status":"still-running"}'
   exit 4
 }
+if ($null -eq $exe) { Write-Output 'DDN {"status":"no-exe"}'; exit 6 }
 $payload = @{ status = 'closed'; exe = $exe } | ConvertTo-Json -Compress
 Write-Output ('DDN ' + $payload)
 `
@@ -156,7 +219,12 @@ export function parseRestartOutput(stdout: string): ScriptResult | null {
       const parsed: unknown = JSON.parse(line.slice(OUTPUT_MARKER.length))
       if (typeof parsed !== 'object' || parsed === null) continue
       const status = (parsed as { status?: unknown }).status
-      if (status === 'no-window' || status === 'no-exe' || status === 'close-failed') {
+      if (
+        status === 'no-window' ||
+        status === 'no-exe' ||
+        status === 'close-failed' ||
+        status === 'close-unknown'
+      ) {
         return { status }
       }
       if (status === 'still-running') return { status }
@@ -181,12 +249,21 @@ export function firefoxLaunchArgs(profilePath: string, reopenUrl?: string): stri
   ]
 }
 
-async function closeAndGetExecutable(): Promise<ScriptResult> {
+async function closeAndGetExecutable(target: FirefoxRestartTarget): Promise<ScriptResult> {
   try {
     const { stdout } = await run(
       windowsPowerShellPath(),
       ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', WINDOWS_SCRIPT],
-      { timeout: 25_000, windowsHide: true },
+      {
+        timeout: 25_000,
+        windowsHide: true,
+        env: {
+          ...process.env,
+          DDN_FF_PROFILE: target.path,
+          DDN_FF_NAME: target.name,
+          DDN_FF_DEFAULT: target.default ? '1' : '0',
+        },
+      },
     )
     return parseRestartOutput(stdout) ?? { status: 'close-failed' }
   } catch (error) {
@@ -236,17 +313,17 @@ async function launchFirefox(
   }
 }
 
-/** Restart Firefox for `profilePath`, optionally reopening the DSH page. */
+/** Restart Firefox for `target`, optionally reopening the DSH page. */
 export async function restartFirefox(
-  profilePath: string,
+  target: FirefoxRestartTarget,
   reopenUrl?: string,
   platform: NodeJS.Platform = process.platform,
 ): Promise<FirefoxRestartResult> {
   if (platform !== 'win32') return { ok: false, reason: 'unsupported' }
-  const closed = await closeAndGetExecutable()
+  const closed = await closeAndGetExecutable(target)
   if (closed.status !== 'closed' || closed.exe === undefined) {
     return { ok: false, reason: closed.status === 'closed' ? 'no-exe' : closed.status }
   }
-  const launched = await launchFirefox(closed.exe, profilePath, reopenUrl)
+  const launched = await launchFirefox(closed.exe, target.path, reopenUrl)
   return launched ? { ok: true } : { ok: false, reason: 'spawn-failed' }
 }

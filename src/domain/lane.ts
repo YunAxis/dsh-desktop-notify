@@ -13,13 +13,7 @@
  */
 
 import type { Runtime } from '../shared/contract.ts'
-import {
-  type DeliveryPage,
-  deliveryRefusal,
-  isLive,
-  pickAttachedPage,
-  pickDeliveryPage,
-} from './page-selection.ts'
+import { type DeliveryPage, deliveryRefusal, pickDeliveryPage } from './page-selection.ts'
 import { type SilenceMode, type SilenceReason, silenceReason } from './silence.ts'
 
 /** The one channel a notification takes. */
@@ -63,14 +57,18 @@ export function decideLane(input: LaneInput): Lane {
   if (reason !== null) return { kind: 'silent', reason }
   if (!input.browser) return { kind: 'native', reason: 'browser-disabled' }
   if (input.runtime === 'desktop') {
-    const attached = pickAttachedPage(input.pages)
-    if (attached === undefined) return { kind: 'native', reason: 'desktop-no-page' }
-    // Electron shows page notifications without a permission gate, but a page
-    // that stopped reporting is a frozen window: writing into its stream would
-    // lose the notification, so the native entrance takes it instead.
-    return isLive(attached, input.now)
-      ? { kind: 'browser', pageId: attached.pageId }
-      : { kind: 'native', reason: 'page-idle' }
+    // A desktop page still has to be able to *show* a notification. Electron
+    // usually grants permission, but a renderer that reported
+    // `browserReady: false` (permission denied, a failed Notification) would
+    // fail every delivery while the native entrance waits. Enforce the same
+    // delivery predicate as web, then translate the refusal for diagnostics.
+    const page = pickDeliveryPage(input.pages, input.now)
+    if (page !== undefined) return { kind: 'browser', pageId: page.pageId }
+    const refusal = deliveryRefusal(input.pages)
+    return {
+      kind: 'native',
+      reason: refusal === 'no-page' ? 'desktop-no-page' : refusal,
+    }
   }
   const page = pickDeliveryPage(input.pages, input.now)
   return page === undefined

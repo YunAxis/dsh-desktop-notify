@@ -92,11 +92,17 @@ async function readMarket(timeoutMs: number): Promise<number | null> {
       Math.min(NOTIFICATION_STATE_TIMEOUT_MS, Math.floor(remaining)),
     )
     if (quiet.size === 0) return count
-    return summary.packages.reduce((total, row) => {
+    // The deduction is only sound when the snapshot enumerates exactly the
+    // updates the public count announced. A shorter or longer list means the
+    // two endpoints disagree, and silently subtracting rows can report a
+    // smaller number than the user can install; keep the public count then.
+    if (summary.packages.length !== count) return count
+    const remainingCount = summary.packages.reduce((total, row) => {
       if (typeof row !== 'object' || row === null) return total
       const name = (row as { name?: unknown }).name
       return typeof name === 'string' && quiet.has(name) ? total : total + 1
     }, 0)
+    return Math.max(0, Math.min(count, remainingCount))
   } catch {
     return null
   }

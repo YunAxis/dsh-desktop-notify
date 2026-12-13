@@ -659,6 +659,10 @@ class LinuxDbusBackend implements NotificationBackend {
     this.#generation += 1
     this.#state = 'closed'
     this.#inbound = Buffer.alloc(0)
+    // Notification ids are scoped to the running notification server. A new
+    // connection may reach a different server that reuses small ids, so an
+    // activation recorded before the failure must not follow the new session.
+    this.#activations.clear()
 
     const auth = this.#auth
     this.#auth = null

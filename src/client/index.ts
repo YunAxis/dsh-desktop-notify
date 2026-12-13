@@ -98,6 +98,9 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
   let reportNow: () => void = () => undefined
   let browserReady = !isFirefoxOnWindows()
   let pageLaneTimer: ReturnType<typeof setTimeout> | null = null
+  let swRetryTimer: ReturnType<typeof setTimeout> | null = null
+  let swRetryDelayMs = 1_000
+  let disposed = false
   /** Connections this page has held; the first one is the load-time report. */
   let helloCount = 0
   const tracker = createSessionTracker({
@@ -277,7 +280,26 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
   }
 
   if (runtime === 'web' && 'serviceWorker' in navigator) {
-    void navigator.serviceWorker.register(SW_URL, { scope: '/' }).catch(() => undefined)
+    // Registration races a host restart: a 502 at load time must not disable
+    // the worker fallback for the life of the page. Retry with a capped ladder
+    // until registration succeeds; `online` resets the ladder below.
+    const registerWorker = (): void => {
+      if (disposed) return
+      void navigator.serviceWorker.register(SW_URL, { scope: '/' }).then(
+        () => {
+          swRetryDelayMs = 1_000
+        },
+        () => {
+          if (disposed || swRetryTimer !== null) return
+          swRetryTimer = setTimeout(() => {
+            swRetryTimer = null
+            registerWorker()
+          }, swRetryDelayMs)
+          swRetryDelayMs = Math.min(swRetryDelayMs * 2, 30_000)
+        },
+      )
+    }
+    registerWorker()
     navigator.serviceWorker.addEventListener('message', onWorkerMessage)
   }
 

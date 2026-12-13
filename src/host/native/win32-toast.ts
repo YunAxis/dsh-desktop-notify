@@ -89,6 +89,21 @@ const REGISTRATION_RETRY_MS = 30_000
 /** Registry reads and writes are local and cheap; still bounded. */
 const REGISTRY_TIMEOUT_MS = 5_000
 
+/**
+ * `reg.exe` reports both "key not found" and "query failed" as a non-zero exit
+ * with localized stderr, so ownership is confirmed through the registry
+ * provider instead. Exit codes: 10 absent, 12 ours, 13 another owner, 14 unknown.
+ */
+const OWNER_QUERY_SCRIPT = [
+  "$ErrorActionPreference = 'Stop'",
+  `$key = 'HKCU:\\Software\\Classes\\${CLICK_SCHEME}'`,
+  'if (-not (Test-Path -LiteralPath $key)) { exit 10 }',
+  'try { $owner = (Get-Item -LiteralPath $key).GetValue("Owner") } catch { exit 14 }',
+  'if ($null -eq $owner) { exit 13 }',
+  `if ($owner -eq '${REGISTRY_OWNER}') { exit 12 }`,
+  'exit 13',
+].join('; ')
+
 /** Captured stdout is diagnostic only, so it stays bounded. */
 const OUTPUT_CAP = 8 * 1024
 
@@ -821,27 +836,49 @@ class Win32ToastBackend implements NotificationBackend {
     if (!existsSync(scriptPath)) return false
     const writes = clickWrites(scriptPath)
     if (writes === null) return false
-    if (!(await this.ownsClickKey())) return false
+    const owner = await this.clickKeyOwner()
+    if (owner !== 'ours' && owner !== 'absent') {
+      this.clickConflicted = owner === 'other'
+      return false
+    }
+    this.clickConflicted = false
     return this.writeValues(writes)
   }
 
   /**
-   * A key carrying another program's owner is left untouched: overwriting it
-   * would break that program's links, and an uninstall would delete its key.
+   * Who owns the click protocol key. A key carrying another program's owner is
+   * left untouched: overwriting it would break that program's links, and an
+   * uninstall would delete its key. An owner that cannot be established is
+   * reported as unknown, never assumed to be absent: a failed `reg query` must
+   * not turn a foreign key into one this plugin may overwrite or delete.
    */
-  private async ownsClickKey(): Promise<boolean> {
+  private async clickKeyOwner(): Promise<'ours' | 'other' | 'absent' | 'unknown'> {
+    const key = `HKCU\\Software\\Classes\\${CLICK_SCHEME}`
     const outcome = await this.runProcess({
       file: this.regPath,
-      args: regQueryArgs(`HKCU\\Software\\Classes\\${CLICK_SCHEME}`, 'Owner'),
+      args: regQueryArgs(key, 'Owner'),
       timeoutMs: REGISTRY_TIMEOUT_MS,
     })
-    if (outcome.kind !== 'ok') {
-      this.clickConflicted = false
-      return true
+    if (outcome.kind === 'ok') {
+      const owner = parseRegQueryValue(outcome.stdout, 'Owner')
+      return owner === REGISTRY_OWNER ? 'ours' : 'other'
     }
-    const owner = parseRegQueryValue(outcome.stdout, 'Owner')
-    this.clickConflicted = owner !== null && owner !== REGISTRY_OWNER
-    return !this.clickConflicted
+    const probe = await this.runProcess({
+      file: this.powershellPath,
+      args: [
+        '-NoProfile',
+        '-NonInteractive',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-Command',
+        OWNER_QUERY_SCRIPT,
+      ],
+      timeoutMs: REGISTRY_TIMEOUT_MS,
+    })
+    if ((probe.kind === 'ok' || probe.kind === 'exit') && probe.code === 10) return 'absent'
+    if ((probe.kind === 'ok' || probe.kind === 'exit') && probe.code === 12) return 'ours'
+    if ((probe.kind === 'ok' || probe.kind === 'exit') && probe.code === 13) return 'other'
+    return 'unknown'
   }
 
   /**
@@ -854,7 +891,9 @@ class Win32ToastBackend implements NotificationBackend {
   async unregister(): Promise<boolean> {
     if (this.platform !== 'win32') return false
     try {
-      if (!(await this.ownsClickKey()) || this.clickConflicted) return false
+      const owner = await this.clickKeyOwner()
+      this.clickConflicted = owner === 'other'
+      if (owner !== 'ours') return false
       const outcome = await this.runProcess({
         file: this.regPath,
         args: ['delete', `HKCU\\Software\\Classes\\${CLICK_SCHEME}`, '/f'],
