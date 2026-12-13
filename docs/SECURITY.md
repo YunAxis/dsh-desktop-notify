@@ -76,7 +76,7 @@ https://github.com/YunAxis/dsh-desktop-notify/security/advisories/new
 
 ## 平台约束
 
-- Windows 原生后端在首次原生投递时向当前用户 HKCU 写入 AUMID，并在后台注册兼容用的 `dsh-notify:` 协议；协议键写入 `Owner` 标记，发现属于其它程序时报告冲突而不覆盖，`/dnotify/uninstall-windows` 在确认后只删除本插件所有的键；该路由要求本机 owner 与回环来源。宿主还把当前监听端口写入 `%LOCALAPPDATA%\dsh-desktop-notify\activate-port`，协议转发脚本只向该端口发送令牌，URI 端口不符即拒绝，避免任意页面借协议把令牌导向其它回环端口。无按钮通知只依赖 AUMID；协议注册失败不阻断显示，由 `/status` 报告 click 失败阶段。Web 运行时的 Toast 点击实际打开回环 `/dnotify/click`，不依赖该协议；桌面端 launch 为 `dsh://open`，宿主未注册该入口时 launch 记为 `unavailable`，Toast 显示但点击不生效。注册内容不含通知正文或令牌。
+- Windows 原生后端在首次原生投递时向当前用户 HKCU 写入 AUMID，并在后台注册兼容用的 `dsh-notify:` 协议；协议键写入 `Owner` 标记，发现属于其它程序时报告冲突而不覆盖；归属无法验证（读取失败、未知输出或探测被策略拦截）时同样 fail-closed，不覆盖也不删除，`/dnotify/uninstall-windows` 在确认后只删除本插件所有的键；该路由要求本机 owner 与回环来源。宿主还把当前监听端口写入 `%LOCALAPPDATA%\dsh-desktop-notify\activate-port`，协议转发脚本只向该端口发送令牌，URI 端口不符即拒绝，避免任意页面借协议把令牌导向其它回环端口。无按钮通知只依赖 AUMID；协议注册失败不阻断显示，由 `/status` 报告 click 失败阶段。Web 运行时的 Toast 点击实际打开回环 `/dnotify/click`，不依赖该协议；桌面端 launch 为 `dsh://open`，宿主未注册该入口时 launch 记为 `unavailable`，Toast 显示但点击不生效。注册内容不含通知正文或令牌。
 - DSH Desktop 页面使用 `dsh-app://app`；Service Worker 不可用，页面不能聚焦隐藏窗口。桌面端由宿主抬窗：Windows 使用固定 PowerShell helper 恢复窗口句柄，其他平台走 `dsh://open`；页面点击先请求 `POST /dnotify/raise`，该路由只接受 owner、回环来源与客户端头，不接收 URL 或载荷。有页面时再通过 SSE 投递目标，无页面时只抬窗。
 - 插件不伪造 Windows 前台权，不使用 `SendInput`、`ALT` 或 `AttachThreadInput`。
 - Firefox 通知兼容性偏好只由 Firefox on Windows 触发，并且只接受从宿主本机回环地址到达、没有 `X-Forwarded-For` 的请求；远程浏览器不写宿主 profile、不重启宿主 Firefox。宿主不是 Windows 时不扫描 Firefox profile。`user.js` 超过 1 MiB、是符号链接或读取失败时拒绝写入并保留原文件；符号链接的目标仍会被读取用于显示当前值，成功写入使用临时文件原子替换。

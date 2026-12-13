@@ -53,6 +53,30 @@ describe('Firefox preference manager', () => {
     })
   })
 
+  it('refuses to fall back when the default profile is outside the root', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'ddn-firefox-'))
+    roots.push(root)
+    const outer = await mkdtemp(join(tmpdir(), 'ddn-firefox-outside-'))
+    roots.push(outer)
+    const inside = join(root, 'Profiles', 'p1')
+    await mkdir(inside, { recursive: true })
+    await writeFile(
+      join(root, 'profiles.ini'),
+      `[Profile0]\nName=default\nIsRelative=0\nPath=${outer}\nDefault=1\n\n[Profile1]\nName=other\nIsRelative=1\nPath=Profiles/p1\n`,
+    )
+    const pref = manager(root)
+    expect(pref.status()).toMatchObject({
+      available: false,
+      writable: false,
+      profile: null,
+      reason: 'default-profile-outside-root',
+    })
+    const applied = pref.apply('set')
+    expect(applied.profilePath).toBeNull()
+    expect(applied.defaultProfile).toBe(true)
+    await expect(readFile(join(inside, 'user.js'), 'utf8')).rejects.toThrow()
+  })
+
   it('sets and reverts a managed block without touching other preferences', async () => {
     const { root, user } = await fixture(true)
     const pref = manager(root)

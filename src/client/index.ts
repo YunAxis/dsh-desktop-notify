@@ -321,6 +321,7 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
 
   ctx.effect(
     () => () => {
+      disposed = true
       navigation.dispose()
       presence.dispose()
       stream.dispose()

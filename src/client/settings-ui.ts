@@ -848,15 +848,20 @@ export function registerSettingsUi(ctx: ClientContext, options: SettingsUiOption
             ? { label: '浏览器与 DSH 不在同一设备', tone: 'warn' as const }
             : firefox.reason === 'no-profile'
               ? { label: '未找到默认配置', tone: 'warn' as const }
-              : firefox.reason === 'user-js-symlink'
-                ? { label: '符号链接，无法自动写入', tone: 'warn' as const }
-                : firefox.reason === 'user-js-unreadable'
-                  ? { label: '配置不可安全读取', tone: 'error' as const }
-                  : firefox.available && firefox.writable
-                    ? firefox.configured
-                      ? { label: '已设置', tone: 'ok' as const }
-                      : { label: '未设置', tone: 'warn' as const }
-                    : { label: '不可用', tone: 'error' as const }
+              : firefox.reason === 'default-profile-outside-root'
+                ? {
+                    label: '默认配置位于 Firefox 目录之外，已拒绝写入其他配置',
+                    tone: 'warn' as const,
+                  }
+                : firefox.reason === 'user-js-symlink'
+                  ? { label: '符号链接，无法自动写入', tone: 'warn' as const }
+                  : firefox.reason === 'user-js-unreadable'
+                    ? { label: '配置不可安全读取', tone: 'error' as const }
+                    : firefox.available && firefox.writable
+                      ? firefox.configured
+                        ? { label: '已设置', tone: 'ok' as const }
+                        : { label: '未设置', tone: 'warn' as const }
+                      : { label: '不可用', tone: 'error' as const }
 
     return React.createElement(
       'div',

@@ -442,6 +442,7 @@ export type FirefoxPrefReason =
   | 'not-windows'
   | 'remote'
   | 'no-profile'
+  | 'default-profile-outside-root'
   | 'user-js-unreadable'
   | 'user-js-symlink'
 
