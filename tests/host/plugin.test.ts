@@ -19,7 +19,7 @@ interface Harness {
   readonly disposeAll: () => void
 }
 
-function harness(home: string): Harness {
+function harness(home: string, services: Record<string, unknown> = {}): Harness {
   const routes: WebRouteLike[] = []
   const logs: string[] = []
   const disposers: (() => void)[] = []
@@ -45,8 +45,12 @@ function harness(home: string): Harness {
     },
     effect: (execute) => {
       const dispose = execute()
-      if (typeof dispose === 'function') disposers.push(dispose)
-      return () => undefined
+      if (typeof dispose === 'function') disposers.push(dispose as () => void)
+      return () => {
+        const index = disposers.indexOf(dispose as () => void)
+        if (index >= 0) disposers.splice(index, 1)
+        if (typeof dispose === 'function') dispose()
+      }
     },
     on: () => () => undefined,
     provide: (name, value) => {
@@ -55,7 +59,7 @@ function harness(home: string): Harness {
         provided.delete(name)
       }
     },
-    get: (name) => (name === 'dshHomePath' ? () => home : undefined),
+    get: (name) => (name === 'dshHomePath' ? () => home : services[name]),
   }
   return {
     ctx,
@@ -186,6 +190,14 @@ describe('plugin load', () => {
     const test = harness(dir)
     await expect(apply(test.ctx, { silence: 'nope' })).rejects.toThrow(/silence/)
     expect(test.routes).toHaveLength(0)
+  })
+
+  it('refuses to stay loaded when the host version is known incompatible', async () => {
+    const dir = await home()
+    const test = harness(dir, { dshVersion: '0.2.2-rc.1' })
+    await expect(apply(test.ctx, {})).rejects.toThrow(/self-check failed: dsh-version/)
+    expect(test.provided.has('desktopNotify')).toBe(false)
+    test.disposeAll()
   })
 
   it('wires a verifiable token service and disposes the composition', async () => {

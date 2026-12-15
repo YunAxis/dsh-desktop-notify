@@ -67,6 +67,31 @@ describe('createNavigationQueue', () => {
     expect(test.listeners()).toBe(0)
   })
 
+  it('parks the plugins page until pluginNavigation registers', () => {
+    const test = harness(false)
+    const outcomes: NavigateOutcome[] = []
+    let opened = 0
+    const pluginNavigation = {
+      openList: () => {
+        opened += 1
+      },
+    }
+    createNavigationQueue(test.ctx).dispatch({ kind: 'page', page: 'plugins' }, (outcome) =>
+      outcomes.push(outcome),
+    )
+    expect(outcomes).toEqual([])
+    expect(test.listeners()).toBe(1)
+
+    test.emit('uiWorkspace')
+    expect(outcomes).toEqual([])
+
+    test.services.set('pluginNavigation', pluginNavigation)
+    test.emit('pluginNavigation')
+    expect(outcomes).toEqual([{ ok: true }])
+    expect(opened).toBe(1)
+    expect(test.listeners()).toBe(0)
+  })
+
   it('keeps at most one parked target: the newest replaces the older', () => {
     const test = harness(false)
     const outcomes: NavigateOutcome[] = []

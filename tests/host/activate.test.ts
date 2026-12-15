@@ -141,8 +141,27 @@ describe('createActivator', () => {
     attachPage(test.registry)
     ;(test.hub.sendNavigate as unknown as ReturnType<typeof vi.fn>).mockReturnValue(false)
     const outcome = await test.activator.activate(session, entry)
-    expect(outcome).toEqual({ kind: 'failed', clickId: 'c_0123456789abcdef', reason: 'not-ready' })
+    expect(outcome).toEqual({
+      kind: 'failed',
+      clickId: 'c_0123456789abcdef',
+      reason: 'not-ready',
+      effective: false,
+    })
     expect(test.launcher.open).not.toHaveBeenCalled()
+  })
+
+  it('marks a desktop failure after raising the window as effective', async () => {
+    const test = setup('desktop')
+    attachPage(test.registry, 'desktop')
+    ;(test.hub.sendNavigate as unknown as ReturnType<typeof vi.fn>).mockReturnValue(false)
+    const outcome = await test.activator.activate(session, entry)
+    expect(outcome).toEqual({
+      kind: 'failed',
+      clickId: 'c_0123456789abcdef',
+      reason: 'not-ready',
+      effective: true,
+    })
+    expect(test.launcher.open).toHaveBeenCalledWith('dsh://open')
   })
 
   it('delivers to a stale page while its stream is still attached', async () => {

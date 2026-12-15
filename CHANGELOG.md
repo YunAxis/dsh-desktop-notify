@@ -6,9 +6,44 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 ## [Unreleased]
 
+## [3.0.0-rc.7] - 2026-12-16
+
+### Added
+
+- Windows Web native Toast activation now accepts the host-issued origin for HTTPS and non-loopback binds; when the activation URL cannot be represented, the toast is still shown without a click target and `/status` records the activation failure. A failing WebApp origin lookup no longer strips a desktop `dsh://open` click target.
+
 ### Changed
 
 - DSH `0.3.0-rc.2` is now the adapted host version; the declared range remains `>=0.2.2-rc.2 <=0.3.1`. The `0.3.0-rc.1` to `0.3.0-rc.2` upgrade guide only retires the Computer Use bundle, which this plugin does not use. Host APIs were checked statically; the packaged desktop shell was not exercised end-to-end.
+- URL click targets now have one shared encoded-wire budget across the API, token, activation URL, SSE frame, and Windows Toast. URLs containing control characters are rejected at the target boundary, and a URL that cannot be represented is rejected as `invalid-payload` rather than failing after the notification is shown. Browser redirect locations are normalized before the click is recorded, so non-Latin-1 URL paths no longer fail after a successful ledger write.
+- Reverse proxy deployments use the origin DSH advertises through `webApp`/`webStartup` for origin checks, entry collection, and deep links; preserving Host or configuring DSH's public URL is now explicit. Local-only routes also reject requests carrying any `Forwarded`, `X-Real-IP`, or `X-Forwarded-*` header; SSH tunnels remain documented as local-equivalent.
+- `npm run verify` typechecks tests, enforces domain line coverage, and audits production dependencies in CI; Windows CI and the release workflow are blocking prerequisites.
+- Desktop page selection now applies the same permission and `browserReady` rule as web; an Electron renderer that cannot show notifications falls back to the native lane.
+- Firefox restart now validates every running Firefox process identity, closes all Firefox windows, and relaunches only the profile that received the preference write; an unverifiable process refuses the restart.
+- Service Worker registration retries on a capped 1s–30s ladder, resets when the page comes online, and is cancelled when the page disposes.
+- The settings page and Windows Toast backend are split into focused same-layer modules; public exports and runtime behavior are unchanged.
+
+### Fixed
+
+- Oversized or already-aborted route request bodies are drained with event-driven reads; `error` listeners remain attached until the body settles, and a request that cannot be read returns `unreadable` immediately.
+- Windows protocol-key ownership that cannot be verified is treated as a conflict; the plugin neither overwrites nor deletes a `dsh-notify` key it cannot prove it owns.
+- A 60-second idle read watchdog aborts half-open SSE streams and reconnects; disposing the page cancels an outstanding reader.
+- A market snapshot whose package list disagrees with the public update count, or contains malformed rows, keeps the public count instead of subtracting unverifiable entries.
+- Losing the Linux D-Bus transport clears notification-ID activation mappings, so a reused notification ID cannot trigger an old URL.
+- A profile-level or installation-level default Firefox profile outside the Firefox root (including `profiles.ini`/`installs.ini` indexes and junction/realpath escapes) is refused with `default-profile-outside-root`.
+- Loader-injected schema defaults no longer erase the distinction between an unset field and a user choice: v2 `apiEnabled: false` and the top-level `silence` fallback survive the real Cordis normalization path, and per-kind defaults are used only when no explicit fallback exists.
+- A definitive Windows probe failure (`notifications-disabled`, identity registration failure, missing helper, non-zero helper exit, spawn error, or timeout) no longer falls through to a per-event show attempt; only a probe-level exception (`probe-failed`) may try once.
+- `/click` no longer returns a one-time reservation after it has already redirected the tab, and desktop activation no longer returns a reservation after raising the window. Linux D-Bus keeps an activation mapping while its asynchronous result may still be retryable and ignores results that arrive after the transport generation changed. Consumed-journal compaction writes the temporary file to completion, fsyncs it, atomically replaces the old journal, and fails closed without deleting it first. A window-only `/activate` result is recorded as `focused`; when the window was raised but delivery failed, the response no longer tells the user to click again.
+- The Windows `dsh-notify:` compatibility forwarder now accepts the token and activation-URL sizes allowed by the current budgets, while still refusing clicks when no host port record exists or its directory is unavailable. A webpage that cannot present through either the page API or the worker now reports its browser lane unavailable instead of silently swallowing further notifications.
+- The Linux D-Bus activation path now records click diagnostics through the same ledger/metrics path as protocol and browser clicks, including a distinct `focused` result for a window-only activation.
+- Browser delivery failures now distinguish a vanished SSE stream from a full receive queue and an oversized frame; the API keeps the stable aggregate `dropped` reason for the two backpressure causes while logs and notifier outcomes expose the exact cause.
+- A malformed non-object `click` no longer falls back to the legacy `url` field, and a failed page-level click keeps its target kind via the new optional `targetKind` ACK field instead of overloading `detail`.
+- Firefox preference responses now use the shared reason list, so `default-profile-outside-root` is understood instead of being reported as a read failure.
+- Service Worker fallback opens URL targets directly in the notification click's user activation instead of asking a page without user activation to call `window.open`; a missing `pluginNavigation` service is treated as a startup race and awaited.
+- The startup self-check treats a known-incompatible DSH version or an incomplete route table as fatal; optional degradations remain visible in `/status`.
+- `tsconfig.test.json` is included in `npm run check`, so test fixtures and stale signatures (such as `planActivation`'s removed third parameter) fail the build instead of passing at runtime.
+- Click-ledger appends and rotations are serialized so concurrent clicks cannot lose or reorder diagnostic rows, and pending rows are flushed during plugin disposal.
+- `desktopNotify` reports `ok: false` with `api-disabled` when its switch is off, matching the published API contract.
 
 ## [3.0.0-rc.6] - 2026-12-12
 

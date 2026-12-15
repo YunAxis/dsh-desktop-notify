@@ -47,6 +47,8 @@ export class ClickLedger {
   private readonly maxRecent: number
   private readonly recentRows: ClickRecord[] = []
   private ready: Promise<void> | undefined
+  /** Serializes stat/rotation/append so two clicks cannot interleave a rotation. */
+  private tail: Promise<void> = Promise.resolve()
 
   constructor(options: LedgerOptions) {
     this.path = options.path
@@ -56,21 +58,33 @@ export class ClickLedger {
   }
 
   /** Append one row; failure is swallowed because the click already happened. */
-  async record(row: ClickRecord): Promise<boolean> {
-    this.ready ??= mkdir(dirname(this.path), { recursive: true, mode: 0o700 }).then(
+  record(row: ClickRecord): Promise<boolean> {
+    this.recentRows.push(row)
+    if (this.recentRows.length > this.maxRecent) this.recentRows.shift()
+    const operation = this.tail.then(async () => {
+      this.ready ??= mkdir(dirname(this.path), { recursive: true, mode: 0o700 }).then(
+        () => undefined,
+        () => undefined,
+      )
+      await this.ready
+      try {
+        await this.rotateIfNeeded()
+        await appendFile(this.path, `${JSON.stringify(row)}\n`, { mode: 0o600 })
+        return true
+      } catch {
+        return false
+      }
+    })
+    this.tail = operation.then(
       () => undefined,
       () => undefined,
     )
-    await this.ready
-    this.recentRows.push(row)
-    if (this.recentRows.length > this.maxRecent) this.recentRows.shift()
-    try {
-      await this.rotateIfNeeded()
-      await appendFile(this.path, `${JSON.stringify(row)}\n`, { mode: 0o600 })
-      return true
-    } catch {
-      return false
-    }
+    return operation
+  }
+
+  /** Wait for already-queued diagnostic appends, for composition disposal. */
+  flush(): Promise<void> {
+    return this.tail
   }
 
   /** Recent rows, oldest first. */

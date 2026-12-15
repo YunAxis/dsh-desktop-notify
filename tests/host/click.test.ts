@@ -76,6 +76,16 @@ describe('createClickHandler', () => {
     ])
   })
 
+  it('percent-encodes a non-Latin URL target before writing the redirect header', async () => {
+    const test = clickSetup()
+    const raw = test.token.issue({ kind: 'url', url: 'https://example.com/你好' })
+    const response = new FakeResponse()
+    await test.handler(fakeRequest({ url: `/dnotify/click?t=${raw}` }), response.asResponse())
+    expect(response.statusCode).toBe(302)
+    expect(response.headers.get('location')).toBe('https://example.com/%E4%BD%A0%E5%A5%BD')
+    expect(test.clicks).toMatchObject([{ entry: 'http', result: 'navigated', targetKind: 'url' }])
+  })
+
   it('delivers and sends the system tab into DSH when a page exists', async () => {
     const test = clickSetup()
     test.registry.attach(pageId)
@@ -208,11 +218,13 @@ describe('createClickHandler', () => {
     expect(first.statusCode).toBe(302)
     expect(first.headers.get('location')).toBe(`${ORIGIN}/#dsh-notify=session%3Asession-a`)
     expect(test.clicks).toMatchObject([{ entry: 'http', result: 'not-ready', pageId: pageId }])
-    // The token was not spent: the same URL is answered again, not "reused".
+    // The tab already navigated, so the click has an effect: the token stays
+    // spent and a second click cannot open another navigation.
     const second = new FakeResponse()
     await test.handler(fakeRequest({ url: `/dnotify/click?t=${raw}` }), second.asResponse())
-    expect(second.statusCode).toBe(302)
-    expect(second.body).not.toContain('/token-reused')
+    expect(second.statusCode).toBe(409)
+    expect(second.body).toContain('/token-reused')
+    expect(test.hub.sendNavigate).toHaveBeenCalledTimes(1)
   })
 })
 
@@ -275,6 +287,37 @@ describe('createActivateHandler', () => {
     )
     expect(response.statusCode).toBe(200)
     expect(JSON.parse(response.body)).toEqual({ plan: 'delivered', delivered: true, pageId })
+  })
+
+  it('keeps the token spent when a raised desktop window outlives a failed delivery', async () => {
+    const test = activateSetup('desktop')
+    test.registry.attach(pageId)
+    test.registry.report(pageId, {
+      seq: 1,
+      focused: true,
+      visibility: 'visible',
+      sessionId: null,
+      path: '/',
+      runtime: 'desktop',
+    })
+    vi.mocked(test.hub.sendNavigate).mockReturnValue(false)
+    const raw = test.token.issue({ kind: 'session', sessionId: 'session-a' })
+    const first = new FakeResponse()
+    await test.handler(
+      fakeRequest({ url: `/dnotify/activate?t=${raw}`, method: 'POST' }),
+      first.asResponse(),
+    )
+    expect(first.statusCode).toBe(503)
+    expect(first.body).toContain('本次点击不会重复执行')
+    expect(first.body).not.toContain('请再点一次通知')
+    expect(test.launcher.open).toHaveBeenCalledWith('dsh://open')
+    const replay = new FakeResponse()
+    await test.handler(
+      fakeRequest({ url: `/dnotify/activate?t=${raw}`, method: 'POST' }),
+      replay.asResponse(),
+    )
+    expect(replay.statusCode).toBe(409)
+    expect(replay.body).toContain('/token-reused')
   })
 
   it('reports focused without delivery on a desktop with no page', async () => {

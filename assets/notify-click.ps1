@@ -19,8 +19,8 @@
 #
 # Any page can invoke this protocol with any loopback port, so the host also
 # records the port it listens on in %LOCALAPPDATA%\dsh-desktop-notify\activate-port.
-# When that file exists, the URI port must match it: a page cannot make this
-# script POST a token to a port the host never issued.
+# The URI port must match that record; a missing or mismatched record fails
+# closed unless the explicit diagnostic DSH_DDN_ACTIVATE_BASE override is set.
 #
 # A failure writes one fixed reason to stderr and exits 1: no dialog, no
 # browser fallback, no retry. The host owns the click plan, including opening
@@ -28,8 +28,11 @@
 
 $ErrorActionPreference = 'Stop'
 $scheme = 'dsh-notify:'
-$maxUriLength = 4096
-$maxTokenLength = 2048
+# Keep these in step with the host's token (8 KiB), target wire (4096) and
+# activation URL (8 KiB) budgets. The URI additionally carries the scheme and
+# the /dnotify/activate path, hence the small allowance above 8192.
+$maxUriLength = 8256
+$maxTokenLength = 8192
 $activatePath = '/dnotify/activate'
 
 function Fail([string]$reason) {
@@ -81,20 +84,22 @@ try {
   $port = $base.Port
   if ($override.Length -eq 0) {
     $localAppData = [string]$env:LOCALAPPDATA
-    if ($localAppData.Length -gt 0) {
-      $portFile = Join-Path $localAppData 'dsh-desktop-notify\activate-port'
-      if ([System.IO.File]::Exists($portFile)) {
-        $recorded = ''
-        try { $recorded = ([System.IO.File]::ReadAllText($portFile)).Trim() } catch { Fail 'target-port-mismatch' }
-        if (-not ($recorded -cmatch '^[0-9]{1,5}$')) { Fail 'target-port-mismatch' }
-        $recordedPort = [int]$recorded
-        if ($recordedPort -lt 1 -or $recordedPort -gt 65535) { Fail 'target-port-mismatch' }
-        # The host only trusts the port it wrote; a stale or forged URI port is
-        # refused instead of sending the token somewhere else on loopback.
-        if ($recordedPort -ne $parsed.Port) { Fail 'target-port-mismatch' }
-        $port = $recordedPort
-      }
-    }
+    if ($localAppData.Length -eq 0) { Fail 'target-port-unavailable' }
+    $portFile = Join-Path $localAppData 'dsh-desktop-notify\activate-port'
+    # The recorded port is the only proof that this process is the intended
+    # receiver. A missing record must fail closed: accepting the URI's port
+    # would let any page with a valid token direct the forwarder elsewhere on
+    # loopback.
+    if (-not [System.IO.File]::Exists($portFile)) { Fail 'target-port-unavailable' }
+    $recorded = ''
+    try { $recorded = ([System.IO.File]::ReadAllText($portFile)).Trim() } catch { Fail 'target-port-mismatch' }
+    if (-not ($recorded -cmatch '^[0-9]{1,5}$')) { Fail 'target-port-mismatch' }
+    $recordedPort = [int]$recorded
+    if ($recordedPort -lt 1 -or $recordedPort -gt 65535) { Fail 'target-port-mismatch' }
+    # The host only trusts the port it wrote; a stale or forged URI port is
+    # refused instead of sending the token somewhere else on loopback.
+    if ($recordedPort -ne $parsed.Port) { Fail 'target-port-mismatch' }
+    $port = $recordedPort
   }
 
   $target = 'http://127.0.0.1:' + $port + $activatePath + '?t=' + $token

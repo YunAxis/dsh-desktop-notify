@@ -184,7 +184,14 @@ describe('decideLane', () => {
       for (const mode of modes) {
         for (const snapshot of pages) {
           for (const sessionId of ['session-a', 'session-b', null]) {
-            const lane = decideLane({ runtime, mode, pages: snapshot, sessionId, now: NOW })
+            const lane = decideLane({
+              runtime,
+              mode,
+              browser: true,
+              pages: snapshot,
+              sessionId,
+              now: NOW,
+            })
             expect(['browser', 'native', 'silent']).toContain(lane.kind)
             if (lane.kind === 'browser') expect(lane.pageId).toMatch(/^p_/)
           }

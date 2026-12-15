@@ -101,6 +101,15 @@ describe('parseDelivery', () => {
     expect(parseDelivery(delivery)).toEqual(delivery)
   })
 
+  it('uses the shared encoded wire budget for URL targets', () => {
+    const fits = `https://example.com/${'你'.repeat(300)}`
+    expect(
+      parseDelivery({ ...validDelivery(), target: { kind: 'url', url: fits } })?.target,
+    ).toEqual({ kind: 'url', url: fits })
+    const tooWide = `https://example.com/${'你'.repeat(500)}`
+    expect(parseDelivery({ ...validDelivery(), target: { kind: 'url', url: tooWide } })).toBeNull()
+  })
+
   it('rejects a missing field and a malformed target', () => {
     const withoutTitle = { ...validDelivery() } as Record<string, unknown>
     delete withoutTitle.title
@@ -122,7 +131,7 @@ describe('createEventStream', () => {
     const hello = vi.fn()
     const states: string[] = []
     const fetchImpl = vi.fn(
-      async () =>
+      async (_input: RequestInfo | URL, _init?: RequestInit) =>
         new Response(
           streamOf(
             `event: hello\ndata: {"pageId":"p_0123456789abcdef","serverTimeMs":1,"deliverySeq":0}\n\n`,

@@ -131,8 +131,14 @@ export interface LinuxDbusBackendOptions {
   readonly address?: string | undefined
   /** Transport factory; defaults to a Unix socket. */
   readonly connect?: DbusConnector | undefined
-  /** Receives the opaque activation URL of an accepted click. */
-  readonly onActivate?: ((activationUrl: string) => void) | undefined
+  /**
+   * Receives the opaque activation URL of an accepted click. A boolean or a
+   * resolved boolean means "keep the notification id mapped for another
+   * attempt"; `void` or `false` consumes/forgets the mapping immediately.
+   */
+  readonly onActivate?:
+    | ((activationUrl: string) => undefined | boolean | Promise<boolean>)
+    | undefined
   /**
    * Receives a fixed failure code for an error the backend caught while
    * driving an injected callback. Must not throw; it exists so a bug in the
@@ -231,10 +237,11 @@ class LinuxDbusBackend implements NotificationBackend {
   readonly kind = 'linux-dbus' as const
   readonly #address: UnixBusAddress | null
   readonly #connect: DbusConnector
-  readonly #onActivate: (activationUrl: string) => void
+  readonly #onActivate: (activationUrl: string) => undefined | boolean | Promise<boolean>
   readonly #onError: (reason: string) => void
   readonly #pending = new Map<number, PendingCall>()
   readonly #activations = new Map<number, string>()
+  readonly #pendingActivations = new Set<number>()
 
   #state: BackendState = 'idle'
   #transport: DbusTransport | null = null
@@ -247,7 +254,7 @@ class LinuxDbusBackend implements NotificationBackend {
   constructor(options: LinuxDbusBackendOptions) {
     this.#address = parseSessionBusAddress(options.address ?? resolveSessionBusAddress())
     this.#connect = options.connect ?? connectUnixTransport
-    this.#onActivate = options.onActivate ?? (() => {})
+    this.#onActivate = options.onActivate ?? (() => undefined)
     this.#onError = options.onError ?? (() => {})
   }
 
@@ -332,6 +339,7 @@ class LinuxDbusBackend implements NotificationBackend {
     this.#setup = null
     this.#inbound = Buffer.alloc(0)
     this.#activations.clear()
+    this.#pendingActivations.clear()
 
     const auth = this.#auth
     this.#auth = null
@@ -632,11 +640,52 @@ class LinuxDbusBackend implements NotificationBackend {
     // the daemon provides, and guessing would open a target the user did not
     // click.
     if (activationUrl === undefined) return
-    this.#activations.delete(notificationId)
+    if (this.#pendingActivations.has(notificationId)) return
+    const generation = this.#generation
+
+    const forget = (): void => {
+      // The transport may have been replaced while the callback was in flight.
+      // Notification ids are scoped to one connection, so an old result must
+      // never delete a mapping installed by the new one.
+      if (this.#generation !== generation) return
+      if (this.#activations.get(notificationId) === activationUrl) {
+        this.#activations.delete(notificationId)
+      }
+    }
+    const keep = (value: undefined | boolean): void => {
+      if (value === true) return
+      forget()
+    }
     try {
-      this.#onActivate(activationUrl)
+      const result = this.#onActivate(activationUrl)
+      if (result === undefined || typeof result === 'boolean') {
+        keep(result)
+        return
+      }
+      // A retryable activation is asynchronous (the host token journal and
+      // the click executor are async). Keep the mapping pending until the
+      // result says whether another click should be able to try again.
+      this.#pendingActivations.add(notificationId)
+      void result
+        .then((retryable) => {
+          keep(retryable)
+        })
+        .catch(() => {
+          if (this.#generation !== generation) return
+          // The callback contract catches its own errors. If an injected
+          // handler still rejects, retaining the mapping is safer than losing
+          // a possibly retryable notification; a later attempt will still be
+          // subject to the token journal.
+          this.#onError('activation-handler-failed')
+        })
+        .finally(() => {
+          if (this.#generation === generation) {
+            this.#pendingActivations.delete(notificationId)
+          }
+        })
     } catch {
-      this.#onError('activation-handler-failed')
+      forget()
+      if (this.#generation === generation) this.#onError('activation-handler-failed')
     }
   }
 
@@ -663,6 +712,7 @@ class LinuxDbusBackend implements NotificationBackend {
     // connection may reach a different server that reuses small ids, so an
     // activation recorded before the failure must not follow the new session.
     this.#activations.clear()
+    this.#pendingActivations.clear()
 
     const auth = this.#auth
     this.#auth = null

@@ -18,7 +18,7 @@ import {
   PAGE_ID_PATTERN,
   type PageReport,
 } from '../shared/contract.ts'
-import { SESSION_ID_PATTERN } from '../shared/target.ts'
+import { SESSION_ID_PATTERN, TARGET_KINDS } from '../shared/target.ts'
 
 const PageReportSchema = z
   .object({
@@ -46,6 +46,7 @@ const AckSchema = z
     entry: z.enum(['browser-sw', 'browser-page', 'http', 'protocol', 'desktop']),
     result: z.enum(ACK_RESULTS),
     detail: z.string().max(200).optional(),
+    targetKind: z.enum(TARGET_KINDS).optional(),
   })
   .strict()
 
@@ -73,6 +74,13 @@ export function parsePageReport(value: unknown): ParseResult<PageReport> {
 export function parseAck(value: unknown): ParseResult<AckReport> {
   const parsed = AckSchema.safeParse(value)
   if (!parsed.success) return { ok: false, message: firstIssue(parsed.error) }
-  const { detail, ...rest } = parsed.data
-  return { ok: true, value: detail === undefined ? rest : { ...rest, detail } }
+  const { detail, targetKind, ...rest } = parsed.data
+  return {
+    ok: true,
+    value: {
+      ...rest,
+      ...(detail === undefined ? {} : { detail }),
+      ...(targetKind === undefined ? {} : { targetKind }),
+    },
+  }
 }

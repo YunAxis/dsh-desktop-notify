@@ -15,31 +15,31 @@ describe('planActivation', () => {
   const attached = [page({ pageId: 'p_0000000000000001' })]
 
   it('ignores an empty target instead of opening a window', () => {
-    expect(planActivation({ kind: 'none' }, attached, NOW)).toEqual({ kind: 'ignore' })
+    expect(planActivation({ kind: 'none' }, attached)).toEqual({ kind: 'ignore' })
   })
 
   it('delivers a session target to the attached page', () => {
-    expect(planActivation({ kind: 'session', sessionId: 's-1' }, attached, NOW)).toEqual({
+    expect(planActivation({ kind: 'session', sessionId: 's-1' }, attached)).toEqual({
       kind: 'deliver',
       pageId: 'p_0000000000000001',
     })
   })
 
   it('opens a deep link when no page is attached', () => {
-    expect(planActivation({ kind: 'session', sessionId: 's-1' }, [], NOW)).toEqual({
+    expect(planActivation({ kind: 'session', sessionId: 's-1' }, [])).toEqual({
       kind: 'open-deep-link',
     })
   })
 
   it('ignores attached pages for a url target and always opens it externally', () => {
-    expect(planActivation({ kind: 'url', url: 'https://example.com/' }, attached, NOW)).toEqual({
+    expect(planActivation({ kind: 'url', url: 'https://example.com/' }, attached)).toEqual({
       kind: 'open-url',
       url: 'https://example.com/',
     })
   })
 
   it('opens the built-in page deep link when no page is attached', () => {
-    expect(planActivation({ kind: 'page', page: 'plugins' }, [], NOW)).toEqual({
+    expect(planActivation({ kind: 'page', page: 'plugins' }, [])).toEqual({
       kind: 'open-deep-link',
     })
   })
@@ -50,7 +50,7 @@ describe('planActivation', () => {
       { kind: 'page', page: 'plugins' },
     ] as const
     for (const target of targets) {
-      expect(planActivation(target, attached, NOW).kind).toBe('deliver')
+      expect(planActivation(target, attached).kind).toBe('deliver')
     }
   })
 })

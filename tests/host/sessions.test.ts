@@ -19,6 +19,10 @@ import {
 
 const session = { id: 'session-1', header: { cwd: 'D:/Program/demo-project' } }
 
+type SessionListener = (first: unknown, second?: unknown) => void
+type QuestionListener = (request: unknown, next: () => Promise<unknown>) => unknown
+type SourceListener = SessionListener | QuestionListener
+
 const logger: LoggerLike = {
   debug: () => undefined,
   info: () => undefined,
@@ -310,11 +314,11 @@ describe('intentFromSubagentEnd', () => {
 
 describe('persistent terminals', () => {
   it('notifies terminal start and close from tool events', async () => {
-    const listeners: ((first: unknown, second?: unknown) => void)[] = []
+    const listeners: SessionListener[] = []
     const ctx: SessionSource = {
-      get: (name) => facts.get(name),
-      on: (_event, listener) => {
-        listeners.push(listener)
+      get: (name) => facts.get?.(name),
+      on: (_event: string, listener: SourceListener) => {
+        listeners.push(listener as SessionListener)
         return () => undefined
       },
       effect: (execute) => {
@@ -322,7 +326,10 @@ describe('persistent terminals', () => {
         return () => undefined
       },
     }
-    const notify = vi.fn(async () => ({ lane: 'browser' as const, delivered: true }))
+    const notify = vi.fn<Notifier['notify']>(async () => ({
+      lane: 'browser' as const,
+      delivered: true,
+    }))
     startSessions(ctx, { notify } as unknown as Notifier, logger)
     const send = (eventValue: Record<string, unknown>): void => {
       listeners[0]?.(session, eventValue)
@@ -369,22 +376,22 @@ describe('persistent terminals', () => {
 
 describe('startSessions', () => {
   it('subscribes once and forwards notifying events to the notifier', async () => {
-    const listeners: ((first: unknown, second?: unknown) => void)[] = []
+    const listeners: SessionListener[] = []
     const options: unknown[] = []
     const disposers: (() => void)[] = []
     const ctx: SessionSource = {
-      on: (_event, listener, value) => {
-        listeners.push(listener)
+      on: (_event: string, listener: SourceListener, value?: unknown) => {
+        listeners.push(listener as SessionListener)
         options.push(value)
         return () => undefined
       },
       effect: (execute) => {
         const dispose = execute()
-        if (typeof dispose === 'function') disposers.push(dispose)
+        if (typeof dispose === 'function') disposers.push(dispose as () => void)
         return () => undefined
       },
     }
-    const notify = vi.fn(async () => ({
+    const notify = vi.fn<Notifier['notify']>(async () => ({
       lane: 'silent' as const,
       delivered: false,
     }))
@@ -427,7 +434,10 @@ describe('startSessions', () => {
         return () => undefined
       },
     }
-    const notify = vi.fn(async () => ({ lane: 'silent' as const, delivered: false }))
+    const notify = vi.fn<Notifier['notify']>(async () => ({
+      lane: 'silent' as const,
+      delivered: false,
+    }))
     startSessions(ctx, { notify } as unknown as Notifier, logger)
     expect(listeners).toHaveLength(3)
 
@@ -463,7 +473,10 @@ describe('startSessions', () => {
         return () => undefined
       },
     }
-    const notify = vi.fn(async () => ({ lane: 'silent' as const, delivered: false }))
+    const notify = vi.fn<Notifier['notify']>(async () => ({
+      lane: 'silent' as const,
+      delivered: false,
+    }))
     startSessions(ctx, { notify } as unknown as Notifier, logger)
 
     listeners[0]?.(session, {

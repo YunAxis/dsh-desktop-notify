@@ -36,6 +36,12 @@ export type ActivationOutcome =
       readonly kind: 'failed'
       readonly clickId: ClickId
       readonly reason: 'not-ready' | 'open-failed'
+      /**
+       * Whether something user-visible happened before the failure, such as
+       * raising the desktop window. A retryable token must not be returned when
+       * the activation already produced an effect.
+       */
+      readonly effective: boolean
     }
 
 /** Dependencies of the activator. */
@@ -72,7 +78,7 @@ export function createActivator(deps: ActivatorDeps): Activator {
       const launched = await deps.launcher.open(decision.url)
       return launched.ok
         ? { kind: 'opened', clickId, url: decision.url }
-        : { kind: 'failed', clickId, reason: 'open-failed' }
+        : { kind: 'failed', clickId, reason: 'open-failed', effective: false }
     }
 
     if (decision.kind === 'open-deep-link') {
@@ -80,13 +86,30 @@ export function createActivator(deps: ActivatorDeps): Activator {
         const raised = await deps.launcher.open(DESKTOP_OPEN_URL)
         return raised.ok
           ? { kind: 'focused', clickId }
-          : { kind: 'failed', clickId, reason: 'open-failed' }
+          : { kind: 'failed', clickId, reason: 'open-failed', effective: false }
       }
       const link = deps.entry.deepLink(target)
       const launched = await deps.launcher.open(link)
       return launched.ok
         ? { kind: 'opened', clickId, url: link }
-        : { kind: 'failed', clickId, reason: 'open-failed' }
+        : { kind: 'failed', clickId, reason: 'open-failed', effective: false }
+    }
+
+    // Build and validate every piece before raising a window. A failure after
+    // the raise must be reported as an effect so the caller keeps the token
+    // spent and does not replay a click that already brought the UI forward.
+    let command: NavigateCommand
+    try {
+      command = {
+        clickId,
+        target,
+        // The attached page already holds a session; the entry credential only
+        // exists for tabs that have none.
+        deepLink: deps.entry.pageDeepLink(target),
+        atMs: deps.now(),
+      }
+    } catch {
+      return { kind: 'failed', clickId, reason: 'open-failed', effective: false }
     }
 
     const desktop = deps.runtime() === 'desktop'
@@ -95,16 +118,12 @@ export function createActivator(deps: ActivatorDeps): Activator {
       const raised = await deps.launcher.open(DESKTOP_OPEN_URL)
       focused = raised.ok
     }
-    const command: NavigateCommand = {
-      clickId,
-      target,
-      // The attached page already holds a session; the entry credential only
-      // exists for tabs that have none.
-      deepLink: deps.entry.pageDeepLink(target),
-      atMs: deps.now(),
-    }
-    if (!deps.hub.sendNavigate(decision.pageId, command)) {
-      return { kind: 'failed', clickId, reason: 'not-ready' }
+    try {
+      if (!deps.hub.sendNavigate(decision.pageId, command)) {
+        return { kind: 'failed', clickId, reason: 'not-ready', effective: focused }
+      }
+    } catch {
+      return { kind: 'failed', clickId, reason: 'not-ready', effective: focused }
     }
     deps.log.info({ entry, pageId: decision.pageId, targetKind: target.kind }, 'click.delivered')
     return { kind: 'delivered', clickId, pageId: decision.pageId, focused }

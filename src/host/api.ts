@@ -22,7 +22,12 @@ import {
   type NotifyApiReason,
 } from '../shared/api.ts'
 import { EXTERNAL_KIND } from '../shared/kinds.ts'
-import { type ClickTarget, isValidUrl, SESSION_ID_PATTERN } from '../shared/target.ts'
+import {
+  type ClickTarget,
+  isValidUrl,
+  isValidUrlTarget,
+  SESSION_ID_PATTERN,
+} from '../shared/target.ts'
 import type { PluginConfig } from './config.ts'
 import type { Notifier, NotifyOutcome } from './notifier.ts'
 
@@ -126,36 +131,58 @@ function sessionIdsOf(input: unknown): string[] | null {
   return invalid ? null : out
 }
 
+interface ClickTargetResult {
+  readonly target: ClickTarget
+  /** The URL is syntactically valid but exceeds the shared encoded budget. */
+  readonly oversized: boolean
+}
+
+function urlTargetOf(value: unknown): ClickTargetResult {
+  if (typeof value !== 'string' || !isValidUrl(value)) {
+    return { target: { kind: 'none' }, oversized: false }
+  }
+  if (!isValidUrlTarget(value)) {
+    return { target: { kind: 'none' }, oversized: true }
+  }
+  return { target: { kind: 'url', url: value }, oversized: false }
+}
+
 /**
  * Parse the four-state click object. Anything malformed becomes `none`
- * instead of a guessed destination; the legacy `url` field is honored only
- * when `click` is absent or `null`.
+ * instead of a guessed destination; a URL that exceeds the target wire budget
+ * is reported separately so the public adapter can reject the whole payload
+ * instead of silently dropping the click. The legacy `url` field is honored
+ * only when `click` is absent or `null`; a primitive `click` is a malformed
+ * click, not an absent one.
  */
-function clickTargetOf(raw: unknown, legacyUrl: unknown): ClickTarget {
+function clickTargetOf(raw: unknown, legacyUrl: unknown): ClickTargetResult {
   if (typeof raw === 'object' && raw !== null) {
     const record = raw as Record<string, unknown>
     const type = typeof record.type === 'string' ? record.type : record.kind
     switch (type) {
       case 'none':
-        return { kind: 'none' }
+        return { target: { kind: 'none' }, oversized: false }
       case 'session':
-        return typeof record.sessionId === 'string' && SESSION_ID_PATTERN.test(record.sessionId)
-          ? { kind: 'session', sessionId: record.sessionId }
-          : { kind: 'none' }
+        return {
+          target:
+            typeof record.sessionId === 'string' && SESSION_ID_PATTERN.test(record.sessionId)
+              ? { kind: 'session', sessionId: record.sessionId }
+              : { kind: 'none' },
+          oversized: false,
+        }
       case 'page':
-        return record.page === 'plugins' ? { kind: 'page', page: 'plugins' } : { kind: 'none' }
+        return {
+          target: record.page === 'plugins' ? { kind: 'page', page: 'plugins' } : { kind: 'none' },
+          oversized: false,
+        }
       case 'url':
-        return typeof record.url === 'string' && isValidUrl(record.url)
-          ? { kind: 'url', url: record.url }
-          : { kind: 'none' }
+        return urlTargetOf(record.url)
       default:
-        return { kind: 'none' }
+        return { target: { kind: 'none' }, oversized: false }
     }
   }
-  if (typeof legacyUrl === 'string' && isValidUrl(legacyUrl)) {
-    return { kind: 'url', url: legacyUrl }
-  }
-  return { kind: 'none' }
+  if (raw === undefined || raw === null) return urlTargetOf(legacyUrl)
+  return { target: { kind: 'none' }, oversized: false }
 }
 
 /** Normalize one public payload; `null` means the title is empty. */
@@ -167,11 +194,13 @@ function normalizeItem(item: unknown): NormalizedItem | null {
   const message = truncateCodePoints(normalizeText(String(fields.message ?? '')), MESSAGE_MAX)
   const sessionIds = sessionIdsOf(fields.sessionId)
   if (sessionIds === null) return null
+  const click = clickTargetOf(fields.click, fields.url)
+  if (click.oversized) return null
   return {
     title,
     message,
     sessionIds,
-    click: clickTargetOf(fields.click, fields.url),
+    click: click.target,
   }
 }
 
@@ -267,7 +296,7 @@ export function createNotifyApi(deps: NotifyApiDeps): NotifyApiService {
 
     try {
       if (!deps.config.api) {
-        return outcomeOf(declared, true, false, false, 'api-disabled')
+        return outcomeOf(declared, false, false, false, 'api-disabled')
       }
       const now = deps.now()
       const key = JSON.stringify([

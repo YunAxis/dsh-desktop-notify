@@ -12,7 +12,7 @@ import { createNotifier, type NativePort } from '../../src/host/notifier.ts'
 import { PageRegistry } from '../../src/host/page-registry.ts'
 import type { SseHub } from '../../src/host/sse-channel.ts'
 import { createTokenService } from '../../src/host/token.ts'
-import { LIMITS, type Runtime } from '../../src/shared/contract.ts'
+import { type Delivery, LIMITS, type Runtime } from '../../src/shared/contract.ts'
 import { makePageId } from '../../src/shared/ids.ts'
 import { normalizeKindSettings } from '../../src/shared/kinds.ts'
 
@@ -32,6 +32,7 @@ const config: PluginConfig = {
   silence: 'session',
   native: true,
   debug: false,
+  api: true,
   kindSettings: normalizeKindSettings(undefined),
 }
 const intent: NotificationIntent = {
@@ -50,7 +51,16 @@ function setup(
   let current = runtime
   let nowMs = NOW
   const registry = new PageRegistry({ now: () => nowMs })
-  const hub = { send: vi.fn(() => true) } as unknown as SseHub & { send: ReturnType<typeof vi.fn> }
+  const send = vi.fn((_pageId: string, _delivery: Delivery) => true)
+  const hub = {
+    send,
+    sendDelivery: vi.fn((pageId: string, delivery: Delivery) =>
+      send(pageId, delivery) ? 'sent' : 'missing',
+    ),
+  } as unknown as SseHub & {
+    send: ReturnType<typeof vi.fn>
+    sendDelivery: ReturnType<typeof vi.fn>
+  }
   const backend = {
     kind: 'win32-toast',
     probe: vi.fn(async () => true),
@@ -232,6 +242,25 @@ describe('createNotifier', () => {
     expect(test.metrics.snapshot().dropped).toBe(1)
   })
 
+  it('distinguishes a full browser queue and an oversized frame from a vanished page', async () => {
+    const test = setup()
+    attach(test.registry, 'session-b')
+    test.hub.sendDelivery.mockReturnValue('backpressure')
+    expect(await test.notifier.notify(intent)).toEqual({
+      lane: 'browser',
+      delivered: false,
+      reason: 'page-busy',
+    })
+    test.hub.sendDelivery.mockReturnValue('too-large')
+    expect(await test.notifier.notify(intent)).toEqual({
+      lane: 'browser',
+      delivered: false,
+      reason: 'payload-too-large',
+    })
+    expect(test.metrics.snapshot().dropped).toBe(2)
+    expect(test.backend.show).not.toHaveBeenCalled()
+  })
+
   it('reports a native failure without throwing', async () => {
     const test = setup()
     test.backend.show.mockResolvedValue({ ok: false, reason: 'registration-failed' })
@@ -352,6 +381,37 @@ describe('createNotifier', () => {
     const outcome = await offline.notify(intent)
     expect(outcome).toEqual({ lane: 'native', delivered: true })
     expect(test.backend.show).toHaveBeenCalledTimes(1)
+  })
+
+  it.each([
+    'notifications-disabled',
+    'registration-failed',
+    'helper-unavailable',
+    'toast-exit',
+    'toast-error',
+    'toast-timeout',
+  ])('does not retry a Windows show for the definitive probe reason %s', async (reason) => {
+    const test = setup()
+    const backend = {
+      ...test.backend,
+      unavailable: () => reason,
+    } as NotificationBackend
+    const notifier = createNotifier({
+      registry: test.registry,
+      hub: test.hub,
+      token: test.token,
+      entry: new EntryUrlCapture(() => ORIGIN),
+      metrics: test.metrics,
+      native: { backend, ensureAvailable: async () => false },
+      config,
+      now: () => NOW,
+      log: logger,
+      runtime: () => 'web',
+      origin: () => ORIGIN,
+    })
+    const outcome = await notifier.notify(intent)
+    expect(outcome).toEqual({ lane: 'native', delivered: false, reason: 'unavailable' })
+    expect(test.backend.show).not.toHaveBeenCalled()
   })
 
   it('enqueues a browser intent synchronously', () => {

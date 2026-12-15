@@ -26,6 +26,8 @@ export interface WindowRaiserOptions {
   readonly parentPid?: number
   readonly spawn?: WindowSpawnLike
   readonly timeoutMs?: number
+  /** Test seam forwarded to the Windows helper. */
+  readonly scriptExists?: () => boolean
 }
 
 /** One platform-specific raise function. */
@@ -41,6 +43,7 @@ export function createWindowRaiser(options: WindowRaiserOptions): WindowRaiser {
       ...(options.parentPid === undefined ? {} : { parentPid: options.parentPid }),
       ...(options.spawn === undefined ? {} : { spawn: options.spawn }),
       ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
+      ...(options.scriptExists === undefined ? {} : { scriptExists: options.scriptExists }),
     })
     return {
       async raise() {

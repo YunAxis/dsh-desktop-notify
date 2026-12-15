@@ -6,9 +6,11 @@ import type { Activator } from '../../src/host/activator.ts'
 import type { LoggerLike } from '../../src/host/dsh.ts'
 import { createNativeActivation } from '../../src/host/native-activation.ts'
 import { createTokenService } from '../../src/host/token.ts'
+import type { ClickId } from '../../src/shared/ids.ts'
 
 const NOW = 1_767_225_600_000
 const ORIGIN = 'http://127.0.0.1:3080'
+const CLICK_ID = 'c_0123456789abcdef' as ClickId
 
 const logger: LoggerLike = {
   debug: () => undefined,
@@ -28,28 +30,99 @@ function tokenService() {
 
 function setup() {
   const token = tokenService()
-  const activate = vi.fn(async () => ({
-    kind: 'opened' as const,
-    clickId: 'c_0123456789abcdef',
+  let outcome: Awaited<ReturnType<Activator['activate']>> = {
+    kind: 'opened',
+    clickId: CLICK_ID,
     url: 'https://example.com/',
-  }))
+  }
+  const activate = vi.fn(async () => outcome)
+  const recordClick = vi.fn()
   const activator: Activator = {
     activate: activate as unknown as Activator['activate'],
     plan: vi.fn() as unknown as Activator['plan'],
   }
-  const handler = createNativeActivation({ token, activator, log: logger })
-  return { token, activate, handler }
+  const handler = createNativeActivation({
+    token,
+    activator,
+    log: logger,
+    recordClick,
+    now: () => NOW,
+  })
+  return {
+    token,
+    activate,
+    handler,
+    recordClick,
+    setOutcome: (next: Awaited<ReturnType<Activator['activate']>>) => {
+      outcome = next
+    },
+  }
+}
+
+function activationUrl(raw: string): string {
+  return `${ORIGIN}/dnotify/activate?t=${encodeURIComponent(raw)}`
 }
 
 describe('createNativeActivation', () => {
   it('verifies the token and runs the shared activator', async () => {
     const test = setup()
     const raw = test.token.issue({ kind: 'session', sessionId: 'session-a' })
-    await test.handler(`${ORIGIN}/dnotify/activate?t=${encodeURIComponent(raw)}`)
+    await expect(test.handler(activationUrl(raw))).resolves.toBe(false)
     expect(test.activate).toHaveBeenCalledWith(
       { kind: 'session', sessionId: 'session-a' },
       'protocol',
     )
+    expect(test.recordClick).toHaveBeenCalledWith({
+      clickId: CLICK_ID,
+      entry: 'protocol',
+      result: 'navigated',
+      targetKind: 'session',
+      pageId: null,
+      atMs: NOW,
+    })
+  })
+
+  it('records a window-only activation as focused', async () => {
+    const test = setup()
+    test.setOutcome({ kind: 'focused', clickId: CLICK_ID })
+    const raw = test.token.issue({ kind: 'session', sessionId: 'session-a' })
+    await expect(test.handler(activationUrl(raw))).resolves.toBe(false)
+    expect(test.recordClick).toHaveBeenCalledWith({
+      clickId: CLICK_ID,
+      entry: 'protocol',
+      result: 'focused',
+      targetKind: 'session',
+      pageId: null,
+      atMs: NOW,
+    })
+  })
+
+  it('reports a retryable failure and returns the reservation', async () => {
+    const test = setup()
+    test.setOutcome({
+      kind: 'failed',
+      clickId: CLICK_ID,
+      reason: 'not-ready',
+      effective: false,
+    })
+    const raw = test.token.issue({ kind: 'session', sessionId: 'session-a' })
+    await expect(test.handler(activationUrl(raw))).resolves.toBe(true)
+    await expect(test.handler(activationUrl(raw))).resolves.toBe(true)
+    expect(test.activate).toHaveBeenCalledTimes(2)
+  })
+
+  it('does not offer a retry after the activation had an effect', async () => {
+    const test = setup()
+    test.setOutcome({
+      kind: 'failed',
+      clickId: CLICK_ID,
+      reason: 'not-ready',
+      effective: true,
+    })
+    const raw = test.token.issue({ kind: 'session', sessionId: 'session-a' })
+    await expect(test.handler(activationUrl(raw))).resolves.toBe(false)
+    await expect(test.handler(activationUrl(raw))).resolves.toBe(false)
+    expect(test.activate).toHaveBeenCalledTimes(1)
   })
 
   it('ignores malformed URLs, foreign schemes, and missing tokens', async () => {

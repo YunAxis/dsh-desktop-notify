@@ -66,7 +66,7 @@ function makePort(options: {
   windows?: readonly SwWindowClient[]
   focus?: (window: SwWindowClient) => Promise<boolean>
   post?: (window: SwWindowClient, message: NavigateMessage) => void
-  open?: (url: string) => Promise<unknown>
+  open?: (url: string) => Promise<SwWindowClient | null>
   ack?: (report: AckReport) => Promise<void>
   now?: () => number
 }): ClickHarness {
@@ -86,7 +86,7 @@ function makePort(options: {
     },
     openWindow: async (url) => {
       opened.push(url)
-      return await (options.open ?? (async () => undefined))(url)
+      return await (options.open ?? (async (target) => makeWindow(target)))(url)
     },
     postAck: async (report) => {
       acks.push(report)
@@ -173,8 +173,39 @@ describe('notification click orchestration', () => {
         entry: 'browser-sw',
         result: 'no-window',
         detail: 'session',
+        targetKind: 'session',
       },
     ])
+  })
+
+  it('given a URL target when clicked then it opens the external URL directly', async () => {
+    const existingPage = makeWindow(`${ORIGIN}/#/session/other`)
+    const harness = makePort({ windows: [existingPage] })
+    const data = {
+      ...clickData('c_000000000000000e'),
+      target: `url:${encodeURIComponent('https://example.com/runbook')}`,
+    }
+    await handleNotificationClick(harness.port, clickEvent(data).event)
+
+    expect(harness.opened).toEqual(['https://example.com/runbook'])
+    expect(harness.focused).toEqual([])
+    expect(harness.posted).toEqual([])
+    expect(harness.acks).toEqual([
+      {
+        clickId: 'c_000000000000000e',
+        deliveryId: DELIVERY_ID,
+        entry: 'browser-sw',
+        result: 'navigated',
+        detail: 'url',
+        targetKind: 'url',
+      },
+    ])
+  })
+
+  it('given the browser returns no client for openWindow then it acks open-failed', async () => {
+    const harness = makePort({ windows: [], open: async () => null })
+    await handleNotificationClick(harness.port, clickEvent(clickData('c_000000000000000f')).event)
+    expect(harness.acks[0]?.result).toBe('open-failed')
   })
 
   it('given matchAll fails when clicked then it still opens the deep link', async () => {
@@ -316,6 +347,7 @@ describe('target execution', () => {
     return {
       effect: () => () => undefined,
       get: (name) => services[name],
+      on: () => () => undefined,
     }
   }
 
@@ -369,10 +401,10 @@ describe('target execution', () => {
     expect(opened).toBe(1)
   })
 
-  it('given the plugins page without the plugin manager service then it reports no-page-api', () => {
+  it('given the plugins page before the plugin manager mounts then it waits for that service', () => {
     expect(openTarget(clientContext({}), { kind: 'page', page: 'plugins' })).toEqual({
       ok: false,
-      reason: 'no-page-api',
+      reason: 'not-ready',
     })
   })
 

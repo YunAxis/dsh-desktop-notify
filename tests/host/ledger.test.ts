@@ -59,6 +59,28 @@ describe('ClickLedger', () => {
     expect(files).toContain('clicks.jsonl.2')
   })
 
+  it('serializes concurrent records across a rotation', async () => {
+    const dir = await tempDir()
+    const ledger = new ClickLedger({
+      path: join(dir, 'clicks.jsonl'),
+      maxBytes: 1,
+      rotations: 20,
+      maxRecent: 100,
+    })
+    await Promise.all(Array.from({ length: 10 }, (_, index) => ledger.record(row(index + 1))))
+    await ledger.flush()
+    const files = (await readdir(dir)).sort()
+    expect(files).toContain('clicks.jsonl')
+    for (let index = 1; index <= 9; index += 1) {
+      expect(files).toContain(`clicks.jsonl.${String(index)}`)
+    }
+    for (const file of files) {
+      const lines = (await readFile(join(dir, file), 'utf8')).trim().split('\n')
+      expect(lines).toHaveLength(1)
+      expect(() => JSON.parse(lines[0] as string)).not.toThrow()
+    }
+  })
+
   it('keeps the in-memory tail when the file cannot be written', async () => {
     const dir = await tempDir()
     const blocker = join(dir, 'not-a-dir')

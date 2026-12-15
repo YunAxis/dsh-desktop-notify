@@ -20,13 +20,13 @@
 
 import {
   closeSync,
+  constants,
   fsyncSync,
   mkdirSync,
   openSync,
   readFileSync,
   renameSync,
   unlinkSync,
-  writeFileSync,
   writeSync,
 } from 'node:fs'
 import { dirname, join } from 'node:path'
@@ -219,7 +219,16 @@ export class ConsumedStore {
     }
   }
 
-  /** Rewrite the journal as one line per live reservation. */
+  /**
+   * Rewrite the journal as one line per live reservation.
+   *
+   * The temporary file is fsynced before the atomic rename and the parent
+   * directory is fsynced afterwards, so a crash cannot replace the old journal
+   * with a non-durable copy. A failed replacement never removes the old file
+   * first: on Windows an in-use destination makes rename fail, and deleting
+   * the previous journal would silently reset replay protection. Any failure
+   * marks the store unusable and refuses later reservations until restart.
+   */
   private compact(): void {
     const path = this.path
     if (path === undefined) return
@@ -228,10 +237,24 @@ export class ConsumedStore {
       .join('\n')}\n`
     const temporary = `${path}.${process.pid}.${String(++temporaryCounter)}.tmp`
     try {
-      writeFileSync(temporary, body, { mode: 0o600, flag: 'wx' })
-      this.replace(temporary, path)
+      const handle = openSync(temporary, 'wx', 0o600)
+      try {
+        const bytes = Buffer.from(body, 'utf8')
+        let offset = 0
+        while (offset < bytes.length) {
+          const written = writeSync(handle, bytes, offset, bytes.length - offset)
+          if (written <= 0) throw new Error('short write while compacting the token journal')
+          offset += written
+        }
+        fsyncSync(handle)
+      } finally {
+        closeSync(handle)
+      }
+      renameSync(temporary, path)
+      this.syncDirectory(dirname(path))
       this.lines = this.entries.size
     } catch {
+      this.unusable = true
       try {
         unlinkSync(temporary)
       } catch {
@@ -240,14 +263,23 @@ export class ConsumedStore {
     }
   }
 
-  private replace(temporary: string, path: string): void {
+  /** Best-effort directory fsync; not every platform or filesystem supports it. */
+  private syncDirectory(directory: string): void {
+    if (process.platform === 'win32') return
+    let handle: number | undefined
     try {
-      renameSync(temporary, path)
-      return
+      handle = openSync(directory, constants.O_RDONLY)
+      fsyncSync(handle)
     } catch {
-      // Windows can refuse to replace a file another handle is reading.
-      unlinkSync(path)
-      renameSync(temporary, path)
+      // The data file itself is already fsynced; directory semantics differ by filesystem.
+    } finally {
+      if (handle !== undefined) {
+        try {
+          closeSync(handle)
+        } catch {
+          // Closing the best-effort directory descriptor cannot change the journal.
+        }
+      }
     }
   }
 

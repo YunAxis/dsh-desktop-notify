@@ -18,8 +18,14 @@ export default defineConfig({
     ...ciLimits,
     coverage: {
       provider: 'v8',
-      include: ['src/**/*.ts'],
+      // The written contract is domain line coverage >= 90%. Measuring every
+      // layer here would gate UI/IO seams that are covered by their own
+      // contract tests; the domain truth tables are the release invariant.
+      include: ['src/domain/**/*.ts'],
       reporter: ['text', 'lcov'],
+      thresholds: {
+        lines: 90,
+      },
     },
   },
 })

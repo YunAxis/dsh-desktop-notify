@@ -22,6 +22,7 @@ import {
 import type { ClickTarget } from '../shared/target.ts'
 import { PLUGIN_VERSION } from '../shared/version.ts'
 import { type Activator, createActivator } from './activator.ts'
+import { resolveBrowserOrigin } from './advertised-origin.ts'
 import { createNotifyApi } from './api.ts'
 import type { PluginConfig } from './config.ts'
 import { consumedLogPath } from './consumed-store.ts'
@@ -171,35 +172,45 @@ export async function compose(ctx: HostContext, config: PluginConfig): Promise<C
   const registry = new PageRegistry({ now })
   const hub = new SseHub({ now })
   const metrics = new Metrics()
-  const entry = new EntryUrlCapture(
-    () => ctx.webServer.getOrigin(),
-    () => {
-      // Ask the providers again when the startup announcement was missed (a
-      // plugin reload, for example): the token provider answers with a URL
-      // carrying this process's launch token.
-      const entries: EntryUrl[] = []
-      ctx.emit?.('webserver/entry-url', `${ctx.webServer.getOrigin()}/`, entries)
-      return entries
-    },
-  )
+  const browserOrigin = (): string =>
+    resolveBrowserOrigin(
+      (name) => ctx.get(name),
+      () => ctx.webServer.getOrigin(),
+    )
+  const entry = new EntryUrlCapture(browserOrigin, () => {
+    // Ask the providers again when the startup announcement was missed (a
+    // plugin reload, for example): the token provider answers with a URL
+    // carrying this process's launch token.
+    const entries: EntryUrl[] = []
+    ctx.emit?.('webserver/entry-url', `${browserOrigin()}/`, entries)
+    return entries
+  })
   const profileRuntime = runtimeFromProfile(ctx.get('profileContext'))
   const runtime = (): Runtime => profileRuntime ?? currentRuntime(registry)
   const launcher = createLauncher()
   const activator = createActivator({ registry, hub, entry, launcher, now, log: logger, runtime })
 
-  const nativeActivation = createNativeActivation({ token, activator, log: logger })
+  const recordClick = (row: ClickRecord): void => {
+    metrics.increment('clicks')
+    void ledger.record(row)
+  }
+  const nativeActivation = createNativeActivation({ token, activator, log: logger, recordClick })
   // Select the backend even when `native` starts false: the setting is live, so
   // enabling it later must not require a remount. The notifier still checks the
   // current value before showing anything.
   const backend: NotificationBackend | null = selectBackend({
-    onActivate: (url) => {
-      void nativeActivation(url).catch((error: unknown) => {
+    activationOrigin: () => ctx.webServer.getOrigin(),
+    onActivate: (url) =>
+      nativeActivation(url).catch((error: unknown) => {
         logger.warn(
           { error: error instanceof Error ? error.name : 'unknown' },
           'native.activation-failed',
         )
-      })
-    },
+        // An unexpected rejection leaves the activation state unknown. Keep the
+        // mapping so a later click can retry under the token journal instead of
+        // silently losing a still-visible notification.
+        return true
+      }),
     onError: (reason) => {
       logger.warn({ reason }, 'native.error')
     },
@@ -279,7 +290,7 @@ export async function compose(ctx: HostContext, config: PluginConfig): Promise<C
             // deep link. The candidate is promoted only after the host answers
             // it below 400, which means the exchange was accepted.
             const candidate = entry.captureRequest(
-              `${ctx.webServer.getOrigin()}${req.url}`,
+              `${browserOrigin()}${req.url}`,
               typeof req.method === 'string' ? req.method : undefined,
               req.headers.cookie,
             )
@@ -345,16 +356,11 @@ export async function compose(ctx: HostContext, config: PluginConfig): Promise<C
     }
   }
 
-  const recordClick = (row: ClickRecord): void => {
-    metrics.increment('clicks')
-    void ledger.record(row)
-  }
-
   const handlers: RouteHandlers = {
     status: createStatusHandler(snapshot),
     'firefox-pref': createFirefoxPrefHandler({
       manager: createFirefoxPrefManager(),
-      origin: () => ctx.webServer.getOrigin(),
+      origin: browserOrigin,
       limiter: firefoxLimiter,
       now,
     }),
@@ -401,7 +407,7 @@ export async function compose(ctx: HostContext, config: PluginConfig): Promise<C
           clickId: ack.clickId,
           entry: ack.entry,
           result: ack.result,
-          targetKind: targetKindOfDetail(ack.detail),
+          targetKind: ack.targetKind ?? targetKindOfDetail(ack.detail),
           pageId: null,
           atMs: now(),
         })
@@ -426,7 +432,7 @@ export async function compose(ctx: HostContext, config: PluginConfig): Promise<C
   registerRoutes(ctx, {
     handlers,
     logger,
-    origin: () => ctx.webServer.getOrigin(),
+    origin: browserOrigin,
   })
   startSessions(ctx, notifier, logger)
   startupReporter.start()
@@ -471,6 +477,7 @@ export async function compose(ctx: HostContext, config: PluginConfig): Promise<C
         logger.debug({}, 'native.history-clear-failed')
       }
       await backend?.dispose()
+      await ledger.flush()
     },
   }
 }

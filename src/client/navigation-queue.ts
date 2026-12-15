@@ -15,7 +15,7 @@
 
 import type { ClickTarget } from '../shared/target.ts'
 import type { ClientContext } from './dsh-ctx.ts'
-import { type NavigateOutcome, openTarget } from './navigate.ts'
+import { type NavigateOutcome, navigationServiceFor, openTarget } from './navigate.ts'
 
 /** How long a click waits for `uiWorkspace` before reporting `not-ready`. */
 export const NAVIGATE_WAIT_MS = 15_000
@@ -53,6 +53,11 @@ export function createNavigationQueue(
       onOutcome?.(immediate)
       return
     }
+    const service = navigationServiceFor(target)
+    if (service === null) {
+      onOutcome?.(immediate)
+      return
+    }
     let done = false
     let off: (() => void) | undefined
     let timer: ReturnType<typeof setTimeout> | undefined
@@ -67,7 +72,7 @@ export function createNavigationQueue(
       onOutcome?.(outcome)
     }
     off = ctx.on('internal/service', (name) => {
-      if (name !== 'uiWorkspace') return
+      if (name !== service) return
       settle(openTarget(ctx, target))
     })
     timer = setTimeout(() => {

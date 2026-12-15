@@ -65,24 +65,22 @@ function createMiniReact() {
         children,
       }
     },
-    useState(initial) {
+    useState<T>(initial: T | (() => T)): [T, (value: T | ((previous: T) => T)) => void] {
       if (current === null) throw new Error('useState outside render')
       const slot = current.index++
       const store = current.store
       if (!(slot in store.states)) {
-        store.states[slot] = typeof initial === 'function' ? (initial as () => unknown)() : initial
+        store.states[slot] = typeof initial === 'function' ? (initial as () => T)() : initial
       }
-      const set = (next: unknown): void => {
+      const set = (next: T | ((previous: T) => T)): void => {
         const value =
-          typeof next === 'function'
-            ? (next as (previous: unknown) => unknown)(store.states[slot])
-            : next
+          typeof next === 'function' ? (next as (previous: T) => T)(store.states[slot] as T) : next
         if (!Object.is(value, store.states[slot])) {
           store.states[slot] = value
           dirty = true
         }
       }
-      return [store.states[slot], set]
+      return [store.states[slot] as T, set]
     },
     useEffect(effect, dependencies) {
       if (current === null) throw new Error('useEffect outside render')
@@ -97,12 +95,12 @@ function createMiniReact() {
         ...(dependencies === undefined ? {} : { deps: dependencies }),
       })
     },
-    useRef(initial) {
+    useRef<T>(initial: T): { current: T } {
       if (current === null) throw new Error('useRef outside render')
       const slot = current.index++
       const store = current.store
       if (!(slot in store.refs)) store.refs[slot] = { current: initial }
-      return store.refs[slot] as { current: unknown }
+      return store.refs[slot] as { current: T }
     },
     render(component, props) {
       for (let pass = 0; pass < 30; pass += 1) {
@@ -488,6 +486,7 @@ function renderRegistered(
   }
   registerSettingsUi(ctx, { react })
   if (component === undefined) throw new Error('settings component not registered')
-  const render = (): unknown => react.render(component, { view: 'page' })
+  const registered = component
+  const render = (): unknown => react.render(registered, { view: 'page' })
   return { tree: render(), rerender: render }
 }

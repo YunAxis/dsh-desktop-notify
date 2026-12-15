@@ -19,7 +19,7 @@ import type { ServerResponse } from 'node:http'
 import { type Delivery, LIMITS, type NavigateCommand } from '../shared/contract.ts'
 
 /** Frame ceiling for one SSE event, from the protocol. */
-const MAX_FRAME_BYTES = 8 * 1024
+const MAX_FRAME_BYTES = 32 * 1024
 
 interface Connection {
   readonly res: ServerResponse
@@ -36,6 +36,9 @@ export interface SseHubOptions {
   readonly pingMs?: number
   readonly queueDepth?: number
 }
+
+/** Why one browser frame was or was not accepted. */
+export type SseSendResult = 'sent' | 'missing' | 'too-large' | 'backpressure'
 
 function frame(event: string, data: unknown): string {
   return `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`
@@ -101,12 +104,17 @@ export class SseHub {
 
   /** Send one delivery; false means the page has no stream or the frame was dropped. */
   send(pageId: string, delivery: Delivery): boolean {
+    return this.sendDelivery(pageId, delivery) === 'sent'
+  }
+
+  /** Send one delivery and say why a refusal happened, for the caller's diagnostics. */
+  sendDelivery(pageId: string, delivery: Delivery): SseSendResult {
     return this.sendFrame(pageId, 'deliver', delivery, true)
   }
 
   /** Ask an open page to select a target without showing a notification. */
   sendNavigate(pageId: string, command: NavigateCommand): boolean {
-    return this.sendFrame(pageId, 'navigate', command, false)
+    return this.sendFrame(pageId, 'navigate', command, false) === 'sent'
   }
 
   private sendFrame(
@@ -114,14 +122,17 @@ export class SseHub {
     event: string,
     data: unknown,
     countsAsDelivery: boolean,
-  ): boolean {
+  ): SseSendResult {
     const connection = this.connections.get(pageId)
-    if (connection === undefined || connection.closed) return false
+    if (connection === undefined || connection.closed) return 'missing'
     const body = frame(event, data)
-    if (Buffer.byteLength(body, 'utf8') > MAX_FRAME_BYTES) return false
+    if (Buffer.byteLength(body, 'utf8') > MAX_FRAME_BYTES) return 'too-large'
     const accepted = this.write(connection, body)
     if (accepted && countsAsDelivery) this.deliveryCounter += 1
-    return accepted
+    if (accepted) return 'sent'
+    // `write` closes the connection only when the socket itself failed; an
+    // open connection that refused the frame is a bounded-queue overflow.
+    return connection.closed ? 'missing' : 'backpressure'
   }
 
   /** End one stream with a reason. */

@@ -97,6 +97,24 @@ describe('Firefox preference client', () => {
     expect(await readFirefoxPref()).toEqual(snapshot)
   })
 
+  it('accepts the host refusal for a default profile outside the Firefox root', async () => {
+    const snapshot = {
+      available: false,
+      writable: false,
+      local: true,
+      profile: null,
+      configured: false,
+      managed: false,
+      value: null,
+      reason: 'default-profile-outside-root',
+    }
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => ({ ok: true, json: async () => snapshot })),
+    )
+    expect(await readFirefoxPref()).toEqual(snapshot)
+  })
+
   it('returns null on a failed route instead of throwing', async () => {
     vi.stubGlobal(
       'fetch',

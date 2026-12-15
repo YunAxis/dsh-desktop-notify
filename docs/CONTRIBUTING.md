@@ -42,7 +42,7 @@ npm ci
 npm run verify
 ```
 
-`verify` 依次执行格式与类型检查、依赖方向检查、单测、构建与性能预算检查（`check:budget`）。CI 使用同一命令。
+`verify` 依次执行格式与类型检查（含测试文件和测试夹具）、依赖方向检查、带 domain 90% 行覆盖率门槛的测试、构建与性能预算检查（`check:budget`）。CI 在 Linux Node matrix 与 Windows 上运行同一命令；`npm run audit` 的 high/critical 依赖审计是独立的必过步骤。
 
 ## 质量优先级
 
@@ -88,17 +88,17 @@ npm run verify
 
 - 页面重连成功后发送一次全量状态，补偿断线期间漂移。
 - 等待客户端服务就绪使用事件或单次超时，不使用 100ms 轮询。
-- 退避重试最多 3 次，带 jitter 与总预算；业务点击不自动重试。
+- 传输重连与服务工作者注册的退避由单次定时器驱动，阶梯有上限，`online`/页面可见时可立即重试；持续重试不等于按固定间隔轮询。业务点击不自动重试，失败由用户再次点击。
 
 检查：
 
 - `grep -R "setInterval" src` 必须为空。
-- 测试用注入时钟代替假定时器，断言 dispose 后没有残留回调。
+- 计时规则优先注入时钟；需要对真实定时器做断言的测试可以使用 vitest fake timers，并断言 dispose 后没有残留回调。
 
 ## 类型与输入边界
 
 - `any` 计数为零；外部输入先归一到 `unknown`，再由 zod schema 校验。
-- zod schema 是协议类型的唯一真源，TypeScript 类型用 `z.infer` 派生，不手写重复接口。
+- `src/shared` 的协议类型保持无 zod 依赖，浏览器 bundle 不引入校验库；宿主入口在 `src/host/validation.ts` 用 zod 校验并归一。两侧字段靠类型检查与契约测试保持同步，新增字段必须同时修改两侧。
 - 错误以返回值建模（`Result`/判别联合）；异常只在入口层捕获并转成 problem+json。
 - 不用非空断言掩盖缺失；`noUncheckedIndexedAccess` 与 `exactOptionalPropertyTypes` 保持开启。
 - 公共 API 的字段只增不改；破坏性变更走版本线与迁移文档。
@@ -111,7 +111,7 @@ npm run verify
 - 所有外部字符串按输出位置编码：JSON、HTML、Toast XML、D-Bus、日志分别处理。
 - 禁止 `shell` 拼接、`eval`、`new Function`、`innerHTML` 处理通知文本。
 - 日志与账本脱敏：不记录令牌、Cookie、Authorization、通知正文或完整 URL。
-- 依赖变更进入 lockfile；`npm audit --omit=dev` 的 high/critical 阻断发布。
+- 依赖变更进入 lockfile；`npm audit --omit=dev` 的 high/critical 阻断 CI 与发布。
 - 提交内容不包含个人路径、主机名、内网地址、凭据或用户数据。
 
 ## 错误、超时与降级
@@ -141,7 +141,7 @@ npm run verify
 
 - 结构化日志使用固定事件名：`plugin.started`、`lane.decided`、`delivery.browser`、`delivery.native`、`click.entry`、`click.result`。
 - 一次点击由 `clickId` 串起：entry、admission、plan、result。账本按 clickId 聚合。
-- 启动自检覆盖版本、DSH 版本、令牌密钥、路由表、SW 资源、原生后端与入口 URL；失败写入 `/status`。
+- 启动自检覆盖版本、DSH 版本、令牌密钥、路由表、SW 资源、原生后端与入口 URL；已知不兼容的 DSH 版本或不完整路由表拒绝继续加载，其余降级写入 `/status`。
 - 不引入指标系统；计数在进程内单调递增，重启清零。
 
 ## 测试
@@ -149,7 +149,7 @@ npm run verify
 - 框架：vitest；测试目录与 `src/` 分层对应。
 - 纯函数：逐条锁不变量；domain 行覆盖率 ≥90%。
 - 属性测试：`fast-check` 覆盖目标编解码往返、lane 真值表、选页单调性。
-- 路由契约：真实 webServer 起在回环端口，覆盖匿名/有凭据/坏令牌/跨源矩阵。
+- 路由契约：在绑定回环端口的 `node:http` 服务上挂真实 guard，覆盖匿名/有凭据/坏令牌/跨源矩阵；DSH 如何接入 `webserver/authorize`、Peer 与路由 `auth` 由宿主兼容矩阵和实际运行版本验证，本仓库单测用假宿主提供该接线。
 - 集成测试使用假页面连接与假平台后端；平台能力必须另有平台冒烟，不以 mock 宣称支持。
 - 修复缺陷时先写失败用例，再修实现。
 - 没有运行的检查不写成已验证；报告附命令、最后一行输出与退出码。

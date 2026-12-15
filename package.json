@@ -1,6 +1,6 @@
 {
   "name": "@yunaxis/dsh-desktop-notify",
-  "version": "3.0.0-rc.6",
+  "version": "3.0.0-rc.7",
   "description": "为DSH会话事件推送桌面通知",
   "type": "module",
   "main": "lib/index.js",
@@ -20,11 +20,13 @@
   ],
   "scripts": {
     "build": "node scripts/clean.mjs && tsc -p tsconfig.host.json && node scripts/build-client.mjs",
-    "check": "biome check . && tsc -p tsconfig.host.json --noEmit && tsc -p tsconfig.client.json",
+    "check": "biome check . && tsc -p tsconfig.host.json --noEmit && tsc -p tsconfig.client.json && tsc -p tsconfig.test.json",
     "check:arch": "node scripts/check-layers.mjs src",
     "check:budget": "node scripts/check-budget.mjs",
     "test": "vitest run",
-    "verify": "npm run check && npm run check:arch && npm test && npm run build && npm run check:budget",
+    "test:coverage": "vitest run --coverage",
+    "audit": "npm audit --omit=dev --audit-level=high",
+    "verify": "npm run check && npm run check:arch && npm run test:coverage && npm run build && npm run check:budget",
     "prepare": "npm run build"
   },
   "dsh": {

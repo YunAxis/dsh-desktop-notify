@@ -11,6 +11,7 @@ function fakeReact(): ReactLike {
     createElement: vi.fn(() => ({})),
     useState: vi.fn(),
     useEffect: vi.fn(),
+    useRef: vi.fn(),
   }
 }
 

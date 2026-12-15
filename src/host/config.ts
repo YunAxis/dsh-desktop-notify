@@ -11,7 +11,7 @@
 import Schema from '@deepseek-ai/schemastery'
 import { z } from 'zod'
 import {
-  DEFAULT_KIND_SETTINGS,
+  isSilenceMode,
   type KindSetting,
   normalizeKindSettings,
   SILENCE_MODES,
@@ -40,31 +40,31 @@ export const Config = Schema.object({
     .default(true)
     .description('没有可投递页面时，允许使用 Windows Toast 或 Linux D-Bus。')
     .volatile(),
+  // Deliberately no schema default: parseConfig must still be able to tell
+  // "the user did not set this" from "the loader filled in a default".
   silence: Schema.union(SILENCE_MODES)
-    .default('session')
-    .description('逐项设置缺少时的默认静默档；session 为当前会话，tab 为任意页面，never 为从不。')
+    .description('逐项设置缺少时使用的默认静默档；未设置时使用各事件自身的默认档。')
     .volatile(),
   debug: Schema.boolean()
     .default(false)
     .description('写入额外诊断日志；不会记录令牌或通知正文。')
     .volatile(),
-  api: Schema.boolean()
-    .default(true)
-    .description('允许其它插件通过 desktopNotify 服务推送通知。')
-    .volatile(),
-  // v2 rows kept hidden so an existing profile patch still passes the schema.
-  apiEnabled: Schema.boolean().default(true).hidden(),
+  api: Schema.boolean().description('允许其它插件通过 desktopNotify 服务推送通知。').volatile(),
+  // v2 row kept hidden so an existing profile patch still passes the schema.
+  apiEnabled: Schema.boolean().hidden(),
   ledPort: Schema.string().default('auto').hidden(),
   ledBaud: Schema.number().default(115200).hidden(),
   ledAttention: Schema.boolean().default(true).hidden(),
+  // No row/table defaults here either: an omitted `types` row must keep its
+  // user-intended absence so parseConfig can apply either the top-level
+  // silence fallback or the kind's own default.
   types: Schema.array(
     Schema.object({
       kind: Schema.string().required(),
-      enabled: Schema.boolean().default(true),
-      silence: Schema.union(SILENCE_MODES).default('session'),
+      enabled: Schema.boolean(),
+      silence: Schema.union(SILENCE_MODES),
     }),
   )
-    .default(DEFAULT_KIND_SETTINGS.map((row) => ({ ...row })))
     .description('逐项通知开关与静默档；关闭后该类事件不投递。')
     .volatile(),
 })
@@ -145,15 +145,23 @@ export function parseConfig(raw: unknown): PluginConfig {
       .join('; ')
     throw new Error(`dsh-desktop-notify: invalid config: ${detail}`)
   }
-  const read = <T>(field: string, fallback: T): T => {
+  const readOptional = (field: string): unknown => {
     const current = source[field]
-    const value = isVolatile(current) ? current.get() : current
+    return isVolatile(current) ? current.get() : current
+  }
+  const read = <T>(field: string, fallback: T): T => {
+    const value = readOptional(field)
     return value === undefined ? fallback : (value as T)
   }
-  const silence = (): SilenceMode => read('silence', parsed.data.silence)
+  const configuredSilence = (): SilenceMode | undefined => {
+    const value = readOptional('silence')
+    return isSilenceMode(value) ? value : undefined
+  }
   const api = (): boolean => {
-    if (source.api !== undefined) return read('api', parsed.data.api)
-    if (source.apiEnabled !== undefined) return read('apiEnabled', parsed.data.api)
+    const current = readOptional('api')
+    if (typeof current === 'boolean') return current
+    const legacy = readOptional('apiEnabled')
+    if (typeof legacy === 'boolean') return legacy
     return parsed.data.api
   }
   return {
@@ -161,7 +169,7 @@ export function parseConfig(raw: unknown): PluginConfig {
       return read('browser', parsed.data.browser)
     },
     get silence() {
-      return silence()
+      return configuredSilence() ?? parsed.data.silence
     },
     get native() {
       return read('native', parsed.data.native)
@@ -173,7 +181,7 @@ export function parseConfig(raw: unknown): PluginConfig {
       return api()
     },
     get kindSettings() {
-      return normalizeKindSettings(read('types', parsed.data.types), silence())
+      return normalizeKindSettings(read('types', parsed.data.types), configuredSilence())
     },
   }
 }

@@ -2,11 +2,24 @@
 // Copyright (C) 2026 苏拾柒 and 沐云Mvyvn
 
 import { describe, expect, it } from 'vitest'
-import { parseConfig } from '../../src/host/config.ts'
+import { Config, parseConfig } from '../../src/host/config.ts'
 import { DEFAULT_KIND_SETTINGS, kindSettingOf, NOTIFICATION_KINDS } from '../../src/shared/kinds.ts'
 
 function volatile<T>(read: () => T): { get(): T } {
   return { get: read }
+}
+
+interface StandardSchemaLike {
+  readonly '~standard': {
+    validate(value: unknown): { readonly value?: unknown; readonly issues?: unknown }
+  }
+}
+
+/** Exercise the same normalization path the DSH Loader uses before apply(). */
+function throughLoader(raw: unknown) {
+  const validated = (Config as unknown as StandardSchemaLike)['~standard'].validate(raw)
+  if (validated.issues !== undefined) throw new Error('invalid config fixture')
+  return parseConfig(validated.value)
 }
 
 describe('live plugin config', () => {
@@ -77,13 +90,66 @@ describe('live plugin config', () => {
     expect(kindSettingOf(config.kindSettings, 'job-settled')).toEqual({
       kind: 'job-settled',
       enabled: false,
-      silence: 'session',
+      silence: 'tab',
     })
     expect(kindSettingOf(config.kindSettings, 'turn-end')).toEqual({
       kind: 'turn-end',
       enabled: true,
       silence: 'session',
     })
+  })
+
+  it('uses each kind own defaults when no top-level silence is configured', () => {
+    const config = parseConfig(undefined)
+    expect(kindSettingOf(config.kindSettings, 'job-settled')).toEqual({
+      kind: 'job-settled',
+      enabled: false,
+      silence: 'tab',
+    })
+    expect(kindSettingOf(config.kindSettings, 'turn-end').silence).toBe('session')
+  })
+
+  it('applies an explicit top-level silence only where a row omits its own', () => {
+    const config = parseConfig({
+      silence: 'never',
+      types: [
+        { kind: 'job-settled', enabled: false },
+        { kind: 'turn-end', enabled: true, silence: 'tab' },
+      ],
+    })
+    expect(kindSettingOf(config.kindSettings, 'job-settled').silence).toBe('never')
+    expect(kindSettingOf(config.kindSettings, 'turn-end').silence).toBe('tab')
+    expect(kindSettingOf(config.kindSettings, 'question').silence).toBe('never')
+  })
+
+  it('keeps v2 apiEnabled false and a top-level silence after Loader normalization', () => {
+    expect(throughLoader({ apiEnabled: false }).api).toBe(false)
+    const silence = throughLoader({ silence: 'never' })
+    expect(kindSettingOf(silence.kindSettings, 'turn-end').silence).toBe('never')
+    expect(kindSettingOf(silence.kindSettings, 'job-settled').silence).toBe('never')
+    expect(kindSettingOf(silence.kindSettings, 'startup').silence).toBe('never')
+  })
+
+  it('keeps partial types rows through Loader normalization', () => {
+    const withFallback = throughLoader({
+      silence: 'never',
+      types: [
+        { kind: 'turn-end', enabled: true },
+        { kind: 'job-settled', enabled: false, silence: 'session' },
+      ],
+    })
+    expect(kindSettingOf(withFallback.kindSettings, 'turn-end').silence).toBe('never')
+    expect(kindSettingOf(withFallback.kindSettings, 'job-settled').silence).toBe('session')
+    expect(kindSettingOf(withFallback.kindSettings, 'question').silence).toBe('never')
+
+    const withoutFallback = throughLoader({
+      types: [{ kind: 'job-settled', enabled: false }],
+    })
+    expect(kindSettingOf(withoutFallback.kindSettings, 'job-settled')).toMatchObject({
+      enabled: false,
+      silence: 'tab',
+    })
+    expect(kindSettingOf(withoutFallback.kindSettings, 'turn-end').silence).toBe('session')
   })
 
   it('carries v2 per-kind settings onto the v3 kinds that survived', () => {

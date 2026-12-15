@@ -119,15 +119,17 @@ const LEGACY_KIND_ALIASES: Readonly<Record<string, NotificationKind>> = {
 /**
  * Normalize an accepted `types` value into exactly one row per known kind.
  *
- * A missing row falls back to that kind's default; a malformed row is skipped
- * instead of failing the whole plugin, because a settings file is
- * user-editable and one typo must not silence every notification. v2 rows
+ * A missing row falls back to that kind's default. When the caller passes a
+ * top-level fallback, it is used only where a row does not set `silence`; an
+ * unset top-level fallback leaves the kind's own default in place. A malformed
+ * row is skipped instead of failing the whole plugin, because a settings file
+ * is user-editable and one typo must not silence every notification. v2 rows
  * whose meaning survived are carried over, so upgrading does not silently
  * re-enable the kinds the user had switched off.
  */
 export function normalizeKindSettings(
   raw: unknown,
-  fallbackSilence: SilenceMode = 'session',
+  fallbackSilence?: SilenceMode,
 ): readonly KindSetting[] {
   const byKind = new Map<NotificationKind, KindSetting>()
   for (const kind of NOTIFICATION_KINDS) {
@@ -135,20 +137,21 @@ export function normalizeKindSettings(
     byKind.set(kind, {
       kind,
       enabled: fallback.enabled,
-      silence: isFixedNeverSilence(kind) ? 'never' : fallbackSilence,
+      silence: isFixedNeverSilence(kind) ? 'never' : (fallbackSilence ?? fallback.silence),
     })
   }
   if (!Array.isArray(raw)) return [...byKind.values()]
 
   const apply = (kind: NotificationKind, record: Record<string, unknown>): void => {
+    const fallback = KIND_DEFAULTS[kind]
     byKind.set(kind, {
       kind,
-      enabled: typeof record.enabled === 'boolean' ? record.enabled : KIND_DEFAULTS[kind].enabled,
+      enabled: typeof record.enabled === 'boolean' ? record.enabled : fallback.enabled,
       silence: isFixedNeverSilence(kind)
         ? 'never'
         : isSilenceMode(record.silence)
           ? record.silence
-          : fallbackSilence,
+          : (fallbackSilence ?? fallback.silence),
     })
   }
 

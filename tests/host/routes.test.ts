@@ -138,7 +138,7 @@ async function createWorld(): Promise<World> {
     logger: silentLogger,
     effect: (execute) => {
       const dispose = execute()
-      if (typeof dispose === 'function') disposers.push(dispose)
+      if (typeof dispose === 'function') disposers.push(dispose as () => void)
       return () => undefined
     },
     on: () => () => undefined,
@@ -429,6 +429,7 @@ describe('page reports and acknowledgements', () => {
   it('accepts a report, records the page, and refuses a stale sequence', async () => {
     const w = await world()
     const pageId = asPageId('p_0123456789abcdef')
+    if (pageId === null) throw new Error('fixture page id is malformed')
     // A page that once held a stream and lost it is what the hint is for.
     w.registry.attach(pageId)
     w.registry.detach(pageId)
@@ -451,7 +452,9 @@ describe('page reports and acknowledgements', () => {
 
   it('drops the reconnect request once the page holds a stream', async () => {
     const w = await world()
-    w.registry.attach(asPageId('p_0123456789abcdef'))
+    const pageId = asPageId('p_0123456789abcdef')
+    if (pageId === null) throw new Error('fixture page id is malformed')
+    w.registry.attach(pageId)
     const response = await fetch(`${w.base}/dnotify/pages/report`, {
       method: 'POST',
       headers: { ...ownerClient, 'content-type': 'application/json' },
