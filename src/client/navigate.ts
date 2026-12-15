@@ -38,6 +38,19 @@ export type NavigateOutcome =
 const WORKSPACE_SERVICE = 'uiWorkspace'
 const PLUGIN_NAVIGATION_SERVICE = 'pluginNavigation'
 
+/**
+ * The service a target must wait for when its immediate execution reports
+ * `not-ready`. A missing optional service is a load-order race, not proof that
+ * the page can never open.
+ */
+export function navigationServiceFor(
+  target: ClickTarget,
+): typeof WORKSPACE_SERVICE | typeof PLUGIN_NAVIGATION_SERVICE | null {
+  if (target.kind === 'session') return WORKSPACE_SERVICE
+  if (target.kind === 'page' && target.page === 'plugins') return PLUGIN_NAVIGATION_SERVICE
+  return null
+}
+
 /** Execute one target; `none` is a no-op success. */
 export function openTarget(ctx: ClientContext, target: ClickTarget): NavigateOutcome {
   switch (target.kind) {
@@ -78,7 +91,10 @@ function openSession(ctx: ClientContext, sessionId: string): NavigateOutcome {
 function openPage(ctx: ClientContext, page: BuiltinPage): NavigateOutcome {
   if (page === 'settings-plugins') return { ok: false, reason: 'no-page-api' }
   const navigation = serviceOf<PluginNavigationLike>(ctx, PLUGIN_NAVIGATION_SERVICE)
-  if (navigation === undefined) return { ok: false, reason: 'no-page-api' }
+  // The plugin manager provides this service from a slot generator, so a
+  // startup deep link can precede it. Wait for the service event instead of
+  // treating a not-yet-mounted service as a permanently unavailable API.
+  if (navigation === undefined) return { ok: false, reason: 'not-ready' }
   try {
     navigation.openList()
     return { ok: true }

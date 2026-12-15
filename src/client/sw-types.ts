@@ -53,7 +53,7 @@ export interface SwClients {
     readonly type: 'window'
     readonly includeUncontrolled: boolean
   }): Promise<readonly SwWindowClient[]>
-  openWindow(url: string): Promise<unknown>
+  openWindow(url: string): Promise<SwWindowClient | null>
   claim(): Promise<void>
 }
 

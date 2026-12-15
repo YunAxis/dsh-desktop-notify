@@ -6,6 +6,7 @@
 import {
   CLIENT_HEADER,
   CLIENT_HEADER_VALUE,
+  FIREFOX_PREF_REASONS,
   type FirefoxPrefAction,
   type FirefoxPrefSnapshot,
 } from '../shared/contract.ts'
@@ -29,14 +30,6 @@ export function isFirefoxOnWindows(): boolean {
   return isFirefox() && isWindows()
 }
 
-const PREF_REASONS = [
-  'not-windows',
-  'remote',
-  'no-profile',
-  'user-js-unreadable',
-  'user-js-symlink',
-] as const
-
 function snapshotOf(value: unknown): FirefoxPrefSnapshot | null {
   if (typeof value !== 'object' || value === null) return null
   const record = value as Record<string, unknown>
@@ -50,7 +43,8 @@ function snapshotOf(value: unknown): FirefoxPrefSnapshot | null {
   const reason =
     rawReason === null
       ? null
-      : typeof rawReason === 'string' && (PREF_REASONS as readonly string[]).includes(rawReason)
+      : typeof rawReason === 'string' &&
+          (FIREFOX_PREF_REASONS as readonly string[]).includes(rawReason)
         ? (rawReason as FirefoxPrefSnapshot['reason'])
         : undefined
   if (reason === undefined) return null

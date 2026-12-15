@@ -139,7 +139,18 @@ export function isJsonContentType(req: IncomingMessage): boolean {
  * request did not necessarily originate here.
  */
 export function isLoopbackRequest(req: IncomingMessage): boolean {
-  if (headerValue(req, 'x-forwarded-for') !== undefined) return false
+  // Any forwarding signal means the loopback peer may be a proxy, not the
+  // browser. `X-Forwarded-For` is the common case; `Forwarded`, `X-Real-IP`
+  // and the other `X-Forwarded-*` fields must not be ignored just because a
+  // particular proxy omits XFF. SSH tunnels cannot be distinguished here and
+  // are intentionally documented as trusted local-equivalent access.
+  if (
+    Object.keys(req.headers).some(
+      (name) => name === 'forwarded' || name === 'x-real-ip' || name.startsWith('x-forwarded-'),
+    )
+  ) {
+    return false
+  }
   const address = req.socket.remoteAddress
   if (address === undefined) return false
   if (address === '::1' || address === '127.0.0.1') return true

@@ -136,11 +136,12 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
   }
 
   const retirePageLane = (reason: PageNotificationFailure): void => {
-    // Desktop notifications prefer the page lane, so a surface that cannot
-    // construct one would swallow every delivery without a trace. Step aside
-    // for one retry window; the host falls back to the native backend while
-    // this page reports itself unable to present.
-    if (runtime !== 'desktop' || !pageLaneUnavailable(reason) || !browserReady) return
+    // A surface that cannot construct a notification would swallow every
+    // delivery without a trace. Once the web worker fallback is unavailable
+    // too (or on desktop, which has no worker), step aside for one retry
+    // window; the host falls back to the native backend while this page
+    // reports itself unable to present.
+    if (!pageLaneUnavailable(reason) || !browserReady) return
     browserReady = false
     reportNow()
     if (pageLaneTimer !== null) clearTimeout(pageLaneTimer)
@@ -196,6 +197,7 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
           entry: 'browser-page',
           result: resultOf(outcome),
           detail: outcome.ok ? delivery.target.kind : outcome.reason,
+          targetKind: delivery.target.kind,
         })
       })
     },
@@ -274,6 +276,7 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
         entry: 'browser-sw',
         result: resultOf(outcome),
         detail: outcome.ok ? parsed.target.kind : outcome.reason,
+        targetKind: parsed.target.kind,
       })
     })
   }
@@ -337,7 +340,7 @@ async function closeServiceWorkerNotifications(): Promise<void> {
   }
 }
 
-async function presentDelivery(
+export async function presentDelivery(
   runtime: Runtime,
   delivery: Delivery,
   pageNotifier: PageNotifier,
@@ -347,10 +350,16 @@ async function presentDelivery(
   // only path that can avoid opening a browser: Electron still shows the
   // Notification, but the click stays in the page and can switch the session.
   const pageResult = pageNotifier.show(delivery)
-  if (!pageResult.shown) onUnavailable(pageResult.reason)
-  if (pageResult.shown || pageResult.reason !== 'show-failed') return
-  if (runtime !== 'web') return
-  const registration = await registrationWithin(READY_TIMEOUT_MS)
-  if (registration === null) return
-  await showDelivery(registration, delivery)
+  if (pageResult.shown) return
+  if (runtime === 'web' && pageResult.reason === 'show-failed') {
+    // The worker is the web fallback. Only if it is unavailable or its show
+    // also fails should the host hear that this page lane cannot currently
+    // display notifications.
+    const registration = await registrationWithin(READY_TIMEOUT_MS)
+    if (registration !== null) {
+      const fallback = await showDelivery(registration, delivery)
+      if (fallback.shown) return
+    }
+  }
+  onUnavailable(pageResult.reason)
 }

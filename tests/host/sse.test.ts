@@ -135,6 +135,19 @@ describe('SseHub', () => {
     expect(hub.send(pageId, delivery(1))).toBe(false)
   })
 
+  it('distinguishes a missing stream from queue overflow and an oversized frame', () => {
+    const hub = new SseHub({ pingMs: 60_000, queueDepth: 1 })
+    expect(hub.sendDelivery(pageId, delivery(1))).toBe('missing')
+    const res = response()
+    res.shouldBlock = true
+    hub.open(pageId, res)
+    expect(hub.sendDelivery(pageId, delivery(1))).toBe('sent')
+    expect(hub.sendDelivery(pageId, delivery(2))).toBe('backpressure')
+    const huge = { ...delivery(3), title: 'x'.repeat(40_000) }
+    expect(hub.sendDelivery(pageId, huge)).toBe('too-large')
+    hub.closeAll('shutdown')
+  })
+
   it('writes one keepalive comment per interval and stops after close', () => {
     vi.useFakeTimers()
     const hub = new SseHub({ pingMs: 1_000 })

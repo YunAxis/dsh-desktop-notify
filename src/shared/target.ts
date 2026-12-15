@@ -33,15 +33,46 @@ export type TargetKind = (typeof TARGET_KINDS)[number]
 /** Session ids are DSH-owned opaque strings with a conservative charset. */
 export const SESSION_ID_PATTERN = /^[A-Za-z0-9._:-]{1,200}$/
 
-/** Longest accepted `url:` target, in UTF-16 code units. */
+/** Longest accepted raw URL, in UTF-16 code units. */
 export const TARGET_URL_MAX = 2048
 
-/** Longest accepted wire form, in UTF-16 code units. */
-export const TARGET_WIRE_MAX = 2048 + 16
+/**
+ * Longest accepted wire form, in UTF-16 code units.
+ *
+ * URL targets are percent-encoded, so their raw length is not the length the
+ * token, SSE delivery, and deep link have to carry. Keeping one wire ceiling
+ * here gives every downstream budget the same contract. Larger sizes raise the
+ * caller-facing limits without changing the target grammar.
+ */
+export const TARGET_WIRE_MAX = 4096
 
 const SESSION_PREFIX = 'session:'
 const PAGE_PREFIX = 'page:'
 const URL_PREFIX = 'url:'
+
+function encodeUrlWire(url: string): string {
+  try {
+    return `${URL_PREFIX}${encodeURIComponent(url)}`
+  } catch {
+    throw new RangeError('invalid url target: cannot percent-encode')
+  }
+}
+
+/**
+ * Whether a raw URL both parses and fits the target wire budget.
+ *
+ * Public API callers receive this as the effective URL limit; an unencoded
+ * string that fits {@link TARGET_URL_MAX} can still exceed the shared wire
+ * ceiling after percent-encoding.
+ */
+export function isValidUrlTarget(url: string): boolean {
+  if (!isValidUrl(url)) return false
+  try {
+    return encodeUrlWire(url).length <= TARGET_WIRE_MAX
+  } catch {
+    return false
+  }
+}
 
 /**
  * Encode a target into its wire form.
@@ -62,9 +93,14 @@ export function encodeTarget(target: ClickTarget): string {
       return `${SESSION_PREFIX}${target.sessionId}`
     case 'page':
       return `${PAGE_PREFIX}${target.page}`
-    case 'url':
+    case 'url': {
       validateUrl(target.url)
-      return `${URL_PREFIX}${encodeURIComponent(target.url)}`
+      const wire = encodeUrlWire(target.url)
+      if (wire.length > TARGET_WIRE_MAX) {
+        throw new RangeError(`url target exceeds ${String(TARGET_WIRE_MAX)} wire units`)
+      }
+      return wire
+    }
   }
 }
 
@@ -95,7 +131,7 @@ export function decodeTarget(wire: string): ClickTarget | null {
     } catch {
       return null
     }
-    return isValidUrl(url) ? { kind: 'url', url } : null
+    return isValidUrlTarget(url) ? { kind: 'url', url } : null
   }
 
   return null
@@ -114,6 +150,10 @@ export function isBuiltinPage(value: string): value is BuiltinPage {
  */
 export function isValidUrl(url: string): boolean {
   if (url.length === 0 || url.length > TARGET_URL_MAX) return false
+  // `new URL` strips ASCII tab/newline rather than rejecting them. A raw string
+  // with such controls must not reach an HTTP Location header or a launcher.
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: rejecting control characters is the purpose
+  if (/[\u0000-\u001f\u007f]/.test(url)) return false
   let parsed: URL
   try {
     parsed = new URL(url)

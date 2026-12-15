@@ -96,7 +96,8 @@ export function createActivateHandler(deps: ActivateRouteDeps): WebRouteLike['ha
         })
         return
       case 'focused':
-        record('navigated')
+        // The desktop window was raised; no target session was selected.
+        record('focused')
         sendJson(res, 200, { plan: 'focused', delivered: false })
         return
       case 'opened':
@@ -104,7 +105,10 @@ export function createActivateHandler(deps: ActivateRouteDeps): WebRouteLike['ha
         sendJson(res, 200, { plan: 'opened' })
         return
       case 'failed':
-        release()
+        // A retryable failure must not have produced a user-visible effect.
+        // Once a desktop window was raised, keep the token spent even if the
+        // page delivery that followed could not complete.
+        if (!outcome.effective) release()
         record(outcome.reason === 'not-ready' ? 'not-ready' : 'open-failed')
         if (outcome.reason === 'not-ready') {
           sendProblem(res, 'server-busy', '页面连接刚刚断开，请再点一次通知。', '/dnotify/activate')

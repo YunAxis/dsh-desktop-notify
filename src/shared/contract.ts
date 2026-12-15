@@ -250,6 +250,7 @@ export interface PageReportResponse {
 /** Result a click handler reports after trying to reach its target. */
 export const ACK_RESULTS = [
   'navigated',
+  'focused',
   'focus-failed',
   'not-ready',
   'no-window',
@@ -268,7 +269,10 @@ export interface AckReport {
   readonly deliveryId: string
   readonly entry: ClickEntry
   readonly result: AckResult
+  /** Free-form failure/observation detail; the ledger does not parse it as a target. */
   readonly detail?: string
+  /** Click target kind, kept separate so a failure reason cannot erase it. */
+  readonly targetKind?: TargetKind
 }
 
 /**
@@ -308,7 +312,7 @@ export interface NativeStatus {
   readonly launch?: 'available' | 'unavailable' | 'unknown'
   /** The last failed stage, when the backend recorded one. */
   readonly lastError?: {
-    readonly stage: 'registration' | 'show' | 'history'
+    readonly stage: 'registration' | 'activation' | 'show' | 'history'
     readonly code: string
     readonly atMs: number
   } | null
@@ -412,7 +416,7 @@ export const LIMITS = {
   requestBodyBytes: 4 * 1024,
   titleCodePoints: 200,
   bodyCodePoints: 500,
-  tokenBytes: 2 * 1024,
+  tokenBytes: 8 * 1024,
   pagesMax: 64,
   pageIdleMs: 10 * 60 * 1000,
   pageFreshMs: 2 * 60 * 1000,
@@ -438,13 +442,17 @@ export interface NotificationContext {
 export type FirefoxPrefAction = 'status' | 'set' | 'revert'
 
 /** Why the host cannot manage the Firefox preference for this request. */
-export type FirefoxPrefReason =
-  | 'not-windows'
-  | 'remote'
-  | 'no-profile'
-  | 'default-profile-outside-root'
-  | 'user-js-unreadable'
-  | 'user-js-symlink'
+export const FIREFOX_PREF_REASONS = [
+  'not-windows',
+  'remote',
+  'no-profile',
+  'default-profile-outside-root',
+  'user-js-unreadable',
+  'user-js-symlink',
+] as const
+
+/** One published Firefox preference refusal/read reason. */
+export type FirefoxPrefReason = (typeof FIREFOX_PREF_REASONS)[number]
 
 /** One Firefox profile's notification-backend preference state. */
 export interface FirefoxPrefSnapshot {

@@ -17,10 +17,20 @@ import { createWin32ToastBackend, windowsActivationPortFile } from './win32-toas
 /** Inputs the selection needs from the composition root. */
 export interface SelectBackendOptions {
   readonly platform?: NodeJS.Platform
-  /** Linux only: receives the opaque activation URL of an accepted click. */
-  readonly onActivate?: ((activationUrl: string) => void) | undefined
+  /**
+   * Linux only: receives the opaque activation URL of an accepted click and
+   * optionally resolves whether a later click may retry the same URL.
+   */
+  readonly onActivate?:
+    | ((activationUrl: string) => undefined | boolean | Promise<boolean>)
+    | undefined
   /** Linux only: receives a fixed failure code from the backend. */
   readonly onError?: ((reason: string) => void) | undefined
+  /**
+   * Windows only: the origin the notification activation URL is issued for.
+   * The backend accepts that origin instead of assuming a loopback HTTP host.
+   */
+  readonly activationOrigin?: (() => string) | undefined
 }
 
 /** Pick the backend for the current platform, or `null` when unsupported. */
@@ -31,6 +41,9 @@ export function selectBackend(options: SelectBackendOptions = {}): NotificationB
     return createWin32ToastBackend({
       platform,
       ...(portFile === null ? {} : { portFile }),
+      ...(options.activationOrigin === undefined
+        ? {}
+        : { activationOrigin: options.activationOrigin }),
     })
   }
   if (platform === 'linux') {

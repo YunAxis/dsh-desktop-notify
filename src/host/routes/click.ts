@@ -165,10 +165,9 @@ export function createClickHandler(deps: ClickRouteDeps): WebRouteLike['handler'
           atMs: deps.now(),
         })
         if (!delivered) {
-          // The page vanished between the plan and the write. The tab this
-          // click already opened can still reach the target, so the
-          // reservation goes back and the redirect does the navigation.
-          release()
+          // The page vanished, or its queue refused the frame. This tab is
+          // still about to navigate to the deep link, so the click has a
+          // user-visible effect and the single-use reservation stays spent.
           record('not-ready', plan.pageId)
         } else {
           record('navigated', plan.pageId)

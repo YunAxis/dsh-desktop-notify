@@ -259,8 +259,22 @@ describe('toast launch', () => {
     expect(toastLaunch('http://127.0.0.1:3080/dnotify/activate?t=bad\u0000token')).toBeNull()
   })
 
+  it('accepts the host-issued HTTPS or LAN origin when explicitly allowed', () => {
+    const origin = 'https://192.168.1.5:3080'
+    expect(toastLaunch(`${origin}/dnotify/activate?t=ddn1.payload.signature`, origin)).toBe(
+      `${origin}/dnotify/click?t=ddn1.payload.signature`,
+    )
+    expect(
+      toastLaunch('https://192.168.1.5:3080/dnotify/activate?t=x', 'https://other.example'),
+    ).toBeNull()
+    expect(
+      toastLaunch('http://192.168.1.5:3080/dnotify/activate?t=x', 'https://192.168.1.5:3080'),
+    ).toBeNull()
+    expect(toastLaunch('https://192.168.1.5:3080/dnotify/click?t=x', origin)).toBeNull()
+  })
+
   it('refuses an oversized activation URL', () => {
-    expect(toastLaunch(`http://127.0.0.1:3080/dnotify/activate?t=${'a'.repeat(2_100)}`)).toBeNull()
+    expect(toastLaunch(`http://127.0.0.1:3080/dnotify/activate?t=${'a'.repeat(8_200)}`)).toBeNull()
   })
 })
 
@@ -524,7 +538,9 @@ describe('win32 toast backend', () => {
     const results = await Promise.all(Array.from({ length: 12 }, () => backend.show(item())))
     expect(peak).toBeLessThanOrEqual(3)
     expect(results.filter((result) => result.ok)).toHaveLength(11)
-    expect(results.filter((result) => result.reason === 'toast-overloaded')).toHaveLength(1)
+    expect(
+      results.filter((result) => !result.ok && result.reason === 'toast-overloaded'),
+    ).toHaveLength(1)
     await backend.dispose()
   })
 
@@ -569,14 +585,14 @@ describe('win32 toast backend', () => {
     const os = createFakeOs()
     os.values.set(SCHEME_KEY, new Map([['Owner', 'another-app']]))
     const foreign = createWin32ToastBackend({ platform: 'win32', processes: os.runner })
-    await expect(foreign.unregister()).resolves.toBe(false)
+    await expect(foreign.unregister?.()).resolves.toBe(false)
     expect(os.values.has(SCHEME_KEY)).toBe(true)
     await foreign.dispose()
 
     const own = createFakeOs()
     const backend = createWin32ToastBackend({ platform: 'win32', processes: own.runner })
     await expect(backend.probe()).resolves.toBe(true)
-    await expect(backend.unregister()).resolves.toBe(true)
+    await expect(backend.unregister?.()).resolves.toBe(true)
     expect(own.values.has(SCHEME_KEY)).toBe(false)
     await backend.dispose()
   })
@@ -596,7 +612,7 @@ describe('win32 toast backend', () => {
     const os = createFakeOs({ unverifiableOwner: true })
     os.values.set(SCHEME_KEY, new Map([['Owner', 'yunaxis:dsh-desktop-notify']]))
     const backend = createWin32ToastBackend({ platform: 'win32', processes: os.runner })
-    await expect(backend.unregister()).resolves.toBe(false)
+    await expect(backend.unregister?.()).resolves.toBe(false)
     expect(os.values.has(SCHEME_KEY)).toBe(true)
     await backend.dispose()
   })
@@ -689,13 +705,34 @@ describe('win32 toast backend', () => {
     await backend.dispose()
   })
 
-  it('refuses a non-loopback activation URL before any process starts', async () => {
+  it('shows a clickless toast when the activation URL is not representable', async () => {
     const os = createFakeOs()
     const backend = createWin32ToastBackend({ platform: 'win32', processes: os.runner })
     await expect(
       backend.show(item({ activationUrl: 'http://192.0.2.1:3080/dnotify/activate?t=x' })),
-    ).resolves.toEqual({ ok: false, reason: 'activation-url-invalid' })
-    expect(os.requests).toHaveLength(0)
+    ).resolves.toEqual({ ok: true })
+    const show = toastRequests(os.requests).find((request) => request.stdin !== undefined)
+    expect(show?.stdin).not.toContain('launch=')
+    expect(backend.describe?.().lastError).toMatchObject({
+      stage: 'activation',
+      code: 'activation-url-invalid',
+    })
+    await backend.dispose()
+  })
+
+  it('shows a toast whose activation URL uses the host HTTPS origin', async () => {
+    const os = createFakeOs()
+    const origin = 'https://192.168.1.5:3080'
+    const backend = createWin32ToastBackend({
+      platform: 'win32',
+      processes: os.runner,
+      activationOrigin: () => origin,
+    })
+    await expect(
+      backend.show(item({ activationUrl: `${origin}/dnotify/activate?t=ddn1.a.b` })),
+    ).resolves.toEqual({ ok: true })
+    const show = toastRequests(os.requests).find((request) => request.stdin !== undefined)
+    expect(show?.stdin).toContain('launch="https://192.168.1.5:3080/dnotify/click?t=ddn1.a.b"')
     await backend.dispose()
   })
 
@@ -794,6 +831,13 @@ interface ForwarderResult {
   readonly stderr: string
 }
 
+function profileWithPort(port: number): string {
+  const profile = mkdtempSync(join(tmpdir(), 'ddn-forwarder-'))
+  mkdirSync(join(profile, 'dsh-desktop-notify'))
+  writeFileSync(join(profile, 'dsh-desktop-notify', 'activate-port'), `${port}\n`)
+  return profile
+}
+
 function runForwarder(
   args: readonly string[],
   env: NodeJS.ProcessEnv = {},
@@ -839,7 +883,7 @@ describe.skipIf(process.platform !== 'win32')('notify-click.ps1', () => {
     try {
       const token = 'ddn1.payload.signature'
       const uri = `dsh-notify:http://127.0.0.1:${stub.port}/dnotify/activate?t=${token}`
-      const result = await runForwarder([uri])
+      const result = await runForwarder([uri], { LOCALAPPDATA: profileWithPort(stub.port) })
       expect(result.code).toBe(0)
       expect(result.stdout).toBe('')
       expect(result.stderr).toBe('')
@@ -859,7 +903,7 @@ describe.skipIf(process.platform !== 'win32')('notify-click.ps1', () => {
     try {
       const token = 'ddn1.payload.signature'
       const uri = `dsh-notify:http://127.0.0.1:${stub.port}/dnotify/activate?t=${token}`
-      const result = await runForwarder([uri])
+      const result = await runForwarder([uri], { LOCALAPPDATA: profileWithPort(stub.port) })
       expect(result.code).toBe(1)
       expect(result.stderr).toContain('request-failed')
       expect(result.stderr).not.toContain(token)
@@ -903,6 +947,20 @@ describe.skipIf(process.platform !== 'win32')('notify-click.ps1', () => {
     } finally {
       await closeStub(origin)
       await closeStub(override)
+    }
+  }, 15_000)
+
+  it('fails closed when the host has not recorded a receiving port', async () => {
+    const stub = await startStub()
+    const profile = mkdtempSync(join(tmpdir(), 'ddn-forwarder-'))
+    try {
+      const uri = `dsh-notify:http://127.0.0.1:${stub.port}/dnotify/activate?t=ddn1.a.b`
+      const result = await runForwarder([uri], { LOCALAPPDATA: profile })
+      expect(result.code).toBe(1)
+      expect(result.stderr).toContain('target-port-unavailable')
+      expect(stub.requests).toHaveLength(0)
+    } finally {
+      await closeStub(stub)
     }
   }, 15_000)
 

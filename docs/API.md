@@ -97,18 +97,18 @@ interface NotifyApiOutcome {
 | `reason` | 含义 |
 | --- | --- |
 | `''` | 已入队。 |
-| `invalid-payload` | 标题为空、`sessionId` 单项超长、click 结构无法归一。 |
+| `invalid-payload` | 标题为空、`sessionId` 单项超长、click 结构无法归一，或 URL click 编码后超过共享 target wire 预算。 |
 | `api-disabled` | 插件页「对外 API」已关闭。 |
 | `duplicate` | 1.5 秒内出现相同标题、正文、click 与 session 列表；仅 `push` / `notify`。 |
 | `silenced` | 聚焦门控命中。 |
 | `kind-disabled` | 外部 intent 绕过了 API 适配器，被 notifier 的 kind 门禁拒绝；正常调用不会出现。 |
-| `page-gone` | 浏览器通道选中的页面在写入前断开。 |
+| `page-gone` | 浏览器通道选中的页面在写入前已断开。 |
 | `native-disabled` | 原生通道被配置关闭。 |
 | `backend-missing` | 当前平台没有可用的原生后端。 |
 | `origin-unavailable` | 无法取得宿主 origin 或生成点击令牌。 |
 | `internal` | 适配器自身异常；服务不会把异常抛给调用方。 |
 | `unloaded` | 插件已卸载，持有旧服务引用的调用方不能再投递。 |
-| `dropped` | 未归类的投递失败。 |
+| `dropped` | 未归类的投递失败；浏览器接收队列已满（内部 `page-busy`）或交付帧超过内部上限（内部 `payload-too-large`）也归入此码。 |
 
 错误码是稳定契约。后端返回的 `registration-failed`、`timeout`、D-Bus 错误等文本不会直接暴露给调用方。
 
@@ -121,9 +121,9 @@ interface NotifyApiOutcome {
 | `{ type: 'page', page: 'plugins' }` | 打开侧边栏插件页。 |
 | `{ type: 'url', url: 'https://…' }` | 用系统默认浏览器打开外部地址。 |
 
-`page` 当前只接受 `plugins`。v2 的 `settings-plugins` 没有客户端入口，不再对外提供；传入该值会按不可点击处理。URL 只接受 `http:`/`https:`，拒绝带用户名或密码的地址。结构无法识别时按不可点击处理，不猜测意图。
+`page` 当前只接受 `plugins`。v2 的 `settings-plugins` 没有客户端入口，不再对外提供；传入该值会按不可点击处理。URL 只接受 `http:`/`https:`，拒绝带用户名或密码的地址、控制字符，以及编码后超过共享 target wire 预算的目标。结构无法识别时按不可点击处理，不猜测意图；语法有效但编码后超过预算的 URL click 无法表示，适配器返回 `invalid-payload`，不会先通知再让点击在当前或其他平台失效。
 
-旧字段 `url` 只在 `click` 缺失或为 `null` 时生效；`click` 存在但结构错误时不会回退到 `url`。
+旧字段 `url` 只在 `click` 缺失或为 `null` 时生效；`click` 存在但结构错误（包括字符串、数字等非对象值）时不会回退到 `url`。
 
 ## 示例
 
@@ -161,7 +161,7 @@ desktopNotify.pushAlways({
 - `urgency` 接受但不改变行为；本实现没有按紧急度切换通道的能力。
 - 原生显示是异步的；`queued: true` 表示宿主已接受，不表示系统已经显示成功。
 - 标题/正文截断、1.5 秒去重窗口和 16 个 session id 上限是当前实现的硬边界。
-- 标题 160、正文 400 个 Unicode 码点是公开 API 的归一化边界；内部通知协议按 shared 契约的 200/500 码点（`LIMITS`）截断。两组数字服务于不同层，不能互相代入；session id 200 字符、URL 2048 字符对两层都适用。
+- 标题 160、正文 400 个 Unicode 码点是公开 API 的归一化边界；内部通知协议按 shared 契约的 200/500 码点（`LIMITS`）截断。两组数字服务于不同层，不能互相代入；session id 200 字符、URL 2048 字符对两层都适用。URL 目标另有共享约束：percent-encoding 后的 wire 不得超过 4096 个 UTF-16 单位，因此长 Unicode URL 或包含大量需转义字符的 URL 可能在归一化阶段被拒绝；凡是编码后无法在当前的令牌/SSE/Toast 预算内表示的 URL click，一律返回 `invalid-payload`，不会静默降级为不可点击。
 
 ## 实现边界
 

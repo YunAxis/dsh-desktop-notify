@@ -53,7 +53,7 @@ export interface NativeDiagnostics {
   readonly launch: LaunchStatus
   /** The last failed stage and its fixed code, when one is known. */
   readonly lastError: {
-    readonly stage: 'registration' | 'show' | 'history'
+    readonly stage: 'registration' | 'activation' | 'show' | 'history'
     readonly code: string
     readonly atMs: number
   } | null

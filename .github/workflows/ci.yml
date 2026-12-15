@@ -28,14 +28,14 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run verify
+      - run: npm run audit
 
   # Windows owns the PowerShell toast and helper tests, which `skipIf` hides on
-  # Linux. The job is experimental until a real Windows runner passes reliably,
-  # so it reports without blocking the release gate.
+  # Linux. The job is now blocking; a real Windows runner has passed repeatedly,
+  # so a platform regression must not merge behind a green Linux check.
   verify-windows:
     runs-on: windows-latest
     timeout-minutes: 25
-    continue-on-error: true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -43,8 +43,4 @@ jobs:
           node-version: 24
           cache: npm
       - run: npm ci
-      - run: npm run check
-      - run: npm run check:arch
-      - run: npm run build
-      - run: npm run check:budget
-      - run: npm test
+      - run: npm run verify

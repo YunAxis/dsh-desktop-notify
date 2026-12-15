@@ -13,7 +13,7 @@
  */
 
 import type { Delivery, HelloData, NavigateCommand } from '../shared/contract.ts'
-import { type ClickTarget, decodeTarget } from '../shared/target.ts'
+import { type ClickTarget, isValidUrlTarget, SESSION_ID_PATTERN } from '../shared/target.ts'
 
 /**
  * A stream that receives no bytes for this long is treated as half-open.
@@ -92,16 +92,11 @@ function isTarget(value: unknown): boolean {
     case 'none':
       return true
     case 'session':
-      return (
-        typeof value.sessionId === 'string' && decodeTarget(`session:${value.sessionId}`) !== null
-      )
+      return typeof value.sessionId === 'string' && SESSION_ID_PATTERN.test(value.sessionId)
     case 'page':
       return value.page === 'plugins' || value.page === 'settings-plugins'
     case 'url':
-      return (
-        typeof value.url === 'string' &&
-        decodeTarget(`url:${encodeURIComponent(value.url)}`) !== null
-      )
+      return typeof value.url === 'string' && isValidUrlTarget(value.url)
     default:
       return false
   }

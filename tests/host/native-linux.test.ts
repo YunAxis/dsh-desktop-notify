@@ -222,7 +222,9 @@ function createHarness(): Harness {
   const backend = createLinuxDbusBackend({
     address: BUS_ADDRESS,
     connect: connector,
-    onActivate: (url) => activations.push(url),
+    onActivate: (url) => {
+      activations.push(url)
+    },
   })
   return { backend, fakes, activations, addresses, waiters }
 }
@@ -783,8 +785,10 @@ describe('Linux D-Bus backend', () => {
       -1,
     ])
 
+    const activationUrl = ITEM.activationUrl
+    if (activationUrl === null) throw new Error('fixture has no activation URL')
     const written = Buffer.concat(fake.writes)
-    expect(written.includes(Buffer.from(ITEM.activationUrl))).toBe(false)
+    expect(written.includes(Buffer.from(activationUrl))).toBe(false)
 
     fake.reply(notify, 'u', [42])
     await expect(show).resolves.toEqual({ ok: true })
@@ -817,6 +821,43 @@ describe('Linux D-Bus backend', () => {
 
     fake.signal(NOTIFICATIONS_INTERFACE, 'ActionInvoked', 'us', [42, 'default'])
     expect(h.activations).toEqual([ITEM.activationUrl])
+  })
+
+  it('keeps an async activation mapped until its result says whether to retry', async () => {
+    const fake = new FakeTransport()
+    const calls: string[] = []
+    let retryable = true
+    const backend = createLinuxDbusBackend({
+      address: BUS_ADDRESS,
+      connect: () => fake,
+      onActivate: async () => {
+        calls.push('activated')
+        return retryable
+      },
+    })
+    const probe = backend.probe()
+    await pumpHandshake(fake)
+    const capabilities = await fake.nextFrame()
+    fake.reply(capabilities, 'as', [[]])
+    await expect(probe).resolves.toBe(true)
+
+    const show = backend.show(ITEM)
+    const notify = await fake.nextFrame()
+    fake.reply(notify, 'u', [42])
+    await expect(show).resolves.toEqual({ ok: true })
+
+    fake.signal(NOTIFICATIONS_INTERFACE, 'ActionInvoked', 'us', [42, 'default'])
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    fake.signal(NOTIFICATIONS_INTERFACE, 'ActionInvoked', 'us', [42, 'default'])
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(calls).toHaveLength(2)
+
+    retryable = false
+    fake.signal(NOTIFICATIONS_INTERFACE, 'ActionInvoked', 'us', [42, 'default'])
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    fake.signal(NOTIFICATIONS_INTERFACE, 'ActionInvoked', 'us', [42, 'default'])
+    expect(calls).toHaveLength(3)
+    await backend.dispose()
   })
 
   it('reports a throwing activation handler and keeps reading the bus', async () => {

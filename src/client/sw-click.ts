@@ -20,7 +20,7 @@ export interface NotificationClickPort {
   matchAllWindows(): Promise<readonly SwWindowClient[]>
   focusWindow(window: SwWindowClient): Promise<boolean>
   postMessage(window: SwWindowClient, message: NavigateMessage): void
-  openWindow(url: string): Promise<unknown>
+  openWindow(url: string): Promise<SwWindowClient | null>
   postAck(report: AckReport): Promise<void>
   now(): number
 }
@@ -138,6 +138,7 @@ function ackReport(
     entry: ENTRY,
     result,
     detail: data.target.kind,
+    targetKind: data.target.kind,
   }
 }
 
@@ -160,6 +161,19 @@ export async function handleNotificationClick(
   if (!claimClick(data.clickId, port.now())) return
   if (data.target.kind === 'none') return
 
+  // URL targets never become a DSH page. Open them directly in this click's
+  // user activation instead of handing a later task to a page whose
+  // `window.open` would be a blocked popup.
+  if (data.target.kind === 'url') {
+    try {
+      const opened = await port.openWindow(data.target.url)
+      await reportClick(port, ackReport(data, opened === null ? 'open-failed' : 'navigated'))
+    } catch {
+      await reportClick(port, ackReport(data, 'open-failed'))
+    }
+    return
+  }
+
   const window = await pickWindow(port, data.deepLink)
   if (window !== undefined) {
     await port.focusWindow(window).catch(() => false)
@@ -179,8 +193,8 @@ export async function handleNotificationClick(
   }
 
   try {
-    await port.openWindow(data.deepLink.href)
-    await reportClick(port, ackReport(data, 'no-window'))
+    const opened = await port.openWindow(data.deepLink.href)
+    await reportClick(port, ackReport(data, opened === null ? 'open-failed' : 'no-window'))
   } catch {
     await reportClick(port, ackReport(data, 'open-failed'))
   }

@@ -26,7 +26,9 @@ function response(body: unknown, status = 200): Response {
 
 describe('postPageReport', () => {
   it('sends the client header and asks for a reconnect when the host does', async () => {
-    const fetchImpl = vi.fn(async () => response({ accepted: true, stream: 'reconnect' }))
+    const fetchImpl = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) =>
+      response({ accepted: true, stream: 'reconnect' }),
+    )
     const result = await postPageReport(report, {
       fetchImpl: fetchImpl as unknown as typeof fetch,
     })
@@ -64,7 +66,9 @@ describe('postPageReport', () => {
   })
 
   it('keeps a keepalive report independent of a timeout timer', async () => {
-    const fetchImpl = vi.fn(async () => response({ accepted: true }))
+    const fetchImpl = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) =>
+      response({ accepted: true }),
+    )
     await postPageReport(report, {
       keepalive: true,
       fetchImpl: fetchImpl as unknown as typeof fetch,

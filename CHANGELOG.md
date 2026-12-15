@@ -9,6 +9,24 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 ### Changed
 
 - DSH `0.3.0-rc.2` is now the adapted host version; the declared range remains `>=0.2.2-rc.2 <=0.3.1`. The `0.3.0-rc.1` to `0.3.0-rc.2` upgrade guide only retires the Computer Use bundle, which this plugin does not use. Host APIs were checked statically; the packaged desktop shell was not exercised end-to-end.
+- URL click targets now have one shared encoded-wire budget across the API, token, activation URL, SSE frame, and Windows Toast. A URL that cannot be represented is rejected as `invalid-payload` rather than failing after the notification is shown.
+- Reverse proxy deployments use the origin DSH advertises through `webApp`/`webStartup` for origin checks, entry collection, and deep links; preserving Host or configuring DSH's public URL is now explicit.
+- `npm run verify` typechecks tests, enforces domain line coverage, and audits production dependencies in CI; Windows CI and the release workflow are blocking prerequisites.
+
+### Fixed
+
+- Loader-injected schema defaults no longer erase the distinction between an unset field and a user choice: v2 `apiEnabled: false` and the top-level `silence` fallback survive the real Cordis normalization path, and per-kind defaults are used only when no explicit fallback exists.
+- Windows Web native Toast no longer drops the entire notification when the host origin is HTTPS or a non-loopback bind address. The backend accepts the host-issued origin, and an activation URL that cannot be represented displays a clickless toast with an activation error in `/status`.
+- A definitive Windows probe failure (`notifications-disabled`, identity registration failure, missing helper) no longer falls through to a per-event show attempt; only a transient probe failure may try once.
+- `/click` no longer returns a one-time reservation after it has already redirected the tab, and desktop activation no longer returns a reservation after raising the window. Linux D-Bus keeps an activation mapping while its asynchronous result may still be retryable, and consumed-journal compaction now fsyncs the temporary file, atomically replaces the old journal, and fails closed without deleting it first.
+- The Windows `dsh-notify:` compatibility forwarder now refuses clicks when no host port record exists or its directory is unavailable, instead of trusting the port in the URI. A webpage that cannot present through either the page API or the worker now reports its browser lane unavailable instead of silently swallowing further notifications.
+- The Linux D-Bus activation path now records click diagnostics through the same ledger/metrics path as protocol and browser clicks, including a distinct `focused` result for a window-only activation.
+- Browser delivery failures now distinguish a vanished SSE stream from a full receive queue and an oversized frame; the API keeps the stable aggregate `dropped` reason for the two backpressure causes while logs and notifier outcomes expose the exact cause.
+- A malformed non-object `click` no longer falls back to the legacy `url` field, and a failed page-level click keeps its target kind via the new optional `targetKind` ACK field instead of overloading `detail`.
+- Firefox preference responses now use the shared reason list, so `default-profile-outside-root` is understood instead of being reported as a read failure.
+- Service Worker fallback opens URL targets directly in the notification click's user activation instead of asking a page without user activation to call `window.open`; a missing `pluginNavigation` service is treated as a startup race and awaited.
+- The startup self-check treats a known-incompatible DSH version or an incomplete route table as fatal; optional degradations remain visible in `/status`.
+- `tsconfig.test.json` is included in `npm run check`, so test fixtures and stale signatures (such as `planActivation`'s removed third parameter) fail the build instead of passing at runtime.
 
 ## [3.0.0-rc.6] - 2026-12-12
 

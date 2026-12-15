@@ -10,6 +10,8 @@ import {
   encodeTarget,
   isBuiltinPage,
   isValidUrl,
+  isValidUrlTarget,
+  TARGET_WIRE_MAX,
 } from '../../src/shared/target.ts'
 
 const sessionIdArb = fc.stringMatching(/^[A-Za-z0-9._:-]{1,200}$/)
@@ -74,6 +76,36 @@ describe('click target wire format', () => {
   it('rejects invalid targets at encode time instead of emitting an undecodable wire', () => {
     expect(() => encodeTarget({ kind: 'session', sessionId: 'bad id' })).toThrow(RangeError)
     expect(() => encodeTarget({ kind: 'url', url: 'javascript:alert(1)' })).toThrow(RangeError)
+    expect(() =>
+      encodeTarget({ kind: 'url', url: `https://example.com/${'你'.repeat(500)}` }),
+    ).toThrow(RangeError)
+  })
+
+  it('keeps the raw URL limit and the encoded wire limit consistent', () => {
+    const cjk = `https://example.com/${'你'.repeat(300)}`
+    expect(isValidUrl(cjk)).toBe(true)
+    expect(isValidUrlTarget(cjk)).toBe(true)
+    expect(decodeTarget(encodeTarget({ kind: 'url', url: cjk }))).toEqual({
+      kind: 'url',
+      url: cjk,
+    })
+
+    const tooWide = `https://example.com/${'你'.repeat(500)}`
+    expect(isValidUrl(tooWide)).toBe(true)
+    expect(isValidUrlTarget(tooWide)).toBe(false)
+    expect(isValidUrlTarget(`https://example.com/${'a'.repeat(2028)}`)).toBe(true)
+
+    // Rejecting at encode time preserves the encode/decode contract.
+    expect(() => encodeTarget({ kind: 'url', url: tooWide })).toThrow(RangeError)
+    const wire = `url:${encodeURIComponent(tooWide)}`
+    expect(wire.length).toBeGreaterThan(TARGET_WIRE_MAX)
+    expect(decodeTarget(wire)).toBeNull()
+  })
+
+  it('rejects control characters before the URL parser silently strips them', () => {
+    expect(isValidUrl('https://example.com/\n')).toBe(false)
+    expect(isValidUrl('https://example.com/\t')).toBe(false)
+    expect(isValidUrlTarget('https://example.com/\r\n')).toBe(false)
   })
 
   it('keeps the two built-in pages as the only page targets', () => {

@@ -189,17 +189,21 @@ async function showNative(
   const available = await deps.native.ensureAvailable()
   if (!available) {
     // A Windows probe performs an extra PowerShell start and can fail
-    // transiently. Dropping the notification on that first answer loses a real
-    // event even though the following `show` may still work; try it once. A
-    // backend that genuinely cannot show reports failure below. Other backends
-    // keep the fail-closed path because their probe is the only availability
-    // signal.
-    if (backend.kind !== 'win32-toast') {
+    // transiently. Dropping on that first answer loses a real event even
+    // though the following `show` may work; only those transient probe
+    // failures get one show attempt. A definitive reason (notifications
+    // disabled, broken identity, missing helper) is fail-closed: showing would
+    // either silently do nothing or spawn the same broken helper per event.
+    const probeReason = backend.unavailable?.() ?? 'probe-failed'
+    const transientWindowsProbe =
+      backend.kind === 'win32-toast' &&
+      (probeReason === 'probe-failed' || probeReason.startsWith('toast-'))
+    if (!transientWindowsProbe) {
       deps.metrics.increment('dropped')
-      deps.log.warn({ reason: 'unavailable', lane: laneReason }, 'delivery.native-disabled')
+      deps.log.warn({ reason: probeReason, lane: laneReason }, 'delivery.native-disabled')
       return { ok: false, reason: 'unavailable' }
     }
-    deps.log.warn({ reason: 'probe-failed', lane: laneReason }, 'delivery.native-probe-failed')
+    deps.log.warn({ reason: probeReason, lane: laneReason }, 'delivery.native-probe-failed')
   }
   // The first Windows probe is what learns whether `dsh://` exists. The item
   // was assembled before that probe, so re-read the status here and drop a
@@ -264,10 +268,20 @@ function sendBrowser(
     deepLink,
   }
   deps.log.debug({ lane: 'browser', pageId, kind: intent.kind }, 'lane.decided')
-  if (!deps.hub.send(pageId, delivery)) {
+  const sendResult = deps.hub.sendDelivery(pageId, delivery)
+  if (sendResult !== 'sent') {
+    const reason =
+      sendResult === 'missing'
+        ? 'page-gone'
+        : sendResult === 'too-large'
+          ? 'payload-too-large'
+          : 'page-busy'
     deps.metrics.increment('dropped')
-    deps.log.warn({ lane: 'browser', pageId }, 'delivery.browser-dropped')
-    return { lane: 'browser', delivered: false, reason: 'page-gone' }
+    deps.log.warn(
+      { lane: 'browser', pageId, cause: sendResult, reason },
+      'delivery.browser-dropped',
+    )
+    return { lane: 'browser', delivered: false, reason }
   }
   deps.metrics.increment('deliveries')
   deps.metrics.increment('browser')

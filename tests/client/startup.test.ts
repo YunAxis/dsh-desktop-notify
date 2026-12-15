@@ -36,7 +36,7 @@ describe('startup report', () => {
   })
 
   it('subtracts updates the market is set never to remind about', async () => {
-    const fetchMock = vi.fn(async (url: string) => {
+    const fetchMock = vi.fn(async (url: string, _init?: RequestInit) => {
       if (url === '/dsh-market/api/v1/updates/summary') {
         return {
           ok: true,
@@ -58,7 +58,7 @@ describe('startup report', () => {
   })
 
   it('keeps the public count when the never-remind snapshot is unavailable', async () => {
-    const fetchMock = vi.fn(async (url: string) => {
+    const fetchMock = vi.fn(async (url: string, _init?: RequestInit) => {
       if (url === '/dsh-market/api/v1/updates/summary') {
         return {
           ok: true,
@@ -80,7 +80,7 @@ describe('startup report', () => {
   })
 
   it('keeps the public count when a package row is malformed', async () => {
-    const fetchMock = vi.fn(async (url: string) => {
+    const fetchMock = vi.fn(async (url: string, _init?: RequestInit) => {
       if (url === '/dsh-market/api/v1/updates/summary') {
         return {
           ok: true,

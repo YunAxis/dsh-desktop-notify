@@ -25,7 +25,7 @@ function setup(apiEnabled = true) {
     return next
   })
   const notifier: Notifier = {
-    notify: vi.fn(async () => ({ lane: 'silent', delivered: false })),
+    notify: vi.fn<Notifier['notify']>(async () => ({ lane: 'silent', delivered: false })),
     enqueue,
   }
   const config: PluginConfig = {
@@ -95,6 +95,7 @@ describe('desktopNotify service', () => {
     test.api.push({ title: 'e', click: null, url: 'https://example.com/other' })
     test.api.push({ title: 'f', click: { type: 'none' }, url: 'https://example.com/ignored' })
     test.api.push({ title: 'g', url: 'javascript:alert(1)' })
+    test.api.push({ title: 'h', click: 'session-a', url: 'https://example.com/not-legacy' })
     expect(test.calls.map((call) => call.intent.target)).toEqual([
       { kind: 'none' },
       { kind: 'none' },
@@ -103,7 +104,20 @@ describe('desktopNotify service', () => {
       { kind: 'url', url: 'https://example.com/other' },
       { kind: 'none' },
       { kind: 'none' },
+      { kind: 'none' },
     ])
+  })
+
+  it('rejects a URL click that exceeds the shared target wire budget', () => {
+    const test = setup()
+    const tooWide = `https://example.com/${'你'.repeat(500)}`
+    expect(test.api.push({ title: 'wide', click: { type: 'url', url: tooWide } })).toBe(false)
+    expect(test.api.notify({ title: 'wide', url: tooWide })).toMatchObject({
+      ok: false,
+      queued: false,
+      reason: 'invalid-payload',
+    })
+    expect(test.enqueue).not.toHaveBeenCalled()
   })
 
   it('keeps the service readable but refuses pushes when the API switch is off', () => {
@@ -111,7 +125,7 @@ describe('desktopNotify service', () => {
     expect(test.api.capabilities.length).toBeGreaterThan(0)
     expect(test.api.push({ title: 'x' })).toBe(false)
     expect(test.api.notify({ title: 'x' })).toMatchObject({
-      ok: true,
+      ok: false,
       queued: false,
       silenced: false,
       reason: 'api-disabled',
@@ -282,8 +296,12 @@ describe('desktopNotify service', () => {
     const api = createNotifyApi({
       config,
       notifier: {
-        notify: vi.fn(async () => ({ lane: 'silent', delivered: false })),
-        enqueue: vi.fn(() => ({ lane: 'browser', delivered: true, queued: true })),
+        notify: vi.fn<Notifier['notify']>(async () => ({ lane: 'silent', delivered: false })),
+        enqueue: vi.fn<Notifier['enqueue']>(() => ({
+          lane: 'browser',
+          delivered: true,
+          queued: true,
+        })),
       },
       now: () => NOW,
     })

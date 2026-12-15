@@ -24,6 +24,7 @@ import {
   type TokenClaims,
   tokenKeyPath,
 } from '../../src/host/token.ts'
+import { LIMITS } from '../../src/shared/contract.ts'
 import type { ClickTarget } from '../../src/shared/target.ts'
 
 const SECRET = new Uint8Array(32).fill(7)
@@ -36,7 +37,7 @@ function service(overrides: { audience?: string; ttlMs?: number; now?: () => num
   return createTokenService({
     secret: SECRET,
     audience: overrides.audience ?? AUDIENCE,
-    ttlMs: overrides.ttlMs,
+    ...(overrides.ttlMs === undefined ? {} : { ttlMs: overrides.ttlMs }),
     now: overrides.now ?? (() => NOW),
     random: deterministicRandom,
   })
@@ -81,6 +82,19 @@ describe('token service', () => {
       expect(result.claims.k).toBe(target.kind)
       expect(result.claims.jti).toBe('abababababababab')
       expect(result.claims.exp - Math.floor(NOW / 1000)).toBe(24 * 60 * 60)
+    }
+  })
+
+  it('issues and verifies tokens for URL targets that fit the encoded wire budget', () => {
+    const tokens = service()
+    for (const url of [
+      `https://example.com/${'你'.repeat(300)}`,
+      `https://example.com/${'a'.repeat(2028)}`,
+    ]) {
+      const target: ClickTarget = { kind: 'url', url }
+      const raw = tokens.issue(target)
+      expect(raw.length).toBeLessThanOrEqual(LIMITS.tokenBytes)
+      expect(tokens.verify(raw)).toMatchObject({ ok: true, target })
     }
   })
 
