@@ -41,6 +41,7 @@ import { createSessionTracker } from './session-tracker.ts'
 import { type ReactLike, registerSettingsUi } from './settings-ui.ts'
 import { reportStartup } from './startup.ts'
 import { parseNavigateMessage } from './sw-message.ts'
+import { createServiceWorkerRegistrar, type ServiceWorkerRegistrar } from './sw-register.ts'
 
 const ACK_ENDPOINT = '/dnotify/ack'
 const SW_URL = '/dnotify/sw.js'
@@ -98,9 +99,7 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
   let reportNow: () => void = () => undefined
   let browserReady = !isFirefoxOnWindows()
   let pageLaneTimer: ReturnType<typeof setTimeout> | null = null
-  let swRetryTimer: ReturnType<typeof setTimeout> | null = null
-  let swRetryDelayMs = 1_000
-  let disposed = false
+  let swRegistrar: ServiceWorkerRegistrar | null = null
   /** Connections this page has held; the first one is the load-time report. */
   let helloCount = 0
   const tracker = createSessionTracker({
@@ -281,25 +280,13 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
 
   if (runtime === 'web' && 'serviceWorker' in navigator) {
     // Registration races a host restart: a 502 at load time must not disable
-    // the worker fallback for the life of the page. Retry with a capped ladder
-    // until registration succeeds; `online` resets the ladder below.
-    const registerWorker = (): void => {
-      if (disposed) return
-      void navigator.serviceWorker.register(SW_URL, { scope: '/' }).then(
-        () => {
-          swRetryDelayMs = 1_000
-        },
-        () => {
-          if (disposed || swRetryTimer !== null) return
-          swRetryTimer = setTimeout(() => {
-            swRetryTimer = null
-            registerWorker()
-          }, swRetryDelayMs)
-          swRetryDelayMs = Math.min(swRetryDelayMs * 2, 30_000)
-        },
-      )
-    }
-    registerWorker()
+    // the worker fallback for the life of the page. The registrar retries with
+    // a capped ladder, resets on `online`, and stops with this page.
+    swRegistrar = createServiceWorkerRegistrar({
+      register: () => navigator.serviceWorker.register(SW_URL, { scope: '/' }),
+      onlineTarget: window,
+    })
+    swRegistrar.start()
     navigator.serviceWorker.addEventListener('message', onWorkerMessage)
   }
 
@@ -321,7 +308,6 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
 
   ctx.effect(
     () => () => {
-      disposed = true
       navigation.dispose()
       presence.dispose()
       stream.dispose()
@@ -329,6 +315,7 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
       if (runtime === 'web' && 'serviceWorker' in navigator) {
         navigator.serviceWorker.removeEventListener('message', onWorkerMessage)
       }
+      swRegistrar?.dispose()
       window.removeEventListener('pagehide', closePageNotifications)
       stopPermissionReporting()
       if (pageLaneTimer !== null) clearTimeout(pageLaneTimer)

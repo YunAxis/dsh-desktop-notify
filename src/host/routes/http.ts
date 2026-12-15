@@ -160,6 +160,14 @@ export function readBoundedBody(
   maxBytes: number = LIMITS.requestBodyBytes,
 ): Promise<BodyRead> {
   return new Promise<BodyRead>((resolve) => {
+    // aborted/destroyed/close may already have fired before this function is
+    // called (a dropped client, a connection closed while the handler was
+    // busy). No later event will arrive on such a stream, so waiting for one
+    // would hang the response forever.
+    if (req.aborted || req.destroyed || req.readableEnded) {
+      resolve({ ok: false, reason: 'unreadable' })
+      return
+    }
     const chunks: Buffer[] = []
     let size = 0
     let settled = false

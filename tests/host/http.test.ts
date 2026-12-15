@@ -86,4 +86,30 @@ describe('bounded body reader', () => {
       reason: 'unreadable',
     })
   })
+
+  it('settles as unreadable when the request was already closed before reading', async () => {
+    const aborted = Object.assign(new Readable({ read() {} }), { aborted: true })
+    await expect(readBoundedBody(aborted as unknown as IncomingMessage, 64)).resolves.toEqual({
+      ok: false,
+      reason: 'unreadable',
+    })
+
+    const destroyed = new Readable({ read() {} })
+    destroyed.destroy()
+    await expect(readBoundedBody(destroyed as unknown as IncomingMessage, 64)).resolves.toEqual({
+      ok: false,
+      reason: 'unreadable',
+    })
+
+    const ended = Readable.from([])
+    await new Promise<void>((resolve) => {
+      ended.once('end', () => resolve())
+      ended.resume()
+    })
+    expect(ended.readableEnded).toBe(true)
+    await expect(readBoundedBody(ended as unknown as IncomingMessage, 64)).resolves.toEqual({
+      ok: false,
+      reason: 'unreadable',
+    })
+  })
 })

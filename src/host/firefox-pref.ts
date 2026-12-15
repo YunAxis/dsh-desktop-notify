@@ -65,9 +65,9 @@ export interface FirefoxPrefStatusOptions {
 export interface FirefoxApplyResult {
   readonly snapshot: FirefoxPrefSnapshot
   readonly profilePath: string | null
-  /** Name from `profiles.ini`; the restart helper matches `-P <name>`. */
+  /** Name from `profiles.ini`, for display and diagnostics. */
   readonly profileName: string | null
-  /** Whether a process without `-profile` belongs to this profile. */
+  /** Whether the selected profile is Firefox's default profile. */
   readonly defaultProfile: boolean
   /** Set when the existing user.js could not be read or replaced safely. */
   readonly error?: FirefoxPrefError
@@ -166,26 +166,34 @@ function profilesOf(root: string): ProfileLookup {
   const profilesText = readTextFile(join(root, 'profiles.ini'), MAX_INI_BYTES)
   if (!profilesText.ok) return { profiles: [], rejectedDefault: false }
   const sections = parseIni(profilesText.text)
-  let installDefaults: Set<string>
+  // Installation defaults live in `[Install<HASH>] Default=...` sections of
+  // profiles.ini; installs.ini is the optional backup. Either file naming a
+  // default outside the root must refuse the whole operation: dropping the
+  // escaped value and picking another profile inside the root would silently
+  // edit a profile the user did not choose.
+  const installDefaults = new Set<string>()
+  let rejectedDefault = false
   const installsText = readTextFile(join(root, 'installs.ini'), MAX_INI_BYTES)
-  if (installsText.ok) {
-    const installs = parseIni(installsText.text)
-    installDefaults = new Set(
-      installs
-        .map((section) => section.values.Default)
-        .filter((value): value is string => value !== undefined && value.length > 0)
-        .map((value) => resolve(root, value))
-        .filter((value) => insideRoot(root, value))
-        .map((value) => realDirectory(value))
-        .filter((value): value is string => value !== null && insideRoot(rootReal, value)),
-    )
-  } else {
-    // installs.ini is optional; older Firefox versions only have profiles.ini.
-    installDefaults = new Set()
+  const installSections = [...sections, ...(installsText.ok ? parseIni(installsText.text) : [])]
+  for (const section of installSections) {
+    if (!section.name.startsWith('Install')) continue
+    const rawDefault = section.values.Default
+    if (rawDefault === undefined || rawDefault.length === 0) continue
+    const defaultPath = resolve(root, rawDefault)
+    if (!insideRoot(root, defaultPath)) {
+      rejectedDefault = true
+      continue
+    }
+    const realDefault = realDirectory(defaultPath)
+    if (realDefault === null) continue
+    if (!insideRoot(rootReal, realDefault)) {
+      rejectedDefault = true
+      continue
+    }
+    installDefaults.add(realDefault)
   }
 
   const profiles: Profile[] = []
-  let rejectedDefault = false
   for (const section of sections) {
     if (!section.name.startsWith('Profile')) continue
     const rawPath = section.values.Path

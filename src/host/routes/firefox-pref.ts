@@ -148,14 +148,7 @@ export function createFirefoxPrefHandler(deps: FirefoxPrefRouteDeps): WebRouteLi
       } catch {
         reopenUrl = null
       }
-      const restarted = await restartFirefox(
-        {
-          path: result.profilePath,
-          name: result.profileName ?? '',
-          default: result.defaultProfile,
-        },
-        reopenUrl ?? undefined,
-      )
+      const restarted = await restartFirefox({ path: result.profilePath }, reopenUrl ?? undefined)
       sendJson(res, 200, {
         ...result.snapshot,
         restart: restarted.ok

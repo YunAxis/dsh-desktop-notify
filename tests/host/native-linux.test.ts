@@ -1025,6 +1025,34 @@ describe('Linux D-Bus backend', () => {
     expect(h.addresses).toHaveLength(2)
   })
 
+  it('forgets activation ids recorded before a bus drop', async () => {
+    const h = createHarness()
+    const fake = await openReady(h)
+    const first = h.backend.show(ITEM)
+    const firstNotify = await fake.nextFrame()
+    fake.reply(firstNotify, 'u', [42])
+    await expect(first).resolves.toEqual({ ok: true })
+    fake.emitClose()
+
+    const second = h.backend.show({
+      ...ITEM,
+      deliveryId: 'd_0000000000000002',
+      activationUrl: 'ddn1.second-token',
+    })
+    const retry = await fakeAt(h, 1)
+    await pumpHandshake(retry)
+    const secondNotify = await retry.nextFrame()
+    retry.reply(secondNotify, 'u', [43])
+    await expect(second).resolves.toEqual({ ok: true })
+
+    // The old id is not reused by this session; a stale signal for it must
+    // not fire an activation recorded before the connection was lost.
+    retry.signal(NOTIFICATIONS_INTERFACE, 'ActionInvoked', 'us', [42, 'default'])
+    expect(h.activations).toEqual([])
+    retry.signal(NOTIFICATIONS_INTERFACE, 'ActionInvoked', 'us', [43, 'default'])
+    expect(h.activations).toEqual(['ddn1.second-token'])
+  })
+
   it('closes the session on a malformed frame and reconnects on the next show', async () => {
     const h = createHarness()
     const fake = await openReady(h)

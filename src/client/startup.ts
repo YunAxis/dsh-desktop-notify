@@ -97,11 +97,22 @@ async function readMarket(timeoutMs: number): Promise<number | null> {
     // two endpoints disagree, and silently subtracting rows can report a
     // smaller number than the user can install; keep the public count then.
     if (summary.packages.length !== count) return count
+    let invalidRow = false
     const remainingCount = summary.packages.reduce((total, row) => {
-      if (typeof row !== 'object' || row === null) return total
+      if (typeof row !== 'object' || row === null) {
+        invalidRow = true
+        return total
+      }
       const name = (row as { name?: unknown }).name
-      return typeof name === 'string' && quiet.has(name) ? total : total + 1
+      if (typeof name !== 'string') {
+        invalidRow = true
+        return total
+      }
+      return quiet.has(name) ? total : total + 1
     }, 0)
+    // A malformed row names no package, so it cannot be proven muted. Keep the
+    // public count rather than under-report updates the user can install.
+    if (invalidRow) return count
     return Math.max(0, Math.min(count, remainingCount))
   } catch {
     return null

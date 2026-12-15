@@ -3,7 +3,7 @@
 
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, relative } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { createFirefoxPrefManager, FIREFOX_NOTIFICATION_PREF } from '../../src/host/firefox-pref.ts'
 
@@ -74,6 +74,57 @@ describe('Firefox preference manager', () => {
     const applied = pref.apply('set')
     expect(applied.profilePath).toBeNull()
     expect(applied.defaultProfile).toBe(true)
+    await expect(readFile(join(inside, 'user.js'), 'utf8')).rejects.toThrow()
+  })
+
+  it('refuses to fall back when an install default in profiles.ini is outside the root', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'ddn-firefox-'))
+    roots.push(root)
+    const outer = await mkdtemp(join(tmpdir(), 'ddn-firefox-outside-'))
+    roots.push(outer)
+    const inside = join(root, 'Profiles', 'p1')
+    await mkdir(inside, { recursive: true })
+    await writeFile(
+      join(root, 'profiles.ini'),
+      `[Profile0]\nName=default\nIsRelative=1\nPath=Profiles/p1\nDefault=1\n\n[Install4F96D1932A9F858E]\nDefault=${relative(root, outer)}\n`,
+    )
+    const pref = manager(root)
+    expect(pref.status()).toMatchObject({
+      available: false,
+      writable: false,
+      profile: null,
+      reason: 'default-profile-outside-root',
+    })
+    const applied = pref.apply('set')
+    expect(applied.profilePath).toBeNull()
+    expect(applied.defaultProfile).toBe(true)
+    await expect(readFile(join(inside, 'user.js'), 'utf8')).rejects.toThrow()
+  })
+
+  it('refuses to fall back when an install default in installs.ini is outside the root', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'ddn-firefox-'))
+    roots.push(root)
+    const outer = await mkdtemp(join(tmpdir(), 'ddn-firefox-outside-'))
+    roots.push(outer)
+    const inside = join(root, 'Profiles', 'p1')
+    await mkdir(inside, { recursive: true })
+    await writeFile(
+      join(root, 'profiles.ini'),
+      '[Profile0]\nName=default\nIsRelative=1\nPath=Profiles/p1\nDefault=1\n',
+    )
+    await writeFile(
+      join(root, 'installs.ini'),
+      `[Install4F96D1932A9F858E]\nDefault=${relative(root, outer)}\n`,
+    )
+    const pref = manager(root)
+    expect(pref.status()).toMatchObject({
+      available: false,
+      writable: false,
+      profile: null,
+      reason: 'default-profile-outside-root',
+    })
+    const applied = pref.apply('set')
+    expect(applied.profilePath).toBeNull()
     await expect(readFile(join(inside, 'user.js'), 'utf8')).rejects.toThrow()
   })
 
