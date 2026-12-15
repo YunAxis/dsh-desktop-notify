@@ -79,6 +79,28 @@ describe('startup report', () => {
     expect(report?.[1]).toEqual(expect.objectContaining({ body: JSON.stringify({ updatable: 2 }) }))
   })
 
+  it('keeps the public count when a package row is malformed', async () => {
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url === '/dsh-market/api/v1/updates/summary') {
+        return {
+          ok: true,
+          json: async () => ({
+            updatable: 2,
+            packages: [{ name: 'a' }, null],
+          }),
+        }
+      }
+      if (url === '/dsh-market/update-notifications') {
+        return { ok: true, json: async () => ({ updateExempt: ['a'] }) }
+      }
+      return { ok: true, json: async () => ({ ok: true }) }
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    await reportStartup()
+    const report = fetchMock.mock.calls.find(([url]) => url === '/dnotify/startup-report')
+    expect(report?.[1]).toEqual(expect.objectContaining({ body: JSON.stringify({ updatable: 2 }) }))
+  })
+
   it('reports null after one retry when the market is absent', async () => {
     const fetchMock = vi.fn(async (url: string) => {
       if (url === '/dsh-market/api/v1/updates/summary') return { ok: false, json: async () => ({}) }

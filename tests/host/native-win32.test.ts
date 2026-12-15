@@ -89,6 +89,8 @@ interface FakeOsOptions {
   readonly toastSetting?: string
   readonly failAdds?: boolean
   readonly failProtocolAdds?: boolean
+  /** Both the fast path and the provider fallback fail to establish an owner. */
+  readonly unverifiableOwner?: boolean
 }
 
 /**
@@ -115,12 +117,25 @@ function createFakeOs(options: FakeOsOptions = {}): FakeOs {
       }
       if (request.args[0] === 'query') {
         const query = readRegQuery(request.args)
+        if (options.unverifiableOwner === true && query?.name === 'Owner') return FAILED
         const data = query === null ? undefined : values.get(query.key)?.get(query.name)
         if (query === null || data === undefined) return FAILED
         return {
           kind: 'ok',
           code: 0,
           stdout: `\r\n${query.key}\r\n    ${query.name}    REG_SZ    ${data}\r\n\r\n`,
+        }
+      }
+      if (request.args.includes('-Command')) {
+        if (options.unverifiableOwner === true) return { kind: 'exit', code: 14, stdout: '' }
+        const scheme = values.get(SCHEME_KEY)
+        if (scheme === undefined) return { kind: 'exit', code: 10, stdout: '' }
+        const owner = scheme.get('Owner')
+        if (owner === undefined) return { kind: 'exit', code: 13, stdout: '' }
+        return {
+          kind: 'exit',
+          code: owner === 'yunaxis:dsh-desktop-notify' ? 12 : 13,
+          stdout: '',
         }
       }
       if (request.args[0] === 'delete') {
@@ -139,7 +154,12 @@ function createFakeOs(options: FakeOsOptions = {}): FakeOs {
 }
 
 function toastRequests(requests: readonly ProcessRequest[]): ProcessRequest[] {
-  return requests.filter((request) => request.args[0] !== 'add' && request.args[0] !== 'query')
+  return requests.filter(
+    (request) =>
+      request.args[0] !== 'add' &&
+      request.args[0] !== 'query' &&
+      !request.args.some((arg) => arg.includes('Test-Path')),
+  )
 }
 
 function argumentAfter(request: ProcessRequest, flag: string): string | undefined {
@@ -484,7 +504,11 @@ describe('win32 toast backend', () => {
     let peak = 0
     const gated: Win32ProcessRunner = {
       async run(request, signal) {
-        if (request.args[0] === 'add' || request.args[0] === 'query') {
+        if (
+          request.args[0] === 'add' ||
+          request.args[0] === 'query' ||
+          request.args.includes('-Command')
+        ) {
           return os.runner.run(request, signal)
         }
         running += 1
@@ -557,6 +581,26 @@ describe('win32 toast backend', () => {
     await backend.dispose()
   })
 
+  it('leaves the protocol key alone when ownership cannot be verified', async () => {
+    const os = createFakeOs({ unverifiableOwner: true })
+    os.values.set(SCHEME_KEY, new Map([['Owner', 'another-app']]))
+    const backend = createWin32ToastBackend({ platform: 'win32', processes: os.runner })
+    await expect(backend.probe()).resolves.toBe(true)
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(backend.clickStatus?.()).toBe('failed')
+    expect(os.values.get(SCHEME_KEY)?.get('Owner')).toBe('another-app')
+    await backend.dispose()
+  })
+
+  it('does not delete a key it cannot prove it owns', async () => {
+    const os = createFakeOs({ unverifiableOwner: true })
+    os.values.set(SCHEME_KEY, new Map([['Owner', 'yunaxis:dsh-desktop-notify']]))
+    const backend = createWin32ToastBackend({ platform: 'win32', processes: os.runner })
+    await expect(backend.unregister()).resolves.toBe(false)
+    expect(os.values.has(SCHEME_KEY)).toBe(true)
+    await backend.dispose()
+  })
+
   it('stops an in-flight toast before clearing the history', async () => {
     const os = createFakeOs()
     const order: string[] = []
@@ -567,7 +611,11 @@ describe('win32 toast backend', () => {
     })
     const runner: Win32ProcessRunner = {
       run(request, signal) {
-        if (request.args[0] === 'add' || request.args[0] === 'query') {
+        if (
+          request.args[0] === 'add' ||
+          request.args[0] === 'query' ||
+          request.args.includes('-Command')
+        ) {
           return os.runner.run(request, signal)
         }
         if (request.args.includes('-Clear')) {

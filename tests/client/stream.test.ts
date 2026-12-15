@@ -7,6 +7,7 @@ import {
   createSseParser,
   parseDelivery,
   type SseMessage,
+  STREAM_IDLE_TIMEOUT_MS,
 } from '../../src/client/event-stream.ts'
 import type { Delivery } from '../../src/shared/contract.ts'
 
@@ -390,5 +391,98 @@ describe('createEventStream', () => {
     stream.dispose()
     expect(window.count('online')).toBe(0)
     expect(document.count('visibilitychange')).toBe(0)
+  })
+
+  it('treats a stream with no bytes for the idle window as half-open and reconnects', async () => {
+    vi.useFakeTimers()
+    try {
+      const fetchImpl = vi.fn(
+        async () =>
+          new Response(
+            new ReadableStream({
+              start(controller) {
+                controller.enqueue(encoder.encode(': ping\n\n'))
+              },
+            }),
+            { status: 200 },
+          ),
+      )
+      const stream = createEventStream({
+        pageId: 'p_0123456789abcdef',
+        fetchImpl: fetchImpl as unknown as typeof fetch,
+        document: new FakeDocument() as unknown as Document,
+        window: new FakeWindow() as unknown as Window,
+        onDelivery: () => undefined,
+        retryDelayMs: 1_000,
+      })
+      stream.start()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(fetchImpl).toHaveBeenCalledTimes(1)
+      await vi.advanceTimersByTimeAsync(STREAM_IDLE_TIMEOUT_MS - 1)
+      expect(fetchImpl).toHaveBeenCalledTimes(1)
+      await vi.advanceTimersByTimeAsync(1_001)
+      expect(fetchImpl).toHaveBeenCalledTimes(2)
+      stream.dispose()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('dispose aborts an idle connection and stops the stream', async () => {
+    vi.useFakeTimers()
+    try {
+      let signal: AbortSignal | undefined
+      const fetchImpl = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+        signal = init?.signal ?? undefined
+        return new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(encoder.encode(': ping\n\n'))
+            },
+          }),
+          { status: 200 },
+        )
+      })
+      const stream = createEventStream({
+        pageId: 'p_0123456789abcdef',
+        fetchImpl: fetchImpl as unknown as typeof fetch,
+        document: new FakeDocument() as unknown as Document,
+        window: new FakeWindow() as unknown as Window,
+        onDelivery: () => undefined,
+        retryDelayMs: 5,
+      })
+      stream.start()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(fetchImpl).toHaveBeenCalledTimes(1)
+      stream.dispose()
+      expect(signal?.aborted).toBe(true)
+      await vi.advanceTimersByTimeAsync(STREAM_IDLE_TIMEOUT_MS * 2 + 60_000)
+      expect(fetchImpl).toHaveBeenCalledTimes(1)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('dispose cancels a pending retry', async () => {
+    vi.useFakeTimers()
+    try {
+      const fetchImpl = vi.fn(async () => new Response(null, { status: 503 }))
+      const stream = createEventStream({
+        pageId: 'p_0123456789abcdef',
+        fetchImpl: fetchImpl as unknown as typeof fetch,
+        document: new FakeDocument() as unknown as Document,
+        window: new FakeWindow() as unknown as Window,
+        onDelivery: () => undefined,
+        retryDelayMs: 1_000,
+      })
+      stream.start()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(fetchImpl).toHaveBeenCalledTimes(1)
+      stream.dispose()
+      await vi.advanceTimersByTimeAsync(120_000)
+      expect(fetchImpl).toHaveBeenCalledTimes(1)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

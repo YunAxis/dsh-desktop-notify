@@ -81,6 +81,30 @@ describe('decideLane', () => {
     })
   })
 
+  it('never sends a desktop notification to a page without permission', () => {
+    const blocked = page({
+      pageId: 'p_000000000000001a',
+      focused: true,
+      permission: 'denied',
+    })
+    expect(decideLane({ ...base, runtime: 'desktop', pages: [blocked] })).toEqual({
+      kind: 'native',
+      reason: 'permission',
+    })
+  })
+
+  it('never sends a desktop notification to a page that reported browserReady false', () => {
+    const blocked = page({
+      pageId: 'p_000000000000001b',
+      focused: true,
+      browserReady: false,
+    })
+    expect(decideLane({ ...base, runtime: 'desktop', pages: [blocked] })).toEqual({
+      kind: 'native',
+      reason: 'browser-ready',
+    })
+  })
+
   it('falls back on desktop when the attached page stopped reporting', () => {
     const stale = page({ pageId: 'p_0000000000000009', lastSeenMs: NOW - 11 * 60 * 1000 })
     expect(decideLane({ ...base, runtime: 'desktop', pages: [stale] })).toEqual({

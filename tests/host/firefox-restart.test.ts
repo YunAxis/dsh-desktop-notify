@@ -9,13 +9,15 @@ import {
   WINDOWS_SCRIPT,
 } from '../../src/host/firefox-restart.ts'
 
+const target = { path: '/tmp/profile' }
+
 describe('restartFirefox', () => {
   it('reports unsupported platforms without spawning a process', async () => {
-    await expect(restartFirefox('/tmp/profile', undefined, 'linux')).resolves.toEqual({
+    await expect(restartFirefox(target, undefined, 'linux')).resolves.toEqual({
       ok: false,
       reason: 'unsupported',
     })
-    await expect(restartFirefox('/tmp/profile', undefined, 'darwin')).resolves.toEqual({
+    await expect(restartFirefox(target, undefined, 'darwin')).resolves.toEqual({
       ok: false,
       reason: 'unsupported',
     })
@@ -28,6 +30,9 @@ describe('restartFirefox', () => {
     expect(parseRestartOutput('DDN {"status":"still-running"}')).toEqual({
       status: 'still-running',
     })
+    expect(parseRestartOutput('DDN {"status":"close-unknown"}')).toEqual({
+      status: 'close-unknown',
+    })
     expect(
       parseRestartOutput('DDN {"status":"closed","exe":"C:\\\\Firefox\\\\firefox.exe"}'),
     ).toEqual({
@@ -38,7 +43,7 @@ describe('restartFirefox', () => {
     expect(parseRestartOutput('garbage')).toBeNull()
   })
 
-  it('enumerates every Firefox window instead of one main window', () => {
+  it('enumerates Firefox windows instead of picking one main window', () => {
     expect(WINDOWS_SCRIPT).toContain('EnumWindows')
     expect(WINDOWS_SCRIPT).toContain('MozillaWindowClass')
     expect(WINDOWS_SCRIPT).toContain('PostMessage')
@@ -46,20 +51,32 @@ describe('restartFirefox', () => {
     expect(WINDOWS_SCRIPT).not.toContain('CloseMainWindow')
   })
 
-  it('verifies the window owner is firefox.exe before closing or relaunching', () => {
-    // The class name alone is not an identity: any local process can use it.
-    expect(WINDOWS_SCRIPT).toContain("$proc.ProcessName -ne 'firefox'")
+  it('closes every proven Firefox process, not only the target profile', () => {
+    // A normal launch does not carry -profile/-P, so an old process from any
+    // profile can absorb the relaunch and keep the old preferences.
+    expect(WINDOWS_SCRIPT).toContain('Win32_Process')
+    expect(WINDOWS_SCRIPT).toContain('$firefoxPids')
+    expect(WINDOWS_SCRIPT).toContain('$firefoxWindows')
+    expect(WINDOWS_SCRIPT).toContain("Get-Process -Name 'firefox' -ErrorAction SilentlyContinue")
     expect(WINDOWS_SCRIPT).toContain("GetFileName($path) -ne 'firefox.exe'")
     expect(WINDOWS_SCRIPT).toContain('IsPathRooted($path)')
     expect(WINDOWS_SCRIPT).toContain('Test-Path -LiteralPath $path -PathType Leaf')
-    expect(WINDOWS_SCRIPT).toContain('foreach ($window in $verified)')
+    expect(WINDOWS_SCRIPT).not.toContain('CommandLine')
+    expect(WINDOWS_SCRIPT).not.toContain('TargetDefault')
+    expect(WINDOWS_SCRIPT).not.toContain('$env:DDN_FF_PROFILE')
   })
 
-  it('closes every Firefox window and waits for every Firefox process', () => {
-    expect(WINDOWS_SCRIPT).not.toContain('$targetProfile')
-    expect(WINDOWS_SCRIPT).not.toContain('Win32_Process')
-    expect(WINDOWS_SCRIPT).toContain('Get-Process -Name firefox')
+  it('fails closed when an owning process identity cannot be proven', () => {
+    expect(WINDOWS_SCRIPT).toContain('close-unknown')
+    expect(WINDOWS_SCRIPT).toContain('Write-Output')
+    // An unknown executable path must not close any window.
+    expect(WINDOWS_SCRIPT).toContain('if ([string]::IsNullOrWhiteSpace($path))')
+  })
+
+  it('waits for every Firefox process before relaunching', () => {
     expect(WINDOWS_SCRIPT).toContain('still-running')
+    expect(WINDOWS_SCRIPT).toContain("Get-Process -Name 'firefox' -ErrorAction SilentlyContinue")
+    expect(WINDOWS_SCRIPT).not.toContain('$targetPids')
   })
 
   it('passes a new instance, profile, and reopen URL as separate argv entries', () => {

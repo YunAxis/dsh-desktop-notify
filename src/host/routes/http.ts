@@ -155,25 +155,89 @@ export type BodyRead =
  * Collect a bounded UTF-8 body. The stream is drained after an overflow so the
  * refusal is a readable response instead of a socket reset.
  */
-export async function readBoundedBody(
+export function readBoundedBody(
   req: IncomingMessage,
   maxBytes: number = LIMITS.requestBodyBytes,
 ): Promise<BodyRead> {
-  const chunks: Buffer[] = []
-  let size = 0
-  try {
-    for await (const chunk of req as AsyncIterable<Buffer>) {
+  return new Promise<BodyRead>((resolve) => {
+    // aborted/destroyed/close may already have fired before this function is
+    // called (a dropped client, a connection closed while the handler was
+    // busy). No later event will arrive on such a stream, so waiting for one
+    // would hang the response forever.
+    if (req.aborted || req.destroyed || req.readableEnded) {
+      resolve({ ok: false, reason: 'unreadable' })
+      return
+    }
+    const chunks: Buffer[] = []
+    let size = 0
+    let settled = false
+    const cleanup = (): void => {
+      req.off('data', onData)
+      req.off('end', onEnd)
+      req.off('error', onError)
+      req.off('aborted', onAborted)
+      req.off('close', onClose)
+    }
+    const settle = (value: BodyRead): void => {
+      if (settled) return
+      settled = true
+      cleanup()
+      resolve(value)
+    }
+    const releaseDrained = (): void => {
+      if (!settled) return
+      cleanup()
+    }
+    const onData = (chunk: Buffer): void => {
+      if (settled) return
       size += chunk.byteLength
       if (size > maxBytes) {
+        // Resolve now so the 413 can be written, but keep the error and
+        // lifecycle listeners attached until the remaining body ends or the
+        // connection closes. Removing them at the moment of refusal would
+        // leave an actively draining request with no error listener.
+        settled = true
+        req.off('data', onData)
+        resolve({ ok: false, reason: 'too-large' })
         req.resume()
-        return { ok: false, reason: 'too-large' }
+        return
       }
       chunks.push(chunk)
     }
-  } catch {
-    return { ok: false, reason: 'unreadable' }
-  }
-  return { ok: true, text: Buffer.concat(chunks, size).toString('utf8') }
+    const onEnd = (): void => {
+      if (settled) {
+        releaseDrained()
+        return
+      }
+      settle({ ok: true, text: Buffer.concat(chunks, size).toString('utf8') })
+    }
+    const onError = (): void => {
+      if (settled) {
+        releaseDrained()
+        return
+      }
+      settle({ ok: false, reason: 'unreadable' })
+    }
+    const onAborted = (): void => {
+      if (settled) {
+        releaseDrained()
+        return
+      }
+      settle({ ok: false, reason: 'unreadable' })
+    }
+    const onClose = (): void => {
+      if (settled) {
+        releaseDrained()
+        return
+      }
+      settle({ ok: false, reason: 'unreadable' })
+    }
+    req.on('data', onData)
+    req.on('end', onEnd)
+    req.on('error', onError)
+    req.on('aborted', onAborted)
+    req.on('close', onClose)
+  })
 }
 
 /** Parse a JSON body; a non-JSON body is a validation failure, not an exception. */

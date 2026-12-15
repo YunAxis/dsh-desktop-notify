@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 苏拾柒 and 沐云Mvyvn
 
+import type { IncomingMessage } from 'node:http'
+import { Readable } from 'node:stream'
 import { describe, expect, it } from 'vitest'
-import { isLoopbackRequest, isSameOrigin } from '../../src/host/routes/http.ts'
+import { isLoopbackRequest, isSameOrigin, readBoundedBody } from '../../src/host/routes/http.ts'
 import { fakeRequest } from './fake-http.ts'
 
 describe('route origin admission', () => {
@@ -53,5 +55,89 @@ describe('loopback detection', () => {
         }),
       ),
     ).toBe(false)
+  })
+})
+
+describe('bounded body reader', () => {
+  it('reads a body within the limit', async () => {
+    const req = Readable.from([Buffer.from('{"a":1}')]) as unknown as IncomingMessage
+    await expect(readBoundedBody(req, 64)).resolves.toEqual({ ok: true, text: '{"a":1}' })
+  })
+
+  it('drains an oversized body without destroying the stream', async () => {
+    const stream = new Readable({ read() {} })
+    stream.push(Buffer.alloc(64, 0x61))
+    await expect(readBoundedBody(stream as unknown as IncomingMessage, 32)).resolves.toEqual({
+      ok: false,
+      reason: 'too-large',
+    })
+    expect(stream.destroyed).toBe(false)
+    stream.destroy()
+  })
+
+  it('reports a broken stream as unreadable', async () => {
+    const stream = new Readable({
+      read() {
+        this.destroy(new Error('boom'))
+      },
+    })
+    await expect(readBoundedBody(stream as unknown as IncomingMessage, 64)).resolves.toEqual({
+      ok: false,
+      reason: 'unreadable',
+    })
+  })
+
+  it('settles as unreadable when the request was already closed before reading', async () => {
+    const aborted = Object.assign(new Readable({ read() {} }), { aborted: true })
+    await expect(readBoundedBody(aborted as unknown as IncomingMessage, 64)).resolves.toEqual({
+      ok: false,
+      reason: 'unreadable',
+    })
+
+    const destroyed = new Readable({ read() {} })
+    destroyed.destroy()
+    await expect(readBoundedBody(destroyed as unknown as IncomingMessage, 64)).resolves.toEqual({
+      ok: false,
+      reason: 'unreadable',
+    })
+
+    const ended = Readable.from([])
+    await new Promise<void>((resolve) => {
+      ended.once('end', () => resolve())
+      ended.resume()
+    })
+    expect(ended.readableEnded).toBe(true)
+    await expect(readBoundedBody(ended as unknown as IncomingMessage, 64)).resolves.toEqual({
+      ok: false,
+      reason: 'unreadable',
+    })
+  })
+
+  it('removes its error listener once the body read settles', async () => {
+    const stream = new Readable({ read() {} })
+    const before = stream.listenerCount('error')
+    stream.push(Buffer.from('ok'))
+    stream.push(null)
+    await expect(readBoundedBody(stream as unknown as IncomingMessage, 64)).resolves.toEqual({
+      ok: true,
+      text: 'ok',
+    })
+    expect(stream.listenerCount('error')).toBe(before)
+
+    const oversized = new Readable({ read() {} })
+    const oversizedBefore = oversized.listenerCount('error')
+    oversized.push(Buffer.alloc(64, 0x61))
+    await expect(readBoundedBody(oversized as unknown as IncomingMessage, 32)).resolves.toEqual({
+      ok: false,
+      reason: 'too-large',
+    })
+    // While the rest of the body is being drained, the error listener must
+    // remain attached so an error cannot become unhandled.
+    expect(oversized.listenerCount('error')).toBeGreaterThan(oversizedBefore)
+    const drained = new Promise<void>((resolve) => oversized.once('end', () => resolve()))
+    oversized.push(null)
+    await drained
+    expect(oversized.listenerCount('error')).toBe(oversizedBefore)
+    oversized.destroy()
   })
 })

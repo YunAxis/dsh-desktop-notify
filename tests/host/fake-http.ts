@@ -48,18 +48,16 @@ export function fakeRequest(options: {
   remoteAddress?: string
   body?: string
 }): IncomingMessage & { body: string } {
-  const request = {
-    url: options.url,
-    method: options.method ?? 'GET',
-    headers: options.headers ?? {},
-    socket: { remoteAddress: options.remoteAddress ?? '127.0.0.1' },
-    body: options.body ?? '',
-    resume: () => undefined,
-    async *[Symbol.asyncIterator]() {
-      if (options.body !== undefined && options.body.length > 0) {
-        yield Buffer.from(options.body, 'utf8')
-      }
-    },
-  }
-  return request as unknown as IncomingMessage & { body: string }
+  const request = new EventEmitter() as unknown as IncomingMessage & { body: string }
+  request.url = options.url
+  request.method = options.method ?? 'GET'
+  request.headers = options.headers ?? {}
+  request.socket = { remoteAddress: options.remoteAddress ?? '127.0.0.1' } as never
+  request.body = options.body ?? ''
+  ;(request as unknown as { resume: () => void }).resume = () => undefined
+  setImmediate(() => {
+    if (request.body.length > 0) request.emit('data', Buffer.from(request.body, 'utf8'))
+    request.emit('end')
+  })
+  return request
 }
