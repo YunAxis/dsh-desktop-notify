@@ -239,7 +239,13 @@ export class ConsumedStore {
     try {
       const handle = openSync(temporary, 'wx', 0o600)
       try {
-        writeSync(handle, body, undefined, 'utf8')
+        const bytes = Buffer.from(body, 'utf8')
+        let offset = 0
+        while (offset < bytes.length) {
+          const written = writeSync(handle, bytes, offset, bytes.length - offset)
+          if (written <= 0) throw new Error('short write while compacting the token journal')
+          offset += written
+        }
         fsyncSync(handle)
       } finally {
         closeSync(handle)

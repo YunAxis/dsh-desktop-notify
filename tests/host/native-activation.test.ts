@@ -82,6 +82,21 @@ describe('createNativeActivation', () => {
     })
   })
 
+  it('records a window-only activation as focused', async () => {
+    const test = setup()
+    test.setOutcome({ kind: 'focused', clickId: CLICK_ID })
+    const raw = test.token.issue({ kind: 'session', sessionId: 'session-a' })
+    await expect(test.handler(activationUrl(raw))).resolves.toBe(false)
+    expect(test.recordClick).toHaveBeenCalledWith({
+      clickId: CLICK_ID,
+      entry: 'protocol',
+      result: 'focused',
+      targetKind: 'session',
+      pageId: null,
+      atMs: NOW,
+    })
+  })
+
   it('reports a retryable failure and returns the reservation', async () => {
     const test = setup()
     test.setOutcome({

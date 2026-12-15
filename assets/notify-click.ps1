@@ -19,8 +19,8 @@
 #
 # Any page can invoke this protocol with any loopback port, so the host also
 # records the port it listens on in %LOCALAPPDATA%\dsh-desktop-notify\activate-port.
-# When that file exists, the URI port must match it: a page cannot make this
-# script POST a token to a port the host never issued.
+# The URI port must match that record; a missing or mismatched record fails
+# closed unless the explicit diagnostic DSH_DDN_ACTIVATE_BASE override is set.
 #
 # A failure writes one fixed reason to stderr and exits 1: no dialog, no
 # browser fallback, no retry. The host owns the click plan, including opening
@@ -28,8 +28,11 @@
 
 $ErrorActionPreference = 'Stop'
 $scheme = 'dsh-notify:'
-$maxUriLength = 4096
-$maxTokenLength = 2048
+# Keep these in step with the host's token (8 KiB), target wire (4096) and
+# activation URL (8 KiB) budgets. The URI additionally carries the scheme and
+# the /dnotify/activate path, hence the small allowance above 8192.
+$maxUriLength = 8256
+$maxTokenLength = 8192
 $activatePath = '/dnotify/activate'
 
 function Fail([string]$reason) {

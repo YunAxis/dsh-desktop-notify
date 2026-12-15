@@ -67,4 +67,14 @@ describe('parseAck', () => {
     if (result.ok) expect(result.value.detail).toBe('session')
     expect(parseAck({ ...validAck, result: 'exploded' }).ok).toBe(false)
   })
+
+  it('keeps a separate target kind and accepts focused acks', () => {
+    const result = parseAck({ ...validAck, result: 'focused', targetKind: 'session' })
+    expect(result.ok).toBe(true)
+    if (result.ok) {
+      expect(result.value.result).toBe('focused')
+      expect(result.value.targetKind).toBe('session')
+    }
+    expect(parseAck({ ...validAck, targetKind: 'session' })).toMatchObject({ ok: true })
+  })
 })

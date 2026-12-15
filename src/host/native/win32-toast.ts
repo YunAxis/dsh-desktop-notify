@@ -287,22 +287,28 @@ class Win32ToastBackend implements NotificationBackend {
 
     // A click target that cannot be represented must not cost the notification
     // itself: show it without activation and report the click-stage problem in
-    // `/status`, instead of failing the whole toast.
-    let allowedOrigin: string | undefined
-    let originFailed = false
-    if (this.activationOrigin !== undefined) {
-      try {
-        allowedOrigin = this.activationOrigin()
-      } catch {
-        originFailed = true
-      }
-    }
+    // `/status`, instead of failing the whole toast. The desktop shell link
+    // does not need the HTTP origin; resolve that only for host-click URLs so a
+    // WebApp callback failure cannot strip an otherwise valid `dsh://open`.
     let launch: string | null = null
     let activationInvalid = false
     if (item.activationUrl !== null) {
-      launch = originFailed ? null : toastLaunch(item.activationUrl, allowedOrigin)
-      activationInvalid = launch === null
-      if (activationInvalid) this.recordError('activation', 'activation-url-invalid')
+      if (item.activationUrl === 'dsh://open') {
+        launch = item.activationUrl
+      } else {
+        let allowedOrigin: string | undefined
+        let originFailed = false
+        if (this.activationOrigin !== undefined) {
+          try {
+            allowedOrigin = this.activationOrigin()
+          } catch {
+            originFailed = true
+          }
+        }
+        launch = originFailed ? null : toastLaunch(item.activationUrl, allowedOrigin)
+        activationInvalid = launch === null
+        if (activationInvalid) this.recordError('activation', 'activation-url-invalid')
+      }
     }
     this.recordClickPort(item.activationUrl)
     const iconSrc = this.iconUriFor(item.iconPath)

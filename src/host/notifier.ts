@@ -190,14 +190,13 @@ async function showNative(
   if (!available) {
     // A Windows probe performs an extra PowerShell start and can fail
     // transiently. Dropping on that first answer loses a real event even
-    // though the following `show` may work; only those transient probe
-    // failures get one show attempt. A definitive reason (notifications
-    // disabled, broken identity, missing helper) is fail-closed: showing would
-    // either silently do nothing or spawn the same broken helper per event.
+    // though the following `show` may work; only a probe-level exception gets
+    // one show attempt. Non-zero helper exits, spawn errors, disabled
+    // notifications, broken identities and missing helpers are definitive:
+    // showing would either silently do nothing or spawn the same broken helper
+    // for every event.
     const probeReason = backend.unavailable?.() ?? 'probe-failed'
-    const transientWindowsProbe =
-      backend.kind === 'win32-toast' &&
-      (probeReason === 'probe-failed' || probeReason.startsWith('toast-'))
+    const transientWindowsProbe = backend.kind === 'win32-toast' && probeReason === 'probe-failed'
     if (!transientWindowsProbe) {
       deps.metrics.increment('dropped')
       deps.log.warn({ reason: probeReason, lane: laneReason }, 'delivery.native-disabled')

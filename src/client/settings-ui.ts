@@ -8,7 +8,7 @@
  *
  * Writes go through `ctx.configForms.get(entryId)` or the page-supplied form.
  * The fields are volatile, so the notifier observes a write without a remount.
- * All styling lives in `styles.ts`; this file only composes class names so the
+ * All styling lives in `styles.ts`; view builders compose class names so the
  * page stays correct with or without dsh-claude-style installed.
  *
  * The form's copy, pure value mapping, controls, hooks and view builders live

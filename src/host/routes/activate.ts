@@ -111,7 +111,14 @@ export function createActivateHandler(deps: ActivateRouteDeps): WebRouteLike['ha
         if (!outcome.effective) release()
         record(outcome.reason === 'not-ready' ? 'not-ready' : 'open-failed')
         if (outcome.reason === 'not-ready') {
-          sendProblem(res, 'server-busy', '页面连接刚刚断开，请再点一次通知。', '/dnotify/activate')
+          sendProblem(
+            res,
+            'server-busy',
+            outcome.effective
+              ? '桌面窗口已唤起，但页面投递未完成；本次点击不会重复执行，请直接在 DSH 中打开目标。'
+              : '页面连接刚刚断开，请再点一次通知。',
+            '/dnotify/activate',
+          )
         } else {
           sendProblem(res, 'internal', '打开目标失败，详情见宿主日志。', '/dnotify/activate')
         }

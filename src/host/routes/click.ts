@@ -49,6 +49,24 @@ function redirect(res: ServerResponse, location: string): void {
   res.end()
 }
 
+/**
+ * Normalize a redirect target before it reaches a header or a ledger row.
+ *
+ * `new URL` is what percent-encodes non-Latin-1 paths; a raw URL target such
+ * as `https://example.com/你好` is valid for a click target but would make
+ * `res.setHeader('location', ...)` throw. Keeping this at the route boundary
+ * ensures a click is recorded as navigated only after its destination is
+ * representable.
+ */
+function canonicalRedirect(value: string): string | null {
+  try {
+    const url = new URL(value)
+    return url.protocol === 'http:' || url.protocol === 'https:' ? url.href : null
+  } catch {
+    return null
+  }
+}
+
 /** Build the click fallback handler. */
 export function createClickHandler(deps: ClickRouteDeps): WebRouteLike['handler'] {
   const makeId = deps.makeClickId ?? (() => makeClickId())
@@ -106,7 +124,7 @@ export function createClickHandler(deps: ClickRouteDeps): WebRouteLike['handler'
     }
     const deepLink = (): string | null => {
       try {
-        return deps.entry.deepLink(target)
+        return canonicalRedirect(deps.entry.deepLink(target))
       } catch {
         return null
       }
@@ -114,7 +132,7 @@ export function createClickHandler(deps: ClickRouteDeps): WebRouteLike['handler'
     /** A navigate command reaches a page that already holds a session. */
     const pageLink = (): string | null => {
       try {
-        return deps.entry.pageDeepLink(target)
+        return canonicalRedirect(deps.entry.pageDeepLink(target))
       } catch {
         return null
       }
@@ -126,7 +144,7 @@ export function createClickHandler(deps: ClickRouteDeps): WebRouteLike['handler'
         sendEmpty(res, 204)
         return
       case 'open-url': {
-        const link = target.kind === 'url' ? target.url : deepLink()
+        const link = target.kind === 'url' ? canonicalRedirect(target.url) : deepLink()
         if (link === null) {
           release()
           record('open-failed')

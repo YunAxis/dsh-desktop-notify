@@ -76,6 +76,16 @@ describe('createClickHandler', () => {
     ])
   })
 
+  it('percent-encodes a non-Latin URL target before writing the redirect header', async () => {
+    const test = clickSetup()
+    const raw = test.token.issue({ kind: 'url', url: 'https://example.com/你好' })
+    const response = new FakeResponse()
+    await test.handler(fakeRequest({ url: `/dnotify/click?t=${raw}` }), response.asResponse())
+    expect(response.statusCode).toBe(302)
+    expect(response.headers.get('location')).toBe('https://example.com/%E4%BD%A0%E5%A5%BD')
+    expect(test.clicks).toMatchObject([{ entry: 'http', result: 'navigated', targetKind: 'url' }])
+  })
+
   it('delivers and sends the system tab into DSH when a page exists', async () => {
     const test = clickSetup()
     test.registry.attach(pageId)
@@ -298,6 +308,8 @@ describe('createActivateHandler', () => {
       first.asResponse(),
     )
     expect(first.statusCode).toBe(503)
+    expect(first.body).toContain('本次点击不会重复执行')
+    expect(first.body).not.toContain('请再点一次通知')
     expect(test.launcher.open).toHaveBeenCalledWith('dsh://open')
     const replay = new FakeResponse()
     await test.handler(

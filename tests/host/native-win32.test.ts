@@ -736,6 +736,23 @@ describe('win32 toast backend', () => {
     await backend.dispose()
   })
 
+  it('keeps the desktop shell click when the origin lookup throws', async () => {
+    const os = createFakeOs()
+    const backend = createWin32ToastBackend({
+      platform: 'win32',
+      processes: os.runner,
+      activationOrigin: () => {
+        throw new Error('web app not ready')
+      },
+    })
+    await expect(backend.show(item({ activationUrl: 'dsh://open' }))).resolves.toEqual({
+      ok: true,
+    })
+    const show = toastRequests(os.requests).find((request) => request.stdin !== undefined)
+    expect(show?.stdin).toContain('launch="dsh://open"')
+    await backend.dispose()
+  })
+
   it('maps a timed-out helper to a safe failure reason', async () => {
     const os = createFakeOs({ toast: { kind: 'timeout', code: null, stdout: '' } })
     const backend = createWin32ToastBackend({ platform: 'win32', processes: os.runner })
@@ -892,6 +909,20 @@ describe.skipIf(process.platform !== 'win32')('notify-click.ps1', () => {
         method: 'POST',
         url: `/dnotify/activate?t=${token}`,
       })
+      expect(result.stderr).not.toContain(token)
+    } finally {
+      await closeStub(stub)
+    }
+  }, 15_000)
+
+  it('accepts a token and URI above the old forwarder limits', async () => {
+    const stub = await startStub()
+    try {
+      const token = 'a'.repeat(5000)
+      const uri = `dsh-notify:http://127.0.0.1:${stub.port}/dnotify/activate?t=${token}`
+      const result = await runForwarder([uri], { LOCALAPPDATA: profileWithPort(stub.port) })
+      expect(result.code).toBe(0)
+      expect(stub.requests[0]?.url).toBe(`/dnotify/activate?t=${token}`)
       expect(result.stderr).not.toContain(token)
     } finally {
       await closeStub(stub)

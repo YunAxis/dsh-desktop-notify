@@ -130,6 +130,28 @@ describe('live plugin config', () => {
     expect(kindSettingOf(silence.kindSettings, 'startup').silence).toBe('never')
   })
 
+  it('keeps partial types rows through Loader normalization', () => {
+    const withFallback = throughLoader({
+      silence: 'never',
+      types: [
+        { kind: 'turn-end', enabled: true },
+        { kind: 'job-settled', enabled: false, silence: 'session' },
+      ],
+    })
+    expect(kindSettingOf(withFallback.kindSettings, 'turn-end').silence).toBe('never')
+    expect(kindSettingOf(withFallback.kindSettings, 'job-settled').silence).toBe('session')
+    expect(kindSettingOf(withFallback.kindSettings, 'question').silence).toBe('never')
+
+    const withoutFallback = throughLoader({
+      types: [{ kind: 'job-settled', enabled: false }],
+    })
+    expect(kindSettingOf(withoutFallback.kindSettings, 'job-settled')).toMatchObject({
+      enabled: false,
+      silence: 'tab',
+    })
+    expect(kindSettingOf(withoutFallback.kindSettings, 'turn-end').silence).toBe('session')
+  })
+
   it('carries v2 per-kind settings onto the v3 kinds that survived', () => {
     const config = parseConfig({
       types: [

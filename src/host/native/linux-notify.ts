@@ -641,8 +641,13 @@ class LinuxDbusBackend implements NotificationBackend {
     // click.
     if (activationUrl === undefined) return
     if (this.#pendingActivations.has(notificationId)) return
+    const generation = this.#generation
 
     const forget = (): void => {
+      // The transport may have been replaced while the callback was in flight.
+      // Notification ids are scoped to one connection, so an old result must
+      // never delete a mapping installed by the new one.
+      if (this.#generation !== generation) return
       if (this.#activations.get(notificationId) === activationUrl) {
         this.#activations.delete(notificationId)
       }
@@ -666,6 +671,7 @@ class LinuxDbusBackend implements NotificationBackend {
           keep(retryable)
         })
         .catch(() => {
+          if (this.#generation !== generation) return
           // The callback contract catches its own errors. If an injected
           // handler still rejects, retaining the mapping is safer than losing
           // a possibly retryable notification; a later attempt will still be
@@ -673,11 +679,13 @@ class LinuxDbusBackend implements NotificationBackend {
           this.#onError('activation-handler-failed')
         })
         .finally(() => {
-          this.#pendingActivations.delete(notificationId)
+          if (this.#generation === generation) {
+            this.#pendingActivations.delete(notificationId)
+          }
         })
     } catch {
       forget()
-      this.#onError('activation-handler-failed')
+      if (this.#generation === generation) this.#onError('activation-handler-failed')
     }
   }
 

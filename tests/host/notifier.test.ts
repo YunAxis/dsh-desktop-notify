@@ -383,11 +383,18 @@ describe('createNotifier', () => {
     expect(test.backend.show).toHaveBeenCalledTimes(1)
   })
 
-  it('does not retry a Windows show when the probe reported a definitive refusal', async () => {
+  it.each([
+    'notifications-disabled',
+    'registration-failed',
+    'helper-unavailable',
+    'toast-exit',
+    'toast-error',
+    'toast-timeout',
+  ])('does not retry a Windows show for the definitive probe reason %s', async (reason) => {
     const test = setup()
     const backend = {
       ...test.backend,
-      unavailable: () => 'notifications-disabled',
+      unavailable: () => reason,
     } as NotificationBackend
     const notifier = createNotifier({
       registry: test.registry,
