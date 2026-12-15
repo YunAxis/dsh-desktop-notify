@@ -6,6 +6,10 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 ## [Unreleased]
 
+### Changed
+
+- DSH `0.3.0-rc.2` is now the adapted host version; the declared range remains `>=0.2.2-rc.2 <=0.3.1`. The `0.3.0-rc.1` to `0.3.0-rc.2` upgrade guide only retires the Computer Use bundle, which this plugin does not use. Host APIs were checked statically; the packaged desktop shell was not exercised end-to-end.
+
 ## [3.0.0-rc.6] - 2026-12-12
 
 ### Added
