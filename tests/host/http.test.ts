@@ -112,4 +112,26 @@ describe('bounded body reader', () => {
       reason: 'unreadable',
     })
   })
+
+  it('removes its error listener once the body read settles', async () => {
+    const stream = new Readable({ read() {} })
+    const before = stream.listenerCount('error')
+    stream.push(Buffer.from('ok'))
+    stream.push(null)
+    await expect(readBoundedBody(stream as unknown as IncomingMessage, 64)).resolves.toEqual({
+      ok: true,
+      text: 'ok',
+    })
+    expect(stream.listenerCount('error')).toBe(before)
+
+    const oversized = new Readable({ read() {} })
+    const oversizedBefore = oversized.listenerCount('error')
+    oversized.push(Buffer.alloc(64, 0x61))
+    await expect(readBoundedBody(oversized as unknown as IncomingMessage, 32)).resolves.toEqual({
+      ok: false,
+      reason: 'too-large',
+    })
+    expect(oversized.listenerCount('error')).toBe(oversizedBefore)
+    oversized.destroy()
+  })
 })

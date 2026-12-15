@@ -174,6 +174,7 @@ export function readBoundedBody(
     const cleanup = (): void => {
       req.off('data', onData)
       req.off('end', onEnd)
+      req.off('error', onError)
       req.off('aborted', onAborted)
       req.off('close', onClose)
     }
