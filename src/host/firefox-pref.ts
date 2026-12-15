@@ -166,31 +166,43 @@ function profilesOf(root: string): ProfileLookup {
   const profilesText = readTextFile(join(root, 'profiles.ini'), MAX_INI_BYTES)
   if (!profilesText.ok) return { profiles: [], rejectedDefault: false }
   const sections = parseIni(profilesText.text)
-  // Installation defaults live in `[Install<HASH>] Default=...` sections of
-  // profiles.ini; installs.ini is the optional backup. Either file naming a
-  // default outside the root must refuse the whole operation: dropping the
-  // escaped value and picking another profile inside the root would silently
-  // edit a profile the user did not choose.
+  // Installation defaults use different section names in the two files:
+  // profiles.ini names them `[Install<HASH>]`, while installs.ini uses the bare
+  // `[<HASH>]` section. Either file naming a default outside the root must
+  // refuse the whole operation: dropping the escaped value and picking another
+  // profile inside the root would silently edit a profile the user did not
+  // choose.
   const installDefaults = new Set<string>()
   let rejectedDefault = false
   const installsText = readTextFile(join(root, 'installs.ini'), MAX_INI_BYTES)
-  const installSections = [...sections, ...(installsText.ok ? parseIni(installsText.text) : [])]
-  for (const section of installSections) {
-    if (!section.name.startsWith('Install')) continue
-    const rawDefault = section.values.Default
-    if (rawDefault === undefined || rawDefault.length === 0) continue
-    const defaultPath = resolve(root, rawDefault)
-    if (!insideRoot(root, defaultPath)) {
-      rejectedDefault = true
-      continue
+  const installSources: ReadonlyArray<{
+    readonly sections: readonly IniSection[]
+    readonly isInstallSection: (name: string) => boolean
+  }> = [
+    { sections, isInstallSection: (name) => name.startsWith('Install') },
+    {
+      sections: installsText.ok ? parseIni(installsText.text) : [],
+      isInstallSection: (name) => /^[0-9A-Fa-f]+$/.test(name),
+    },
+  ]
+  for (const source of installSources) {
+    for (const section of source.sections) {
+      if (!source.isInstallSection(section.name)) continue
+      const rawDefault = section.values.Default
+      if (rawDefault === undefined || rawDefault.length === 0) continue
+      const defaultPath = resolve(root, rawDefault)
+      if (!insideRoot(root, defaultPath)) {
+        rejectedDefault = true
+        continue
+      }
+      const realDefault = realDirectory(defaultPath)
+      if (realDefault === null) continue
+      if (!insideRoot(rootReal, realDefault)) {
+        rejectedDefault = true
+        continue
+      }
+      installDefaults.add(realDefault)
     }
-    const realDefault = realDirectory(defaultPath)
-    if (realDefault === null) continue
-    if (!insideRoot(rootReal, realDefault)) {
-      rejectedDefault = true
-      continue
-    }
-    installDefaults.add(realDefault)
   }
 
   const profiles: Profile[] = []

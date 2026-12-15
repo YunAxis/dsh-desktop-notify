@@ -184,23 +184,54 @@ export function readBoundedBody(
       cleanup()
       resolve(value)
     }
+    const releaseDrained = (): void => {
+      if (!settled) return
+      cleanup()
+    }
     const onData = (chunk: Buffer): void => {
+      if (settled) return
       size += chunk.byteLength
       if (size > maxBytes) {
-        // Stop collecting but let the rest arrive: a `for await` early return
-        // would destroy the stream and turn the 413 into a connection reset.
-        settle({ ok: false, reason: 'too-large' })
+        // Resolve now so the 413 can be written, but keep the error and
+        // lifecycle listeners attached until the remaining body ends or the
+        // connection closes. Removing them at the moment of refusal would
+        // leave an actively draining request with no error listener.
+        settled = true
+        req.off('data', onData)
+        resolve({ ok: false, reason: 'too-large' })
         req.resume()
         return
       }
       chunks.push(chunk)
     }
     const onEnd = (): void => {
+      if (settled) {
+        releaseDrained()
+        return
+      }
       settle({ ok: true, text: Buffer.concat(chunks, size).toString('utf8') })
     }
-    const onError = (): void => settle({ ok: false, reason: 'unreadable' })
-    const onAborted = (): void => settle({ ok: false, reason: 'unreadable' })
-    const onClose = (): void => settle({ ok: false, reason: 'unreadable' })
+    const onError = (): void => {
+      if (settled) {
+        releaseDrained()
+        return
+      }
+      settle({ ok: false, reason: 'unreadable' })
+    }
+    const onAborted = (): void => {
+      if (settled) {
+        releaseDrained()
+        return
+      }
+      settle({ ok: false, reason: 'unreadable' })
+    }
+    const onClose = (): void => {
+      if (settled) {
+        releaseDrained()
+        return
+      }
+      settle({ ok: false, reason: 'unreadable' })
+    }
     req.on('data', onData)
     req.on('end', onEnd)
     req.on('error', onError)

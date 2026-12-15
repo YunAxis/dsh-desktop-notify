@@ -114,7 +114,7 @@ describe('Firefox preference manager', () => {
     )
     await writeFile(
       join(root, 'installs.ini'),
-      `[Install4F96D1932A9F858E]\nDefault=${relative(root, outer)}\n`,
+      `[4F96D1932A9F858E]\nDefault=${relative(root, outer)}\n`,
     )
     const pref = manager(root)
     expect(pref.status()).toMatchObject({
@@ -125,6 +125,34 @@ describe('Firefox preference manager', () => {
     })
     const applied = pref.apply('set')
     expect(applied.profilePath).toBeNull()
+    await expect(readFile(join(inside, 'user.js'), 'utf8')).rejects.toThrow()
+  })
+
+  it('refuses an outside install default in installs.ini alongside an inside profiles.ini default', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'ddn-firefox-'))
+    roots.push(root)
+    const outer = await mkdtemp(join(tmpdir(), 'ddn-firefox-outside-'))
+    roots.push(outer)
+    const inside = join(root, 'Profiles', 'p1')
+    await mkdir(inside, { recursive: true })
+    await writeFile(
+      join(root, 'profiles.ini'),
+      `[Profile0]\nName=default\nIsRelative=1\nPath=Profiles/p1\nDefault=1\n\n[Install4F96D1932A9F858E]\nDefault=Profiles/p1\n`,
+    )
+    await writeFile(
+      join(root, 'installs.ini'),
+      `[4F96D1932A9F858E]\nDefault=${relative(root, outer)}\n`,
+    )
+    const pref = manager(root)
+    expect(pref.status()).toMatchObject({
+      available: false,
+      writable: false,
+      profile: null,
+      reason: 'default-profile-outside-root',
+    })
+    const applied = pref.apply('set')
+    expect(applied.profilePath).toBeNull()
+    expect(applied.defaultProfile).toBe(true)
     await expect(readFile(join(inside, 'user.js'), 'utf8')).rejects.toThrow()
   })
 

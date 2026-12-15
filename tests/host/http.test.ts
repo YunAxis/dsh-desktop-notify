@@ -131,6 +131,12 @@ describe('bounded body reader', () => {
       ok: false,
       reason: 'too-large',
     })
+    // While the rest of the body is being drained, the error listener must
+    // remain attached so an error cannot become unhandled.
+    expect(oversized.listenerCount('error')).toBeGreaterThan(oversizedBefore)
+    const drained = new Promise<void>((resolve) => oversized.once('end', () => resolve()))
+    oversized.push(null)
+    await drained
     expect(oversized.listenerCount('error')).toBe(oversizedBefore)
     oversized.destroy()
   })
