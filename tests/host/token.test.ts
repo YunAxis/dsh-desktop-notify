@@ -318,7 +318,7 @@ describe('token key file', () => {
     expect((await stat(path)).size).toBe(32)
   })
 
-  it('repairs a loose key mode without rotating the key', async () => {
+  it('rotates a key that could have been exposed through its permissions', async () => {
     if (process.platform === 'win32') return
     const dir = await tempDir()
     const path = tokenKeyPath(dir)
@@ -327,7 +327,9 @@ describe('token key file', () => {
     await writeFile(path, key, { mode: 0o644 })
     await chmod(path, 0o644)
     const loaded = await loadOrCreateSecret(path, deterministicRandom)
-    expect(loaded.secret.equals(Buffer.from(key))).toBe(true)
+    expect(loaded.degraded).toBe(false)
+    expect(loaded.secret.equals(Buffer.from(key))).toBe(false)
+    expect((await readFile(path)).equals(loaded.secret)).toBe(true)
     expect((await stat(path)).mode & 0o777).toBe(0o600)
   })
 
@@ -368,6 +370,21 @@ describe('token key file', () => {
     expect((await readFile(outside)).equals(Buffer.from(key))).toBe(true)
     expect((await stat(path)).nlink).toBe(1)
   })
+
+  it.skipIf(process.platform === 'win32')(
+    'does not follow a symlinked state directory',
+    async () => {
+      const dir = await tempDir()
+      const path = tokenKeyPath(dir)
+      const outside = join(dir, 'outside')
+      await mkdir(outside)
+      await mkdir(join(dir, 'state'))
+      await symlink(outside, join(dir, 'state', 'dsh-desktop-notify'), 'dir')
+      const loaded = await loadOrCreateSecret(path, deterministicRandom)
+      expect(loaded.degraded).toBe(true)
+      expect(await readdir(outside)).toEqual([])
+    },
+  )
 
   it('degrades instead of throwing when the state directory cannot be created', async () => {
     const dir = await tempDir()

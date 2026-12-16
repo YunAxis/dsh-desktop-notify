@@ -27,7 +27,7 @@
 
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import { constants } from 'node:fs'
-import { chmod, link, lstat, mkdir, open, rename, stat, unlink, writeFile } from 'node:fs/promises'
+import { link, lstat, mkdir, open, rename, unlink, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { LIMITS } from '../shared/contract.ts'
 import { type ClickTarget, decodeTarget, encodeTarget, type TargetKind } from '../shared/target.ts'
@@ -269,8 +269,7 @@ const NO_FOLLOW = constants.O_NOFOLLOW ?? 0
  * point where `O_NOFOLLOW` does not exist. The path is then opened once and
  * inspected with `fstat` on that descriptor; the device and inode must still be
  * the ones `lstat` saw, so a path swapped between the two calls is refused.
- * Mode repair uses `fchmod` on the same descriptor, so it cannot touch another
- * path either.
+ * Tightening permissions does not undo prior exposure.
  *
  * `null` means "not a usable key"; the caller replaces it rather than reading
  * from a file another user controls.
@@ -285,7 +284,7 @@ async function readSecret(path: string): Promise<Buffer | null> {
   if (!before.isFile() || before.isSymbolicLink()) return null
   let handle: Awaited<ReturnType<typeof open>>
   try {
-    handle = await open(path, constants.O_RDONLY | NO_FOLLOW)
+    handle = await open(path, constants.O_RDONLY | NO_FOLLOW | (constants.O_NONBLOCK ?? 0))
   } catch {
     return null
   }
@@ -299,7 +298,7 @@ async function readSecret(path: string): Promise<Buffer | null> {
     if (process.platform !== 'win32') {
       const uid = process.getuid?.()
       if (uid !== undefined && info.uid !== uid) return null
-      if ((info.mode & 0o077) !== 0) await handle.chmod(0o600)
+      if ((info.mode & 0o077) !== 0) return null
     }
     if (info.size !== SECRET_BYTES) return null
     const value = await handle.readFile()
@@ -315,15 +314,23 @@ async function readSecret(path: string): Promise<Buffer | null> {
 async function ensurePrivateDirectory(directory: string): Promise<boolean> {
   try {
     await mkdir(directory, { recursive: true, mode: 0o700 })
-  } catch {
-    return false
-  }
-  if (process.platform === 'win32') return true
-  try {
-    const info = await stat(directory)
-    if (!info.isDirectory()) return false
-    if ((info.mode & 0o077) !== 0) await chmod(directory, 0o700)
-    return true
+    const before = await lstat(directory)
+    if (!before.isDirectory() || before.isSymbolicLink()) return false
+    if (process.platform === 'win32') return true
+    const uid = process.getuid?.()
+    if (uid !== undefined && before.uid !== uid) return false
+    if ((before.mode & 0o077) === 0) return true
+
+    const flag = constants.O_RDONLY | NO_FOLLOW | constants.O_DIRECTORY
+    const handle = await open(directory, flag)
+    try {
+      const info = await handle.stat()
+      if (!info.isDirectory() || info.dev !== before.dev || info.ino !== before.ino) return false
+      await handle.chmod(0o700)
+      return true
+    } finally {
+      await handle.close().catch(() => undefined)
+    }
   } catch {
     return false
   }
@@ -361,12 +368,11 @@ export async function loadOrCreateSecret(
   path: string,
   random: (bytes: number) => Uint8Array = (bytes) => randomBytes(bytes),
 ): Promise<SecretLoadResult> {
-  const existing = await readSecret(path)
-  if (existing !== null) return { secret: existing, degraded: false }
-
   if (!(await ensurePrivateDirectory(dirname(path)))) {
     return { secret: Buffer.from(random(SECRET_BYTES)), degraded: true, reason: 'unwritable' }
   }
+  const existing = await readSecret(path)
+  if (existing !== null) return { secret: existing, degraded: false }
 
   const secret = Buffer.from(random(SECRET_BYTES))
   temporaryCounter += 1
