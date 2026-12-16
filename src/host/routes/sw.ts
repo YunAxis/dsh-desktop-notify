@@ -4,10 +4,8 @@
 /**
  * `GET /dnotify/sw.js`: the service-worker script.
  *
- * The response carries `Service-Worker-Allowed: /` because the script lives
- * under `/dnotify/` while its scope must be the whole origin. A 304 is served
- * from the stored ETag; the ETag is a content hash computed by the loader, so
- * a rebuilt worker updates on the next browser check.
+ * The worker owns only /dnotify/, not the pages it can notify. The content
+ * hash is the ETag for both full and revalidated responses.
  */
 
 import type { LoggerLike, WebRouteLike } from '../dsh.ts'
@@ -38,7 +36,7 @@ export function createSwHandler(load: SwLoader, logger: LoggerLike): WebRouteLik
     }
 
     res.setHeader('cache-control', 'no-cache')
-    res.setHeader('service-worker-allowed', '/')
+    res.setHeader('service-worker-allowed', '/dnotify/')
     res.setHeader('etag', asset.etag)
     res.setHeader('x-content-type-options', 'nosniff')
 

@@ -4,15 +4,14 @@
 /**
  * The web-only service worker: a binding, not a feature.
  *
- * It registers `install`, `activate`, and `notificationclick` and nothing
- * else. A `fetch` listener would let a plugin bug intercept every request of
- * the DSH origin, so the scope type in `sw-types.ts` has no overload for one.
- * The click decision lives in `sw-click.ts`.
+ * It never claims DSH pages or registers a fetch listener. A dedicated
+ * notification registration can still reach an uncontrolled DSH page.
  */
 
 import type { AckReport } from '../shared/contract.ts'
 import { CLIENT_HEADER, CLIENT_HEADER_VALUE } from '../shared/contract.ts'
 import { handleNotificationClick, type NotificationClickPort } from './sw-click.ts'
+import { WORKER_SCOPE_PATH } from './sw-paths.ts'
 import type { ServiceWorkerScope } from './sw-types.ts'
 
 /**
@@ -54,6 +53,7 @@ async function sendAck(report: AckReport): Promise<void> {
 }
 
 const port: NotificationClickPort = {
+  origin: scope.location.origin,
   matchAllWindows: () => scope.clients.matchAll({ type: 'window', includeUncontrolled: true }),
   // `WindowClient.focus()` resolves to null once the client is gone; a null
   // result is a refused focus, not a success.
@@ -66,14 +66,12 @@ const port: NotificationClickPort = {
   now: () => Date.now(),
 }
 
-scope.addEventListener('install', (event) => {
-  event.waitUntil(scope.skipWaiting())
-})
+if (scope.registration.scope === `${scope.location.origin}${WORKER_SCOPE_PATH}`) {
+  scope.addEventListener('install', (event) => {
+    event.waitUntil(scope.skipWaiting())
+  })
 
-scope.addEventListener('activate', (event) => {
-  event.waitUntil(scope.clients.claim())
-})
-
-scope.addEventListener('notificationclick', (event) => {
-  event.waitUntil(handleNotificationClick(port, event))
-})
+  scope.addEventListener('notificationclick', (event) => {
+    event.waitUntil(handleNotificationClick(port, event))
+  })
+}

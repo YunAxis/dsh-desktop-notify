@@ -11,12 +11,14 @@
  */
 
 import type { AckReport, AckResult, ClickEntry } from '../shared/contract.ts'
-import { asClickId, asDeliveryId } from '../shared/ids.ts'
-import { type ClickTarget, decodeTarget } from '../shared/target.ts'
+import type { ClickTarget } from '../shared/target.ts'
+import { notificationLink } from './deeplink.ts'
+import { parseClickData } from './sw-message.ts'
 import type { NavigateMessage, SwNotificationClickEvent, SwWindowClient } from './sw-types.ts'
 
 /** Browser surface the worker binds; `service-worker.ts` is the only consumer. */
 export interface NotificationClickPort {
+  readonly origin: string
   matchAllWindows(): Promise<readonly SwWindowClient[]>
   focusWindow(window: SwWindowClient): Promise<boolean>
   postMessage(window: SwWindowClient, message: NavigateMessage): void
@@ -27,9 +29,6 @@ export interface NotificationClickPort {
 
 /** Entrance recorded for every ack this module sends. */
 const ENTRY: ClickEntry = 'browser-sw'
-
-/** Tags this plugin owns; another plugin's notification in the shared `/` scope is ignored. */
-const TAG_PREFIX = 'ddn:'
 
 /**
  * How long a click id stays remembered. A notification can only be clicked
@@ -42,36 +41,6 @@ const CLICK_DEDUPE_MS = 60_000
 const TRACKED_CLICKS_MAX = 32
 
 const handledClicks = new Map<string, number>()
-
-/** Narrow `notification.data`; anything unexpected is not a click this plugin owns. */
-function parseClickData(value: unknown): {
-  readonly deliveryId: string
-  readonly clickId: string
-  readonly wireTarget: string
-  readonly target: ClickTarget
-  readonly deepLink: URL
-} | null {
-  if (typeof value !== 'object' || value === null) return null
-  const data = value as Record<string, unknown>
-  const deliveryId = data.deliveryId
-  const clickId = data.clickId
-  const wireTarget = data.target
-  const deepLink = data.deepLink
-  if (typeof deliveryId !== 'string' || asDeliveryId(deliveryId) === null) return null
-  if (typeof clickId !== 'string' || asClickId(clickId) === null) return null
-  if (typeof wireTarget !== 'string') return null
-  if (typeof deepLink !== 'string') return null
-  const target = decodeTarget(wireTarget)
-  if (target === null) return null
-  let url: URL
-  try {
-    url = new URL(deepLink)
-  } catch {
-    return null
-  }
-  if (url.protocol !== 'http:' && url.protocol !== 'https:') return null
-  return { deliveryId, clickId, wireTarget, target, deepLink: url }
-}
 
 /**
  * Claim one click id for this worker lifetime.
@@ -93,30 +62,25 @@ function claimClick(clickId: string, nowMs: number): boolean {
   return true
 }
 
-/** Whether `window` is served from `origin`; a window with an unparsable URL is not. */
-function isAtOrigin(window: SwWindowClient, origin: string): boolean {
+function isDshWindow(window: SwWindowClient, origin: string): boolean {
   try {
-    return new URL(window.url).origin === origin
+    const url = new URL(window.url)
+    return url.origin === origin && url.pathname === '/'
   } catch {
     return false
   }
 }
 
-/**
- * Prefer an already focused window on the delivery's origin, then the first
- * same-origin window. The click must never land on another origin: a DSH page
- * from a second process (another port) shares the notification origin only by
- * accident, and focusing it would open the target on the wrong instance.
- */
-async function pickWindow(
-  port: NotificationClickPort,
-  deepLink: URL,
-): Promise<SwWindowClient | undefined> {
-  // A rejected matchAll leaves no window list to choose from; opening the deep
-  // link is the only way left for the click to reach the target.
+/** Treat clients outside the worker's own DSH page as absent. */
+async function pickWindow(port: NotificationClickPort): Promise<SwWindowClient | undefined> {
   const windows = await port.matchAllWindows().catch((): readonly SwWindowClient[] => [])
-  const sameOrigin = windows.filter((window) => isAtOrigin(window, deepLink.origin))
-  return sameOrigin.find((window) => window.focused) ?? sameOrigin[0]
+  let first: SwWindowClient | undefined
+  for (const window of windows) {
+    if (!isDshWindow(window, port.origin)) continue
+    if (window.focused) return window
+    first ??= window
+  }
+  return first
 }
 
 /** Ack is diagnostic: a failed POST must not undo a click that already reached the user. */
@@ -155,8 +119,11 @@ export async function handleNotificationClick(
   port: NotificationClickPort,
   event: SwNotificationClickEvent,
 ): Promise<void> {
-  const data = parseClickData(event.notification.data)
-  if (data === null || !event.notification.tag.startsWith(TAG_PREFIX)) return
+  const data = parseClickData(event.notification.data, event.notification.tag)
+  if (data === null) return
+  const deepLink = notificationLink(port.origin, data.wireTarget)
+  if (data.target.kind !== 'url' && data.target.kind !== 'none' && data.deepLink !== deepLink)
+    return
   event.notification.close()
   if (!claimClick(data.clickId, port.now())) return
   if (data.target.kind === 'none') return
@@ -174,7 +141,7 @@ export async function handleNotificationClick(
     return
   }
 
-  const window = await pickWindow(port, data.deepLink)
+  const window = await pickWindow(port)
   if (window !== undefined) {
     await port.focusWindow(window).catch(() => false)
     // The page must still learn the target when focus was refused: the click
@@ -193,7 +160,7 @@ export async function handleNotificationClick(
   }
 
   try {
-    const opened = await port.openWindow(data.deepLink.href)
+    const opened = await port.openWindow(deepLink)
     await reportClick(port, ackReport(data, opened === null ? 'open-failed' : 'no-window'))
   } catch {
     await reportClick(port, ackReport(data, 'open-failed'))

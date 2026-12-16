@@ -185,7 +185,8 @@ export function createPresence(options: PresenceOptions): Presence {
     seq += 1
     lastReportMs = now()
     if (!beat) activityPending = false
-    const path = `${location.pathname}${location.search}${location.hash}`.slice(0, PATH_MAX)
+    // Query parameters and fragments may carry credentials or private routing state.
+    const path = location.pathname.slice(0, PATH_MAX)
     options.send(
       {
         pageId: options.pageId,

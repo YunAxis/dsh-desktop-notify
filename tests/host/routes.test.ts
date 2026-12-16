@@ -514,7 +514,7 @@ describe('service worker and event stream', () => {
     const w = await world()
     const response = await fetch(`${w.base}/dnotify/sw.js`)
     expect(response.status).toBe(200)
-    expect(response.headers.get('service-worker-allowed')).toBe('/')
+    expect(response.headers.get('service-worker-allowed')).toBe('/dnotify/')
     expect(response.headers.get('etag')).toBe('"test-etag"')
     expect(response.headers.get('content-type')).toBe('text/javascript; charset=utf-8')
     const cached = await fetch(`${w.base}/dnotify/sw.js`, {

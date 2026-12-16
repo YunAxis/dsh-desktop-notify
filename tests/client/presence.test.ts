@@ -41,7 +41,7 @@ class FakeDocument extends FakeTarget {
 
 class FakeWindow extends FakeTarget {}
 
-function presenceFixture() {
+function presenceFixture(location = { pathname: '/', search: '', hash: '' }) {
   const document = new FakeDocument()
   const window = new FakeWindow()
   const sent: { report: PageReport; keepalive: boolean }[] = []
@@ -50,7 +50,7 @@ function presenceFixture() {
     runtime: 'web',
     document: document as unknown as Document,
     window: window as unknown as Window,
-    location: { pathname: '/', search: '', hash: '' },
+    location,
     getSessionId: () => 'session-a',
     getPermission: () => 'granted',
     getBrowserReady: () => true,
@@ -215,9 +215,14 @@ describe('runtime and deep links', () => {
 })
 
 describe('presence report shape', () => {
-  it('includes the runtime and never a token', () => {
-    const { window, sent } = presenceFixture()
+  it('includes only the pathname from the location', () => {
+    const { window, sent } = presenceFixture({
+      pathname: '/workspace',
+      search: '?token=placeholder',
+      hash: '#private-routing-state',
+    })
     window.emit('focus')
+    expect(sent[0]?.report.path).toBe('/workspace')
     expect(Object.keys(sent[0]?.report ?? {}).sort()).toEqual([
       'browserReady',
       'focused',

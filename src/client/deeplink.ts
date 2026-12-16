@@ -14,6 +14,11 @@ import { type ClickTarget, decodeTarget } from '../shared/target.ts'
 /** Fragment key the host appends. */
 export const DEEP_LINK_KEY = 'dsh-notify'
 
+/** Tokenless browser notification link rooted at the page or worker's own origin. */
+export function notificationLink(origin: string, wireTarget: string): string {
+  return `${origin}/#${DEEP_LINK_KEY}=${encodeURIComponent(wireTarget)}`
+}
+
 /** Read and decode the target, or `null` when the fragment has none. */
 export function readDeepLink(hash: string): ClickTarget | null {
   const raw = hash.startsWith('#') ? hash.slice(1) : hash
