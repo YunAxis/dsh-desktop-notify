@@ -2,103 +2,55 @@
 // Copyright (C) 2026 苏拾柒 and 沐云Mvyvn
 
 /**
- * The page's delivery stream.
- *
- * `EventSource` cannot send `X-DDN-Client`, so the stream is a fetch with a
- * streaming reader and a small SSE parser. Reconnection is event-driven:
- * `online` and a visible tab retry at once, and a capped backoff retries a
- * failed connection without turning the page into a busy loop. A host shutdown
- * is not a final state: the plugin may be reloaded, so the page keeps retrying
- * until real traffic resumes. There is no recurring poll.
+ * `EventSource` cannot send the data-route guard header. This stream uses
+ * fetch, with one retry timer and reconnect triggers from the browser.
  */
 
-import type { Delivery, HelloData, NavigateCommand } from '../shared/contract.ts'
+import {
+  CLIENT_HEADER,
+  CLIENT_HEADER_VALUE,
+  type Delivery,
+  type HelloData,
+  type NavigateCommand,
+} from '../shared/contract.ts'
+import { isClickId, isDeliveryId } from '../shared/ids.ts'
 import { type ClickTarget, isValidUrlTarget, SESSION_ID_PATTERN } from '../shared/target.ts'
+import { createSseParser, type SseMessage } from './sse-parser.ts'
 
-/**
- * A stream that receives no bytes for this long is treated as half-open.
- * The host writes a keepalive comment every few seconds, so a live stream
- * never comes close; a socket abandoned by a sleeping laptop or a NAT timeout
- * would otherwise hang in `read()` forever while `connecting` blocks every
- * other recovery path.
- */
+export { createSseParser, type SseMessage } from './sse-parser.ts'
+
+/** The host sends `hello` immediately; cover both response headers and first bytes. */
+export const STREAM_START_TIMEOUT_MS = 1_500
+/** The host's keepalive is every 25 seconds; a socket may go silent after sleep. */
 export const STREAM_IDLE_TIMEOUT_MS = 60_000
+const SSE_MEDIA_TYPE = 'text/event-stream'
+const RETRY_DELAYS_MS = [2_000, 5_000, 10_000, 30_000, 60_000] as const
 
-/** One parsed SSE block. */
-export interface SseMessage {
-  readonly event: string
-  readonly data: string
-}
-
-/**
- * Incremental SSE parser; `push` accepts arbitrary transport chunks.
- *
- * A block that carries only comments is a keepalive tick and is reported
- * through `onPing`; the host writes one every few seconds while the stream is
- * readable, which is what lets the page answer with a presence beat without a
- * timer of its own.
- */
-export function createSseParser(
-  onMessage: (message: SseMessage) => void,
-  onPing?: () => void,
-): {
-  push(chunk: string): void
-} {
-  let buffer = ''
-  return {
-    push(chunk) {
-      buffer += chunk.replace(/\r\n/g, '\n')
-      let boundary = buffer.indexOf('\n\n')
-      while (boundary >= 0) {
-        const block = buffer.slice(0, boundary)
-        buffer = buffer.slice(boundary + 2)
-        emit(block, onMessage, onPing)
-        boundary = buffer.indexOf('\n\n')
-      }
-    },
-  }
-}
-
-function emit(block: string, onMessage: (message: SseMessage) => void, onPing?: () => void): void {
-  let event = 'message'
-  const data: string[] = []
-  let comment = false
-  for (const line of block.split('\n')) {
-    if (line.length === 0) continue
-    if (line.startsWith(':')) {
-      comment = true
-      continue
-    }
-    const colon = line.indexOf(':')
-    const field = colon < 0 ? line : line.slice(0, colon)
-    const value = colon < 0 ? '' : line.slice(colon + 1).replace(/^ /, '')
-    if (field === 'event') event = value
-    else if (field === 'data') data.push(value)
-  }
-  if (data.length === 0) {
-    if (comment) onPing?.()
-    return
-  }
-  onMessage({ event, data: data.join('\n') })
-}
+type InternalTarget = Extract<ClickTarget, { kind: 'session' | 'page' }>
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null
 }
 
-function isTarget(value: unknown): boolean {
-  if (!isRecord(value)) return false
+function parseTarget(value: unknown): ClickTarget | null {
+  if (!isRecord(value)) return null
   switch (value.kind) {
     case 'none':
-      return true
+      return { kind: 'none' }
     case 'session':
       return typeof value.sessionId === 'string' && SESSION_ID_PATTERN.test(value.sessionId)
+        ? { kind: 'session', sessionId: value.sessionId }
+        : null
     case 'page':
       return value.page === 'plugins' || value.page === 'settings-plugins'
+        ? { kind: 'page', page: value.page }
+        : null
     case 'url':
       return typeof value.url === 'string' && isValidUrlTarget(value.url)
+        ? { kind: 'url', url: value.url }
+        : null
     default:
-      return false
+      return null
   }
 }
 
@@ -107,16 +59,18 @@ export function parseDelivery(value: unknown): Delivery | null {
   if (!isRecord(value)) return null
   if (
     typeof value.deliveryId !== 'string' ||
+    !isDeliveryId(value.deliveryId) ||
+    value.tag !== `ddn:${value.deliveryId}` ||
     typeof value.title !== 'string' ||
     typeof value.body !== 'string' ||
-    typeof value.tag !== 'string' ||
     typeof value.deepLink !== 'string' ||
     typeof value.createdAtMs !== 'number' ||
-    !Number.isFinite(value.createdAtMs) ||
-    !isTarget(value.target)
+    !Number.isFinite(value.createdAtMs)
   ) {
     return null
   }
+  const target = parseTarget(value.target)
+  if (target === null) return null
   return {
     deliveryId: value.deliveryId,
     title: value.title,
@@ -124,39 +78,43 @@ export function parseDelivery(value: unknown): Delivery | null {
     tag: value.tag,
     deepLink: value.deepLink,
     createdAtMs: value.createdAtMs,
-    target: value.target as Delivery['target'],
+    target,
   }
 }
 
-/** Narrow a navigate command; the target is the only navigable field. */
-export function parseNavigate(value: unknown): NavigateCommand | null {
+/** Only session and built-in page targets travel over the navigation command. */
+export function parseNavigate(
+  value: unknown,
+): (NavigateCommand & { target: InternalTarget }) | null {
   if (!isRecord(value)) return null
   if (
     typeof value.clickId !== 'string' ||
+    !isClickId(value.clickId) ||
     typeof value.deepLink !== 'string' ||
     typeof value.atMs !== 'number' ||
-    !Number.isFinite(value.atMs) ||
-    !isTarget(value.target)
+    !Number.isFinite(value.atMs)
   ) {
     return null
   }
-  return {
-    clickId: value.clickId,
-    target: value.target as ClickTarget,
-    deepLink: value.deepLink,
-    atMs: value.atMs,
-  }
+  const target = parseTarget(value.target)
+  if (target?.kind !== 'session' && target?.kind !== 'page') return null
+  return { clickId: value.clickId, target, deepLink: value.deepLink, atMs: value.atMs }
 }
 
-/** Why the host ended the stream; anything unreadable is a replacement. */
-function byeReason(data: string): 'replaced' | 'shutdown' {
-  try {
-    const parsed: unknown = JSON.parse(data)
-    if (isRecord(parsed) && parsed.reason === 'shutdown') return 'shutdown'
-  } catch {
-    // A malformed bye is not a shutdown.
+function parseHello(value: unknown, expectedPageId: string): HelloData | null {
+  if (!isRecord(value)) return null
+  const { pageId, serverTimeMs, deliverySeq } = value
+  if (
+    pageId !== expectedPageId ||
+    typeof serverTimeMs !== 'number' ||
+    !Number.isFinite(serverTimeMs)
+  ) {
+    return null
   }
-  return 'replaced'
+  if (typeof deliverySeq !== 'number' || !Number.isSafeInteger(deliverySeq) || deliverySeq < 0) {
+    return null
+  }
+  return { pageId, serverTimeMs, deliverySeq }
 }
 
 /** Options for one page's stream. */
@@ -169,31 +127,121 @@ export interface EventStreamOptions {
   readonly onDelivery: (delivery: Delivery) => void
   readonly onNavigate?: (command: NavigateCommand) => void
   readonly onHello?: (hello: HelloData) => void
-  /** A `bye` frame: `shutdown` means the host unloaded the plugin. */
   readonly onBye?: (reason: 'replaced' | 'shutdown') => void
   readonly onState?: (state: 'open' | 'closed') => void
-  /** A keepalive comment arrived; the page answers with a presence beat. */
   readonly onPing?: () => void
-  /** First retry delay; later retries follow the built-in capped ladder. */
   readonly retryDelayMs?: number
-  /** Replaces the whole retry ladder; exposed for tests. */
   readonly retryDelaysMs?: readonly number[]
 }
 
-/**
- * Reconnect delays after a failed or dropped stream. A host restart commonly
- * takes longer than the old three attempts; the ladder starts fast and caps at
- * one attempt per minute so a dead host never becomes a busy loop.
- */
-const RETRY_DELAYS_MS = [2_000, 5_000, 10_000, 30_000, 60_000] as const
-
-/** The running stream. */
 export interface EventStream {
   start(): void
-  /** Rebuild the stream on the host's request; a no-op while one is running. */
   reconnect(): void
   dispose(): void
   readonly connected: boolean
+}
+
+interface Connection {
+  readonly controller: AbortController
+  body: ReadableStream<Uint8Array> | null
+  reader: ReadableStreamDefaultReader<Uint8Array> | null
+  timer: ReturnType<typeof setTimeout> | undefined
+}
+
+function stopConnection(run: Connection): void {
+  if (run.timer !== undefined) clearTimeout(run.timer)
+  run.timer = undefined
+  run.controller.abort()
+  // The explicit cancel also unblocks reader.read if the body is not backed
+  // by native fetch. Do not await cancellation before releasing resources.
+  const stream = run.reader ?? run.body
+  void stream?.cancel().catch(() => undefined)
+}
+
+function resetTimeout(run: Connection, delay: number): void {
+  if (run.timer !== undefined) clearTimeout(run.timer)
+  run.timer = setTimeout(() => stopConnection(run), delay)
+}
+
+function eventPayload(message: SseMessage): unknown {
+  try {
+    return JSON.parse(message.data) as unknown
+  } catch {
+    return null
+  }
+}
+
+function connectionParser(run: Connection, options: EventStreamOptions, onTraffic: () => void) {
+  const signal = run.controller.signal
+  let ended = false
+  let greeted = false
+  const parser = createSseParser(
+    (message) => {
+      if (ended || signal.aborted) return
+      switch (message.event) {
+        case 'hello': {
+          if (greeted) return
+          const hello = parseHello(eventPayload(message), options.pageId)
+          if (hello === null) return
+          greeted = true
+          options.onHello?.(hello)
+          return
+        }
+        case 'bye': {
+          const value = eventPayload(message)
+          if (!isRecord(value) || (value.reason !== 'replaced' && value.reason !== 'shutdown'))
+            return
+          ended = true
+          options.onBye?.(value.reason)
+          return
+        }
+        case 'deliver': {
+          const delivery = parseDelivery(eventPayload(message))
+          if (delivery === null) return
+          onTraffic()
+          options.onDelivery(delivery)
+          return
+        }
+        case 'navigate': {
+          const command = parseNavigate(eventPayload(message))
+          if (command === null) return
+          onTraffic()
+          options.onNavigate?.(command)
+          return
+        }
+      }
+    },
+    () => {
+      if (!ended && !signal.aborted) options.onPing?.()
+    },
+  )
+  return {
+    parser,
+    get ended() {
+      return ended
+    },
+  }
+}
+
+async function readConnection(run: Connection, options: EventStreamOptions, onTraffic: () => void) {
+  if (run.body === null) return
+  const reader = run.body.getReader()
+  run.reader = reader
+  const frames = connectionParser(run, options, onTraffic)
+  while (!run.controller.signal.aborted && !frames.ended) {
+    const chunk = await reader.read()
+    if (chunk.done || run.controller.signal.aborted) break
+    if (chunk.value.length === 0) continue
+    resetTimeout(run, STREAM_IDLE_TIMEOUT_MS)
+    frames.parser.push(chunk.value)
+  }
+}
+
+function isEventResponse(response: Response): boolean {
+  return (
+    response.status === 200 &&
+    response.headers.get('content-type')?.split(';', 1)[0]?.trim().toLowerCase() === SSE_MEDIA_TYPE
+  )
 }
 
 /** Create (but do not start) the stream. */
@@ -202,22 +250,18 @@ export function createEventStream(options: EventStreamOptions): EventStream {
   const fetchImpl = options.fetchImpl ?? ((input, init) => fetch(input, init))
   const retryDelayMs = options.retryDelayMs ?? 1_000
   const retryLadder = options.retryDelaysMs ?? [retryDelayMs, ...RETRY_DELAYS_MS]
-  let controller: AbortController | undefined
+  let active: Connection | null = null
   let retryTimer: ReturnType<typeof setTimeout> | undefined
-  let listening = false
+  let started = false
   let disposed = false
   let stopped = false
-  let connecting = false
   let open = false
-  let activeReader: ReadableStreamDefaultReader<Uint8Array> | null = null
   let connectSeq = 0
   let failures = 0
 
   const clearRetry = (): void => {
-    if (retryTimer !== undefined) {
-      clearTimeout(retryTimer)
-      retryTimer = undefined
-    }
+    if (retryTimer !== undefined) clearTimeout(retryTimer)
+    retryTimer = undefined
   }
 
   const scheduleRetry = (): void => {
@@ -227,169 +271,90 @@ export function createEventStream(options: EventStreamOptions): EventStream {
       retryTimer = undefined
       void connect()
     }, delay)
+    failures += 1
   }
 
-  const handle = (message: SseMessage): void => {
-    if (message.event === 'hello') {
-      try {
-        const hello = JSON.parse(message.data) as HelloData
-        options.onHello?.(hello)
-      } catch {
-        // A malformed hello only costs diagnostics; the stream still works.
-      }
-      return
-    }
-    if (message.event === 'bye') {
-      const reason = byeReason(message.data)
-      if (reason === 'replaced') {
-        // Another tab owns this page id now; reconnecting would fight it.
-        stopped = true
-        clearRetry()
-      } else {
-        // The host unloaded the plugin, not this page. Keep the stream
-        // recoverable while backing off, so a reload reconnects on its own.
-        stopped = false
-        failures = 0
-        scheduleRetry()
-      }
-      options.onBye?.(reason)
-      return
-    }
-    if (message.event !== 'deliver' && message.event !== 'navigate') return
-    // Real traffic proves the host is serving again; only then clear the
-    // retry ladder. A bare `hello` does not, because a host can accept and
-    // drop a connection without ever delivering anything.
+  const onTraffic = (): void => {
+    // A bare hello is not a useful connection if the host then closes it.
     failures = 0
-    let parsed: unknown
-    try {
-      parsed = JSON.parse(message.data)
-    } catch {
-      return
-    }
-    if (message.event === 'deliver') {
-      const delivery = parseDelivery(parsed)
-      if (delivery !== null) options.onDelivery(delivery)
-      return
-    }
-    const command = parseNavigate(parsed)
-    if (command !== null) options.onNavigate?.(command)
   }
+  const onBye = (reason: 'replaced' | 'shutdown'): void => {
+    stopped = reason === 'replaced'
+    if (!stopped) failures = 0
+    options.onBye?.(reason)
+  }
+  const readOptions = { ...options, onBye }
 
   const connect = async (): Promise<void> => {
-    if (disposed || connecting) return
-    connecting = true
-    stopped = false
+    if (disposed || stopped || active !== null) return
     clearRetry()
-    controller?.abort()
-    const controllerForRun = new AbortController()
-    controller = controllerForRun
+    const run: Connection = {
+      controller: new AbortController(),
+      body: null,
+      reader: null,
+      timer: undefined,
+    }
+    active = run
     connectSeq += 1
     const url = `${endpoint}?pageId=${encodeURIComponent(options.pageId)}&seq=${String(connectSeq)}`
+    resetTimeout(run, STREAM_START_TIMEOUT_MS)
     try {
       const response = await fetchImpl(url, {
         method: 'GET',
-        headers: { 'x-ddn-client': '1' },
+        headers: { [CLIENT_HEADER]: CLIENT_HEADER_VALUE, accept: SSE_MEDIA_TYPE },
         credentials: 'same-origin',
         cache: 'no-store',
-        signal: controllerForRun.signal,
+        redirect: 'error',
+        signal: run.controller.signal,
       })
-      if (!response.ok || response.body === null) {
-        if (response.status === 401 || response.status === 403) stopped = true
-        return
-      }
+      run.body = response.body
+      if (run.controller.signal.aborted) return
+      if (response.status === 401 || response.status === 403) stopped = true
+      if (!isEventResponse(response) || run.body === null) return
       open = true
       options.onState?.('open')
-      const reader = response.body.getReader()
-      activeReader = reader
-      const decoder = new TextDecoder()
-      const parser = createSseParser(handle, options.onPing)
-      let idle: ReturnType<typeof setTimeout> | null = null
-      const clearIdle = (): void => {
-        if (idle !== null) {
-          clearTimeout(idle)
-          idle = null
-        }
-      }
-      try {
-        while (!disposed && !stopped) {
-          idle = setTimeout(() => {
-            controllerForRun.abort()
-            void reader.cancel().catch(() => undefined)
-          }, STREAM_IDLE_TIMEOUT_MS)
-          let chunk: ReadableStreamReadResult<Uint8Array>
-          try {
-            chunk = await reader.read()
-          } finally {
-            clearIdle()
-          }
-          if (chunk.done) break
-          parser.push(decoder.decode(chunk.value, { stream: true }))
-        }
-      } finally {
-        clearIdle()
-      }
+      await readConnection(run, readOptions, onTraffic)
     } catch {
-      // Abort and network errors both land here; only a running, not-yet-
-      // stopped stream retries.
+      // Timeouts, network failures and invalid framing all retry with backoff.
     } finally {
-      connecting = false
+      stopConnection(run)
+      run.reader?.releaseLock()
+      active = null
       if (open) {
         open = false
         options.onState?.('closed')
       }
-      // Keep retrying with the capped ladder. A host restart, a sleeping laptop
-      // or a flaky network all recover without the user reloading the page;
-      // real traffic resets the ladder, and one attempt per minute bounds cost.
-      if (!disposed && !stopped) {
-        scheduleRetry()
-        failures += 1
-      }
+      scheduleRetry()
     }
   }
 
-  const onOnline = (): void => {
-    if (stopped) return
+  const reconnect = (): void => {
+    if (disposed || stopped || active !== null) return
     failures = 0
     void connect()
   }
   const onVisibility = (): void => {
-    if (options.document.visibilityState !== 'visible' || stopped) return
-    failures = 0
-    void connect()
-  }
-
-  const listen = (): void => {
-    if (listening) return
-    listening = true
-    options.window.addEventListener('online', onOnline)
-    options.document.addEventListener('visibilitychange', onVisibility)
+    if (options.document.visibilityState === 'visible') reconnect()
   }
 
   return {
     start() {
-      if (disposed) return
-      listen()
-      if (connecting || open) return
+      if (disposed || started) return
+      started = true
+      options.window.addEventListener('online', reconnect)
+      options.document.addEventListener('visibilitychange', onVisibility)
       void connect()
     },
-    reconnect() {
-      // Asked for by the host, which can see that this page holds no stream
-      // while the page itself is still retrying. A stream the host ended on
-      // purpose (`bye: replaced`, 401) is not resurrected here.
-      if (disposed || stopped || connecting || open) return
-      failures = 0
-      void connect()
-    },
+    reconnect,
     dispose() {
       if (disposed) return
       disposed = true
       clearRetry()
-      controller?.abort()
-      void activeReader?.cancel().catch(() => undefined)
-      activeReader = null
-      options.window.removeEventListener('online', onOnline)
-      options.document.removeEventListener('visibilitychange', onVisibility)
-      listening = false
+      if (active !== null) stopConnection(active)
+      if (started) {
+        options.window.removeEventListener('online', reconnect)
+        options.document.removeEventListener('visibilitychange', onVisibility)
+      }
     },
     get connected() {
       return open

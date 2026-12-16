@@ -4,6 +4,7 @@
 import { EventEmitter } from 'node:events'
 import type { ServerResponse } from 'node:http'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { PageRegistry } from '../../src/host/page-registry.ts'
 import { SseHub } from '../../src/host/sse-channel.ts'
 import type { Delivery } from '../../src/shared/contract.ts'
 import { makePageId } from '../../src/shared/ids.ts'
@@ -15,6 +16,8 @@ class FakeResponse extends EventEmitter {
   writableEnded = false
   destroyed = false
   shouldBlock = false
+  failWrites = false
+  deferClose = false
 
   setHeader(name: string, value: string | number): this {
     this.headers.set(name.toLowerCase(), String(value))
@@ -22,19 +25,19 @@ class FakeResponse extends EventEmitter {
   }
 
   write(chunk: string): boolean {
-    if (this.destroyed) throw new Error('socket destroyed')
+    if (this.destroyed || this.failWrites) throw new Error('socket write failed')
     this.chunks.push(chunk)
     return !this.shouldBlock
   }
 
   end(): void {
     this.writableEnded = true
-    this.emit('close')
+    if (!this.deferClose) this.emit('close')
   }
 
   destroy(): void {
     this.destroyed = true
-    this.emit('close')
+    if (!this.deferClose) this.emit('close')
   }
 }
 
@@ -178,6 +181,90 @@ describe('SseHub', () => {
     vi.advanceTimersByTime(1_000)
     expect(res.chunks.at(-1)).toBe(': ping\n\n')
     hub.closeAll('shutdown')
+  })
+
+  it('invalidates a failed write before the socket emits close', () => {
+    vi.useFakeTimers()
+    const hub = new SseHub()
+    const res = response()
+    const closed = vi.fn()
+    res.deferClose = true
+    hub.open(pageId, res, closed)
+    res.failWrites = true
+
+    expect(hub.sendDelivery(pageId, delivery(1))).toBe('missing')
+    expect(res.destroyed).toBe(true)
+    expect(hub.size).toBe(0)
+    expect(closed).toHaveBeenCalledTimes(1)
+    expect(res.listenerCount('drain')).toBe(0)
+    expect(vi.getTimerCount()).toBe(0)
+    res.emit('close')
+    expect(closed).toHaveBeenCalledTimes(1)
+  })
+
+  it('reclaims page capacity when a blocked sink does not drain', () => {
+    vi.useFakeTimers()
+    const registry = new PageRegistry({ now: Date.now, maxPages: 1 })
+    const hub = new SseHub({ pingMs: 60_000, blockTimeoutMs: 5_000 })
+    const res = response()
+    const nextPageId = makePageId(() => 0xcd / 256)
+    const closed = vi.fn(() => registry.detach(pageId))
+    expect(registry.attach(pageId)).toBe(true)
+    hub.open(pageId, res, closed)
+    res.shouldBlock = true
+    expect(hub.sendDelivery(pageId, delivery(1))).toBe('sent')
+    expect(hub.sendDelivery(pageId, delivery(2))).toBe('sent')
+
+    vi.advanceTimersByTime(4_999)
+    expect(registry.attach(nextPageId)).toBe(false)
+    vi.advanceTimersByTime(1)
+    expect(res.destroyed).toBe(true)
+    expect(hub.size).toBe(0)
+    expect(hub.dropped).toBe(1)
+    expect(closed).toHaveBeenCalledTimes(1)
+    expect(registry.attach(nextPageId)).toBe(true)
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('cancels the stall deadline after a successful drain', () => {
+    vi.useFakeTimers()
+    const hub = new SseHub({ pingMs: 60_000, blockTimeoutMs: 5_000 })
+    const res = response()
+    res.shouldBlock = true
+    hub.open(pageId, res)
+    expect(hub.sendDelivery(pageId, delivery(1))).toBe('sent')
+
+    vi.advanceTimersByTime(4_000)
+    res.shouldBlock = false
+    res.emit('drain')
+    vi.advanceTimersByTime(4_000)
+    expect(res.destroyed).toBe(false)
+    expect(hub.size).toBe(1)
+    expect(res.chunks.filter((chunk) => chunk.includes('event: deliver'))).toHaveLength(1)
+    hub.closeAll('shutdown')
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('destroys a blocked replacement and leaves the newer stream in place', () => {
+    vi.useFakeTimers()
+    const hub = new SseHub()
+    const first = response()
+    const second = response()
+    const closed = vi.fn()
+    first.deferClose = true
+    first.shouldBlock = true
+    hub.open(pageId, first, closed)
+    hub.open(pageId, second)
+
+    expect(first.destroyed).toBe(true)
+    expect(first.chunks.some((chunk) => chunk.includes('event: bye'))).toBe(false)
+    first.emit('close')
+    vi.advanceTimersByTime(90_000)
+    expect(closed).toHaveBeenCalledTimes(1)
+    expect(hub.size).toBe(1)
+    expect(hub.sendDelivery(pageId, delivery(1))).toBe('sent')
+    hub.closeAll('shutdown')
+    expect(vi.getTimerCount()).toBe(0)
   })
 
   it('detaches when the socket closes', () => {

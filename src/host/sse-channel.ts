@@ -4,12 +4,10 @@
 /**
  * One SSE stream per page.
  *
- * A new stream for the same page replaces the old one: the old response
- * receives `bye: replaced` and is ended, so a duplicated tab cannot keep a
- * ghost delivery target alive. Writes are bounded — when the socket applies
- * backpressure the hub buffers a small queue and refuses the frame that would
- * exceed it, so `send()` reports a dropped delivery instead of silently
- * evicting one that was already counted as delivered.
+ * A new stream for the same page replaces the old one. A writable response
+ * receives `bye: replaced`; a blocked response is destroyed rather than
+ * left waiting to write another frame. Backpressure has both a bounded queue
+ * and a single drain deadline, so a stalled sink cannot pin a page slot.
  *
  * The 25-second comment is a transport keepalive, not a state poll: it writes
  * one SSE comment and reschedules itself, and it is cleared with the stream.
@@ -20,14 +18,24 @@ import { type Delivery, LIMITS, type NavigateCommand } from '../shared/contract.
 
 /** Frame ceiling for one SSE event, from the protocol. */
 const MAX_FRAME_BYTES = 32 * 1024
+const DEFAULT_BLOCK_TIMEOUT_MS = 60_000
+
+type EndReason = 'replaced' | 'shutdown'
+type CloseReason = EndReason | 'transport-closed' | 'transport-failed'
 
 interface Connection {
+  readonly pageId: string
   readonly res: ServerResponse
   readonly onClose: (() => void) | undefined
-  timer: NodeJS.Timeout | undefined
-  blocked: boolean
+  readonly unlisten: () => void
+  pingTimer: NodeJS.Timeout | undefined
+  blockTimer: NodeJS.Timeout | undefined
   readonly queue: string[]
   closed: boolean
+}
+
+function responseEnded(res: ServerResponse): boolean {
+  return res.destroyed || res.writableEnded
 }
 
 /** Options for a hub; all timings are injectable for tests. */
@@ -35,6 +43,7 @@ export interface SseHubOptions {
   readonly now?: () => number
   readonly pingMs?: number
   readonly queueDepth?: number
+  readonly blockTimeoutMs?: number
 }
 
 /** Why one browser frame was or was not accepted. */
@@ -50,6 +59,7 @@ export class SseHub {
   private readonly now: () => number
   private readonly pingMs: number
   private readonly queueDepth: number
+  private readonly blockTimeoutMs: number
   private droppedFrames = 0
   private deliveryCounter = 0
 
@@ -57,49 +67,64 @@ export class SseHub {
     this.now = options.now ?? Date.now
     this.pingMs = options.pingMs ?? LIMITS.ssePingMs
     this.queueDepth = options.queueDepth ?? LIMITS.sseQueueDepth
+    this.blockTimeoutMs = options.blockTimeoutMs ?? DEFAULT_BLOCK_TIMEOUT_MS
   }
 
   /** Open (or replace) the stream for one page. */
   open(pageId: string, res: ServerResponse, onClose?: () => void): void {
-    const existing = this.connections.get(pageId)
-    if (existing !== undefined) this.close(pageId, 'replaced')
-
-    res.statusCode = 200
-    res.setHeader('content-type', 'text/event-stream; charset=utf-8')
-    res.setHeader('cache-control', 'no-store')
-    res.setHeader('connection', 'keep-alive')
-    res.setHeader('x-accel-buffering', 'no')
-    res.setHeader('x-content-type-options', 'nosniff')
-    res.setHeader('referrer-policy', 'no-referrer')
-
+    const ended = (): void => this.finish(connection, 'transport-closed')
+    const failed = (): void => this.finish(connection, 'transport-failed')
+    const drained = (): void => {
+      this.clearBlockTimer(connection)
+      this.flush(connection)
+    }
     const connection: Connection = {
+      pageId,
       res,
       onClose,
-      timer: undefined,
-      blocked: false,
+      unlisten: () => {
+        res.off('close', ended)
+        res.off('finish', ended)
+        res.off('error', failed)
+        res.off('drain', drained)
+      },
+      pingTimer: undefined,
+      blockTimer: undefined,
       queue: [],
       closed: false,
     }
+    if (responseEnded(res)) {
+      ended()
+      return
+    }
+    try {
+      res.statusCode = 200
+      res.setHeader('content-type', 'text/event-stream; charset=utf-8')
+      res.setHeader('cache-control', 'no-store')
+      res.setHeader('connection', 'keep-alive')
+      res.setHeader('x-accel-buffering', 'no')
+      res.setHeader('x-content-type-options', 'nosniff')
+      res.setHeader('referrer-policy', 'no-referrer')
+    } catch {
+      failed()
+      return
+    }
+
+    this.close(pageId, 'replaced')
     this.connections.set(pageId, connection)
+    res.once('close', ended)
+    res.once('finish', ended)
+    res.on('error', failed)
 
-    res.on('close', () => {
-      this.drop(pageId, connection)
+    const hello = frame('hello', {
+      pageId,
+      serverTimeMs: this.now(),
+      deliverySeq: this.deliveryCounter,
     })
-    res.on('drain', () => {
-      if (connection.closed) return
-      connection.blocked = false
-      this.flush(connection)
-    })
-
-    this.write(
-      connection,
-      frame('hello', {
-        pageId,
-        serverTimeMs: this.now(),
-        deliverySeq: this.deliveryCounter,
-      }),
-    )
-    this.schedulePing(connection)
+    if (this.write(connection, hello)) {
+      res.on('drain', drained)
+      this.schedulePing(connection)
+    }
   }
 
   /** Send one delivery; false means the page has no stream or the frame was dropped. */
@@ -136,15 +161,13 @@ export class SseHub {
   }
 
   /** End one stream with a reason. */
-  close(pageId: string, reason: 'replaced' | 'shutdown'): void {
+  close(pageId: string, reason: EndReason): void {
     const connection = this.connections.get(pageId)
-    if (connection === undefined) return
-    this.connections.delete(pageId)
-    this.finish(connection, reason)
+    if (connection !== undefined) this.finish(connection, reason)
   }
 
   /** End every stream, for plugin disposal. */
-  closeAll(reason: 'replaced' | 'shutdown'): void {
+  closeAll(reason: EndReason): void {
     for (const pageId of [...this.connections.keys()]) this.close(pageId, reason)
   }
 
@@ -153,7 +176,7 @@ export class SseHub {
     return this.connections.size
   }
 
-  /** Frames dropped because a page stopped reading. */
+  /** Frames refused or left unsent in a blocked stream's queue. */
   get dropped(): number {
     return this.droppedFrames
   }
@@ -165,21 +188,24 @@ export class SseHub {
 
   private write(connection: Connection, body: string): boolean {
     if (connection.closed) return false
-    if (connection.blocked) return this.enqueue(connection, body)
+    if (responseEnded(connection.res)) {
+      this.finish(connection, 'transport-closed')
+      return false
+    }
+    if (connection.blockTimer !== undefined) return this.enqueue(connection, body)
     try {
-      if (connection.res.write(body)) return true
-      connection.blocked = true
+      const ready = connection.res.write(body)
+      if (connection.closed) return false
+      if (!ready) this.startBlockTimer(connection)
       return true
     } catch {
-      this.finish(connection)
+      this.finish(connection, 'transport-failed')
       return false
     }
   }
 
   private enqueue(connection: Connection, body: string): boolean {
     if (connection.queue.length >= this.queueDepth) {
-      // The caller counts this frame as dropped; keeping the queued ones means
-      // every frame reported as delivered really does reach the socket.
       this.droppedFrames += 1
       return false
     }
@@ -188,55 +214,64 @@ export class SseHub {
   }
 
   private flush(connection: Connection): void {
-    while (!connection.closed && !connection.blocked && connection.queue.length > 0) {
+    while (!connection.closed && connection.blockTimer === undefined) {
       const body = connection.queue.shift()
-      if (body === undefined) return
-      try {
-        if (!connection.res.write(body)) connection.blocked = true
-      } catch {
-        this.finish(connection)
-        return
-      }
+      if (body === undefined || !this.write(connection, body)) return
     }
+  }
+
+  private startBlockTimer(connection: Connection): void {
+    connection.blockTimer = setTimeout(() => {
+      this.finish(connection, 'transport-failed')
+    }, this.blockTimeoutMs)
+    connection.blockTimer.unref?.()
+  }
+
+  private clearBlockTimer(connection: Connection): void {
+    if (connection.blockTimer === undefined) return
+    clearTimeout(connection.blockTimer)
+    connection.blockTimer = undefined
   }
 
   private schedulePing(connection: Connection): void {
-    connection.timer = setTimeout(() => {
-      connection.timer = undefined
+    connection.pingTimer = setTimeout(() => {
+      connection.pingTimer = undefined
       if (connection.closed) return
-      // A keepalive comment is only useful while the client is reading. Writing
-      // it into the delivery queue during backpressure would evict a frame that
-      // matters, so a blocked stream waits for the next interval.
-      if (!connection.blocked) this.write(connection, ': ping\n\n')
-      if (connection.closed) return
-      this.schedulePing(connection)
+      // A keepalive comment never enters the delivery queue.
+      if (connection.blockTimer === undefined) this.write(connection, ': ping\n\n')
+      if (!connection.closed) this.schedulePing(connection)
     }, this.pingMs)
-    connection.timer.unref?.()
+    connection.pingTimer.unref?.()
   }
 
-  /** The socket closed under us; forget the stream without writing. */
-  private drop(pageId: string, connection: Connection): void {
-    if (this.connections.get(pageId) === connection) this.connections.delete(pageId)
-    this.finish(connection)
-  }
-
-  /** Mark closed, clear the keepalive, notify the registry, and end the response. */
-  private finish(connection: Connection, reason?: 'replaced' | 'shutdown'): void {
+  /** Drop the slot before touching the transport, which may close asynchronously. */
+  private finish(connection: Connection, reason: CloseReason): void {
     if (connection.closed) return
     connection.closed = true
-    if (connection.timer !== undefined) {
-      clearTimeout(connection.timer)
-      connection.timer = undefined
-    }
-    const { res } = connection
-    if (!res.writableEnded && !res.destroyed) {
-      try {
-        if (reason !== undefined) res.write(frame('bye', { reason }))
-        res.end()
-      } catch {
-        res.destroy()
+    const { pageId, res } = connection
+    if (this.connections.get(pageId) === connection) this.connections.delete(pageId)
+    const blocked = connection.blockTimer !== undefined
+    this.clearBlockTimer(connection)
+    if (connection.pingTimer !== undefined) clearTimeout(connection.pingTimer)
+    connection.pingTimer = undefined
+    this.droppedFrames += connection.queue.length
+    connection.queue.length = 0
+    connection.unlisten()
+    try {
+      if (reason === 'transport-closed' || responseEnded(res)) return
+      if (!blocked && (reason === 'replaced' || reason === 'shutdown')) {
+        try {
+          if (res.write(frame('bye', { reason }))) {
+            res.end()
+            return
+          }
+        } catch {
+          // A failed final write cannot be drained gracefully.
+        }
       }
+      res.destroy()
+    } finally {
+      connection.onClose?.()
     }
-    connection.onClose?.()
   }
 }
