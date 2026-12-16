@@ -5,11 +5,11 @@
  * Linux native notifications over the D-Bus session bus.
  *
  * The backend speaks to `org.freedesktop.Notifications` directly: SASL
- * EXTERNAL against `$DBUS_SESSION_BUS_ADDRESS`, `Hello`, an `AddMatch` for
- * `ActionInvoked`, then one `Notify` per item. The activation URL stays inside
- * this process: the notification carries the fixed action key `default`, and
- * the URL is looked up by notification id when the signal arrives. Tokens are
- * therefore never written to the bus or to a log line.
+ * EXTERNAL against `$DBUS_SESSION_BUS_ADDRESS`, `Hello`, and match rules for
+ * notification actions and notification service ownership. `Notify` and action
+ * signals are bound to the current unique service owner. The activation URL
+ * stays inside this process: the daemon sees only the fixed action key
+ * `default`, and the host resolves its notification id back to the URL.
  *
  * Bytes and socket access are split: the wire codec in `dbus-wire.ts` is pure,
  * and this file only drives a {@link DbusTransport} injected at construction.
@@ -84,10 +84,15 @@ const NOTIFICATIONS_PATH = '/org/freedesktop/Notifications'
 const NOTIFICATIONS_INTERFACE = 'org.freedesktop.Notifications'
 
 const ACTION_INVOKED_RULE =
-  "type='signal',sender='org.freedesktop.Notifications'," +
-  "interface='org.freedesktop.Notifications',member='ActionInvoked'"
+  `type='signal',sender='${NOTIFICATIONS_DESTINATION}',path='${NOTIFICATIONS_PATH}',` +
+  `interface='${NOTIFICATIONS_INTERFACE}',member='ActionInvoked'`
+const OWNER_CHANGED_RULE =
+  `type='signal',sender='${DBUS_DESTINATION}',path='${DBUS_PATH}',` +
+  `interface='${DBUS_INTERFACE}',member='NameOwnerChanged',arg0='${NOTIFICATIONS_DESTINATION}'`
+const NO_OWNER_ERROR = 'org.freedesktop.DBus.Error.NameHasNoOwner'
+const UNIQUE_BUS_NAME = /^:[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+$/
 
-/** Connect, SASL, Hello, and AddMatch share this budget. */
+/** SASL, Hello, match rules, and the owner snapshot share this budget. */
 const SETUP_TIMEOUT_MS = 2000
 
 /** Every method call waits at most this long for its reply. */
@@ -160,6 +165,7 @@ type FailureReason =
   | 'setup-timeout'
   | 'hello-rejected'
   | 'match-rejected'
+  | 'owner-rejected'
   | 'call-timeout'
   | 'bus-closed'
   | 'bus-busy'
@@ -182,6 +188,7 @@ class DbusCallError extends Error {
 }
 
 interface PendingCall {
+  readonly destination: string
   readonly resolve: (message: DbusMessage) => void
   readonly reject: (error: DbusCallError) => void
   readonly timer: ReturnType<typeof setTimeout>
@@ -224,10 +231,8 @@ type BackendState = 'idle' | 'connecting' | 'ready' | 'closed' | 'disposed'
 /**
  * Create the Linux D-Bus notification backend.
  *
- * The returned object is inert until `probe()` is called: construction reads
- * the address but never touches the bus. A failed probe leaves the backend
- * closed, and a later `probe()` is allowed to try again; `show()` never
- * reconnects, so a bus that keeps dropping cannot produce a reconnect storm.
+ * Construction reads the address without connecting. Probes and deliveries
+ * share in-flight bus setup, and reconnect only when called.
  */
 export function createLinuxDbusBackend(options: LinuxDbusBackendOptions = {}): NotificationBackend {
   return new LinuxDbusBackend(options)
@@ -246,6 +251,9 @@ class LinuxDbusBackend implements NotificationBackend {
   #state: BackendState = 'idle'
   #transport: DbusTransport | null = null
   #generation = 0
+  #notificationOwner: string | null = null
+  #notificationEpoch = 0
+  #ownerSetup: Promise<void> | null = null
   #serial = 1
   #inbound: Buffer = Buffer.alloc(0)
   #auth: AuthPhase | null = null
@@ -262,15 +270,16 @@ class LinuxDbusBackend implements NotificationBackend {
     if (this.#state === 'disposed' || this.#address === null) return false
     try {
       await this.#ensureReady()
-      const reply = await this.#call({
-        destination: NOTIFICATIONS_DESTINATION,
-        path: NOTIFICATIONS_PATH,
-        interface: NOTIFICATIONS_INTERFACE,
+      const { reply, epoch } = await this.#callNotifications({
         member: 'GetCapabilities',
         signature: '',
         body: [],
       })
-      return reply.kind === 'method-return'
+      return (
+        epoch === this.#notificationEpoch &&
+        reply.kind === 'method-return' &&
+        reply.signature === 'as'
+      )
     } catch {
       return false
     }
@@ -293,12 +302,8 @@ class LinuxDbusBackend implements NotificationBackend {
     }
     if (this.#state !== 'ready') return { ok: false, reason: 'bus-unavailable' }
 
-    let reply: DbusMessage
     try {
-      reply = await this.#call({
-        destination: NOTIFICATIONS_DESTINATION,
-        path: NOTIFICATIONS_PATH,
-        interface: NOTIFICATIONS_INTERFACE,
+      const { reply, epoch } = await this.#callNotifications({
         member: 'Notify',
         signature: 'susssasa{sv}i',
         body: [
@@ -312,24 +317,18 @@ class LinuxDbusBackend implements NotificationBackend {
           -1,
         ],
       })
+      if (epoch !== this.#notificationEpoch) return { ok: false, reason: 'stale-session' }
+      if (reply.kind !== 'method-return') return { ok: false, reason: 'notify-rejected' }
+      const notificationId = reply.body[0]
+      if (reply.signature !== 'u' || typeof notificationId !== 'number' || notificationId === 0) {
+        return { ok: false, reason: 'notify-invalid-reply' }
+      }
+      if (item.activationUrl === null) this.#activations.delete(notificationId)
+      else this.#rememberActivation(notificationId, item.activationUrl)
+      return { ok: true }
     } catch (error) {
       return { ok: false, reason: error instanceof DbusCallError ? error.reason : 'notify-failed' }
     }
-
-    if (reply.kind !== 'method-return') return { ok: false, reason: 'notify-rejected' }
-    const notificationId = reply.body[0]
-    if (
-      typeof notificationId !== 'number' ||
-      !Number.isInteger(notificationId) ||
-      notificationId < 0 ||
-      notificationId > 0xffffffff
-    ) {
-      return { ok: false, reason: 'notify-invalid-reply' }
-    }
-    if (item.activationUrl !== null) {
-      this.#rememberActivation(notificationId, item.activationUrl)
-    }
-    return { ok: true }
   }
 
   dispose(): Promise<void> {
@@ -337,9 +336,9 @@ class LinuxDbusBackend implements NotificationBackend {
     this.#state = 'disposed'
     this.#generation += 1
     this.#setup = null
+    this.#ownerSetup = null
     this.#inbound = Buffer.alloc(0)
-    this.#activations.clear()
-    this.#pendingActivations.clear()
+    this.#setNotificationOwner(null)
 
     const auth = this.#auth
     this.#auth = null
@@ -398,25 +397,19 @@ class LinuxDbusBackend implements NotificationBackend {
       await authDeferred.promise
       if (generation !== this.#generation) throw new DbusCallError('stale-session')
 
-      const hello = await this.#call({
-        destination: DBUS_DESTINATION,
-        path: DBUS_PATH,
-        interface: DBUS_INTERFACE,
-        member: 'Hello',
-        signature: '',
-        body: [],
-      })
-      if (hello.kind !== 'method-return') throw new DbusCallError('hello-rejected')
+      const hello = await this.#callBus('Hello', '', [])
+      if (
+        hello.kind !== 'method-return' ||
+        hello.signature !== 's' ||
+        !isUniqueBusName(hello.body[0])
+      ) {
+        throw new DbusCallError('hello-rejected')
+      }
 
-      const match = await this.#call({
-        destination: DBUS_DESTINATION,
-        path: DBUS_PATH,
-        interface: DBUS_INTERFACE,
-        member: 'AddMatch',
-        signature: 's',
-        body: [ACTION_INVOKED_RULE],
-      })
-      if (match.kind !== 'method-return') throw new DbusCallError('match-rejected')
+      // A snapshot without a live subscription can miss a subsequent handoff.
+      await this.#addMatch(OWNER_CHANGED_RULE)
+      await this.#addMatch(ACTION_INVOKED_RULE)
+      await this.#readNotificationOwner()
 
       if (generation !== this.#generation) throw new DbusCallError('stale-session')
       this.#state = 'ready'
@@ -427,6 +420,88 @@ class LinuxDbusBackend implements NotificationBackend {
     } finally {
       clearTimeout(timer)
     }
+  }
+
+  async #addMatch(rule: string): Promise<void> {
+    const reply = await this.#callBus('AddMatch', 's', [rule])
+    if (reply.kind !== 'method-return' || reply.signature !== '') {
+      throw new DbusCallError('match-rejected')
+    }
+  }
+
+  async #readNotificationOwner(): Promise<void> {
+    const generation = this.#generation
+    const epoch = this.#notificationEpoch
+    const reply = await this.#callBus('GetNameOwner', 's', [NOTIFICATIONS_DESTINATION])
+    if (this.#generation !== generation) throw new DbusCallError('stale-session')
+
+    let owner: string | null = null
+    if (
+      reply.kind === 'method-return' &&
+      reply.signature === 's' &&
+      isUniqueBusName(reply.body[0])
+    ) {
+      owner = reply.body[0]
+    } else if (reply.kind !== 'error' || reply.errorName !== NO_OWNER_ERROR) {
+      throw new DbusCallError('owner-rejected')
+    }
+    // A subscribed change may already have supplied a newer state by the time
+    // this await resumes, even if its signal followed the reply in one chunk.
+    if (this.#notificationEpoch === epoch) this.#setNotificationOwner(owner)
+  }
+
+  #ensureNotificationOwner(): Promise<void> {
+    if (this.#notificationOwner !== null) return Promise.resolve()
+    if (this.#ownerSetup !== null) return this.#ownerSetup
+    const setup = this.#startNotificationService().finally(() => {
+      if (this.#ownerSetup === setup) this.#ownerSetup = null
+    })
+    this.#ownerSetup = setup
+    return setup
+  }
+
+  async #startNotificationService(): Promise<void> {
+    const generation = this.#generation
+    // A call to a unique bus name cannot auto-activate the well-known service.
+    const reply = await this.#callBus('StartServiceByName', 'su', [NOTIFICATIONS_DESTINATION, 0])
+    if (this.#generation !== generation) throw new DbusCallError('stale-session')
+    if (this.#notificationOwner !== null) return
+    const result = reply.body[0]
+    if (
+      reply.kind !== 'method-return' ||
+      reply.signature !== 'u' ||
+      (result !== 1 && result !== 2)
+    ) {
+      throw new DbusCallError('bus-unavailable')
+    }
+    await this.#readNotificationOwner()
+  }
+
+  #callBus(member: string, signature: string, body: readonly WireValue[]): Promise<DbusMessage> {
+    return this.#call({
+      destination: DBUS_DESTINATION,
+      path: DBUS_PATH,
+      interface: DBUS_INTERFACE,
+      member,
+      signature,
+      body,
+    })
+  }
+
+  async #callNotifications(
+    spec: Pick<CallSpec, 'member' | 'signature' | 'body'>,
+  ): Promise<{ readonly reply: DbusMessage; readonly epoch: number }> {
+    await this.#ensureNotificationOwner()
+    const destination = this.#notificationOwner
+    if (destination === null) throw new DbusCallError('bus-unavailable')
+    const epoch = this.#notificationEpoch
+    const reply = await this.#call({
+      ...spec,
+      destination,
+      path: NOTIFICATIONS_PATH,
+      interface: NOTIFICATIONS_INTERFACE,
+    })
+    return { reply, epoch }
   }
 
   #openTransport(address: UnixBusAddress): Promise<DbusTransport> {
@@ -589,7 +664,7 @@ class LinuxDbusBackend implements NotificationBackend {
         this.#pending.delete(serial)
         reject(new DbusCallError('call-timeout'))
       }, CALL_TIMEOUT_MS)
-      this.#pending.set(serial, { resolve, reject, timer })
+      this.#pending.set(serial, { destination: spec.destination, resolve, reject, timer })
       try {
         transport.write(frame)
       } catch {
@@ -612,18 +687,53 @@ class LinuxDbusBackend implements NotificationBackend {
       if (replySerial === null) return
       const pending = this.#pending.get(replySerial)
       if (pending === undefined) return
+      // Routing failures originate at the bus rather than the addressed peer.
+      const busError = message.kind === 'error' && message.sender === DBUS_DESTINATION
+      if (message.sender !== pending.destination && !busError) return
       this.#pending.delete(replySerial)
       clearTimeout(pending.timer)
       pending.resolve(message)
       return
     }
-    if (message.kind === 'signal') this.#handleSignal(message)
+    if (message.kind !== 'signal') return
+    if (message.interface === DBUS_INTERFACE) this.#handleOwnerChanged(message)
+    else this.#handleAction(message)
   }
 
-  #handleSignal(message: DbusMessage): void {
-    if (message.interface !== NOTIFICATIONS_INTERFACE) return
-    if (message.member !== 'ActionInvoked') return
-    if (message.signature !== 'us') return
+  #handleOwnerChanged(message: DbusMessage): void {
+    if (
+      message.sender !== DBUS_DESTINATION ||
+      message.path !== DBUS_PATH ||
+      message.member !== 'NameOwnerChanged' ||
+      message.signature !== 'sss' ||
+      message.body[0] !== NOTIFICATIONS_DESTINATION
+    ) {
+      return
+    }
+    const previous = message.body[1]
+    const next = message.body[2]
+    if (previous === next || (previous !== '' && !isUniqueBusName(previous))) return
+    if (next === '' || isUniqueBusName(next)) this.#setNotificationOwner(next === '' ? null : next)
+  }
+
+  #setNotificationOwner(owner: string | null): void {
+    this.#notificationOwner = owner
+    this.#notificationEpoch += 1
+    this.#activations.clear()
+    this.#pendingActivations.clear()
+  }
+
+  #handleAction(message: DbusMessage): void {
+    if (
+      this.#notificationOwner === null ||
+      message.sender !== this.#notificationOwner ||
+      message.path !== NOTIFICATIONS_PATH ||
+      message.interface !== NOTIFICATIONS_INTERFACE ||
+      message.member !== 'ActionInvoked' ||
+      message.signature !== 'us'
+    ) {
+      return
+    }
     const notificationId = message.body[0]
     const action = message.body[1]
     if (
@@ -641,13 +751,11 @@ class LinuxDbusBackend implements NotificationBackend {
     // click.
     if (activationUrl === undefined) return
     if (this.#pendingActivations.has(notificationId)) return
-    const generation = this.#generation
+    const epoch = this.#notificationEpoch
 
     const forget = (): void => {
-      // The transport may have been replaced while the callback was in flight.
-      // Notification ids are scoped to one connection, so an old result must
-      // never delete a mapping installed by the new one.
-      if (this.#generation !== generation) return
+      // The same id can belong to another daemon after an owner handoff.
+      if (this.#notificationEpoch !== epoch) return
       if (this.#activations.get(notificationId) === activationUrl) {
         this.#activations.delete(notificationId)
       }
@@ -656,36 +764,31 @@ class LinuxDbusBackend implements NotificationBackend {
       if (value === true) return
       forget()
     }
+    const release = (): void => {
+      if (this.#notificationEpoch === epoch) this.#pendingActivations.delete(notificationId)
+    }
+    this.#pendingActivations.add(notificationId)
     try {
       const result = this.#onActivate(activationUrl)
       if (result === undefined || typeof result === 'boolean') {
         keep(result)
+        release()
         return
       }
-      // A retryable activation is asynchronous (the host token journal and
-      // the click executor are async). Keep the mapping pending until the
-      // result says whether another click should be able to try again.
-      this.#pendingActivations.add(notificationId)
       void result
         .then((retryable) => {
           keep(retryable)
         })
         .catch(() => {
-          if (this.#generation !== generation) return
-          // The callback contract catches its own errors. If an injected
-          // handler still rejects, retaining the mapping is safer than losing
-          // a possibly retryable notification; a later attempt will still be
-          // subject to the token journal.
+          if (this.#notificationEpoch !== epoch) return
+          // The token journal gates retry after an unexpected callback error.
           this.#onError('activation-handler-failed')
         })
-        .finally(() => {
-          if (this.#generation === generation) {
-            this.#pendingActivations.delete(notificationId)
-          }
-        })
+        .finally(release)
     } catch {
+      release()
       forget()
-      if (this.#generation === generation) this.#onError('activation-handler-failed')
+      if (this.#notificationEpoch === epoch) this.#onError('activation-handler-failed')
     }
   }
 
@@ -707,12 +810,9 @@ class LinuxDbusBackend implements NotificationBackend {
     if (this.#state === 'closed' || this.#state === 'disposed') return
     this.#generation += 1
     this.#state = 'closed'
+    this.#ownerSetup = null
     this.#inbound = Buffer.alloc(0)
-    // Notification ids are scoped to the running notification server. A new
-    // connection may reach a different server that reuses small ids, so an
-    // activation recorded before the failure must not follow the new session.
-    this.#activations.clear()
-    this.#pendingActivations.clear()
+    this.#setNotificationOwner(null)
 
     const auth = this.#auth
     this.#auth = null
@@ -741,6 +841,10 @@ class LinuxDbusBackend implements NotificationBackend {
     }
     this.#pending.clear()
   }
+}
+
+function isUniqueBusName(value: WireValue | undefined): value is string {
+  return typeof value === 'string' && value.length <= 255 && UNIQUE_BUS_NAME.test(value)
 }
 
 function dbusText(value: string): string {
