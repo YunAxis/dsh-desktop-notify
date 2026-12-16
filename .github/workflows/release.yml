@@ -6,16 +6,16 @@ on:
       - 'v[0-9]*'
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   verify-windows:
     runs-on: windows-latest
     timeout-minutes: 25
-    permissions:
-      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
@@ -23,50 +23,141 @@ jobs:
       - run: npm ci
       - run: npm run verify
 
-  release:
-    needs: verify-windows
+  build-package:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    outputs:
+      artifact-id: ${{ steps.artifact.outputs.artifact-id }}
+      sha256: ${{ steps.pack.outputs.sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           cache: npm
+      - name: Validate the release tag
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          node -e '
+            const { version } = require("./package.json")
+            const tag = process.env.TAG
+            if (typeof version !== "string" || !/^v[0-9][0-9A-Za-z.+-]*$/.test(tag) ||
+                tag !== `v${version}`) {
+              console.error("Release tag must match v<version> in package.json")
+              process.exit(1)
+            }
+          '
       - run: npm ci
       - run: npm run verify
       - run: npm run audit
-      - name: Create the tag's release
+      - name: Pack and validate the built plugin
+        id: pack
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          pack_dir="$RUNNER_TEMP/ddn-pack"
+          mkdir "$pack_dir"
+          # `verify` already built `lib/`; pack must not rerun `prepare`.
+          npm pack --ignore-scripts --pack-destination "$pack_dir"
+          shopt -s nullglob
+          packages=("$pack_dir"/*.tgz)
+          if (( ${#packages[@]} != 1 )); then
+            echo 'Expected exactly one npm tarball' >&2
+            exit 1
+          fi
+          asset=${packages[0]}
+          entries=$(tar -tzf "$asset")
+          for required in \
+            package/package.json \
+            package/lib/index.js \
+            package/lib/index.d.ts \
+            package/lib/client.js \
+            package/lib/sw.js \
+            package/lib/host/routes/raise.js \
+            package/lib/host/native/linux-notify.js \
+            package/lib/host/native/win32-toast.js \
+            package/cordis.patch.yml \
+            package/assets/raise-window.ps1 \
+            package/assets/notify-click.ps1 \
+            package/assets/deepseek-whale.png \
+            package/locale/en.json \
+            package/locale/zh.json \
+            package/COPYRIGHT \
+            package/LICENSE; do
+            if ! grep -Fxq -- "$required" <<< "$entries"; then
+              printf 'Missing required package file: %s\n' "$required" >&2
+              exit 1
+            fi
+          done
+          tar -xOzf "$asset" package/package.json | node -e '
+            const { version } = JSON.parse(require("node:fs").readFileSync(0, "utf8"))
+            if (typeof version !== "string" || process.env.TAG !== `v${version}`) {
+              console.error("Packaged version does not match the release tag")
+              process.exit(1)
+            }
+          '
+          cp "$asset" "$pack_dir/plugin.tgz"
+          digest=$(sha256sum "$pack_dir/plugin.tgz")
+          printf 'sha256=%s\n' "${digest%% *}" >> "$GITHUB_OUTPUT"
+      - name: Upload the verified package
+        id: artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: verified-plugin-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ddn-pack/plugin.tgz
+          if-no-files-found: error
+          compression-level: 0
+
+  release:
+    needs: [verify-windows, build-package]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Require a verified artifact ID
+        shell: bash
+        env:
+          ARTIFACT_ID: ${{ needs.build-package.outputs.artifact-id }}
+        run: |
+          # An empty ID would make the download action select all artifacts.
+          [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]
+      - name: Download the verified package
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build-package.outputs.artifact-id }}
+          path: release-assets
+          digest-mismatch: error
+      - name: Verify and name the release assets
+        shell: bash
+        working-directory: release-assets
+        env:
+          TAG: ${{ github.ref_name }}
+          EXPECTED_SHA256: ${{ needs.build-package.outputs.sha256 }}
+        run: |
+          [[ "$EXPECTED_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          printf '%s  plugin.tgz\n' "$EXPECTED_SHA256" | sha256sum --check --strict
+          versioned="dsh-desktop-notify-${TAG#v}.tgz"
+          cp plugin.tgz "$versioned"
+          # The latest-release download URL resolves a literal asset name.
+          cp "$versioned" dsh-desktop-notify.tgz
+          cmp "$versioned" dsh-desktop-notify.tgz
+      - name: Update the tag's release
+        shell: bash
+        working-directory: release-assets
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
         run: |
           if ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" --draft --title "DDN $TAG" --generate-notes
+            gh release create "$TAG" --verify-tag --draft --title "DDN $TAG" --generate-notes
           fi
-      - name: Pack the built plugin
-        env:
-          TAG: ${{ github.ref_name }}
-        run: |
-          # `verify` already built `lib/`; `--ignore-scripts` keeps `npm pack`
-          # from re-running `prepare` and rebuilding what was just verified.
-          npm pack --ignore-scripts
-          asset=$(ls -1t ./*.tgz | head -n 1)
-          tar -tzf "$asset" | grep -qx 'package/lib/index.js'
-          tar -tzf "$asset" | grep -qx 'package/lib/client.js'
-          tar -tzf "$asset" | grep -qx 'package/lib/host/routes/raise.js'
-          tar -tzf "$asset" | grep -qx 'package/assets/raise-window.ps1'
-          mv "$asset" "dsh-desktop-notify-${TAG#v}.tgz"
-          # `releases/latest/download/<file>` resolves the literal file name in
-          # the latest release, so a version in the name would 404 on the next
-          # release. Ship a fixed-name copy next to the versioned asset.
-          cp "dsh-desktop-notify-${TAG#v}.tgz" "dsh-desktop-notify.tgz"
-          cmp "dsh-desktop-notify-${TAG#v}.tgz" "dsh-desktop-notify.tgz"
-      - name: Attach the built plugin to the release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
-        run: |
           gh release upload "$TAG" \
             "dsh-desktop-notify-${TAG#v}.tgz" \
             "dsh-desktop-notify.tgz" \
