@@ -139,9 +139,16 @@ export function normalizeText(value: string): string {
  */
 export function truncateCodePoints(value: string, max: number): string {
   if (max < 1) return ''
-  const points = Array.from(value)
-  if (points.length <= max) return value
-  return `${points.slice(0, max - 1).join('')}…`
+  if (value.length <= max) return value
+  const points: string[] = []
+  for (const point of value) {
+    if (points.length >= max) {
+      points[max - 1] = '…'
+      return points.join('')
+    }
+    points.push(point)
+  }
+  return value
 }
 
 /**

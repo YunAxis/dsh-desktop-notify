@@ -633,22 +633,36 @@ export function intentFromSubagentEnd(
   }
 }
 
-/** Text of the last assistant message, bounded before it enters the map. */
+const EXCERPT_POINTS = 600
+const EXCERPT_BLOCKS = 128
+
+/** At most two UTF-16 code units are needed per requested Unicode code point. */
+function excerptPoints(text: string, limit: number): string[] {
+  return Array.from(text.slice(0, 2 * limit)).slice(0, limit)
+}
+
+/** Keep the notification preview without joining or traversing the full response. */
 function assistantText(event: Record<string, unknown>): string | null {
   const data = isRecord(event.data) ? event.data : {}
   const message = isRecord(data.message) ? data.message : null
   const content = message?.content
-  if (typeof content === 'string') {
-    return Array.from(content).slice(0, 600).join('')
-  }
+  if (typeof content === 'string') return excerptPoints(content, EXCERPT_POINTS).join('')
   if (!Array.isArray(content)) return null
+  let remaining = EXCERPT_POINTS
   const parts: string[] = []
-  for (const block of content) {
+  for (let index = 0; index < Math.min(content.length, EXCERPT_BLOCKS) && remaining > 0; index++) {
+    const block: unknown = content[index]
     if (!isRecord(block) || block.type !== 'text' || typeof block.text !== 'string') continue
-    parts.push(block.text)
+    const leading = parts.length === 0
+    if (!leading) remaining = Math.max(0, remaining - 2)
+    const text = leading ? block.text.slice(0, 2 * EXCERPT_POINTS).trimStart() : block.text
+    const points = excerptPoints(text, remaining)
+    if (leading && points.length === 0) continue
+    remaining -= points.length
+    parts.push(points.join(''))
   }
-  const text = parts.join('\n\n').trim()
-  return text.length === 0 ? null : Array.from(text).slice(0, 600).join('')
+  const result = parts.join('\n\n').trim()
+  return result.length === 0 ? null : result
 }
 
 /** The first paragraph of a turn's ending output. */

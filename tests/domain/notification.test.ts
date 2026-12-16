@@ -143,6 +143,8 @@ describe('text helpers', () => {
   it('truncateCodePoints appends one ellipsis when cutting', () => {
     expect(truncateCodePoints('abcdef', 3)).toBe('ab…')
     expect(truncateCodePoints('abc', 3)).toBe('abc')
+    expect(truncateCodePoints('🐋🐋', 2)).toBe('🐋🐋')
+    expect(truncateCodePoints('🐋🐋x', 2)).toBe('🐋…')
     expect(truncateCodePoints('abcdef', 0)).toBe('')
   })
 })

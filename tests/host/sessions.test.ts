@@ -375,6 +375,37 @@ describe('persistent terminals', () => {
 })
 
 describe('startSessions', () => {
+  it('keeps the Unicode preview and does not inspect later output blocks', () => {
+    const listeners: SessionListener[] = []
+    const ctx: SessionSource = {
+      on: (_event: string, listener: SourceListener) => {
+        listeners.push(listener as SessionListener)
+        return () => undefined
+      },
+      effect: (execute) => {
+        execute()
+        return () => undefined
+      },
+    }
+    const notify = vi.fn<Notifier['notify']>(async () => ({ lane: 'silent', delivered: false }))
+    startSessions(ctx, { notify } as unknown as Notifier, logger)
+    const tail = {
+      get type(): string {
+        throw new Error('unneeded block')
+      },
+    }
+    listeners[0]?.(session, {
+      type: 'assistant/message',
+      data: {
+        message: { content: [{ type: 'text', text: `摘要：${'🐋'.repeat(20_000)}` }, tail] },
+      },
+    })
+    listeners[0]?.(session, event('turn/end', { reason: 'completed' }))
+    const body = notify.mock.calls[0]?.[0].body ?? ''
+    expect(body).toContain('摘要：🐋')
+    expect(body).toMatch(/🐋…$/u)
+  })
+
   it('subscribes once and forwards notifying events to the notifier', async () => {
     const listeners: SessionListener[] = []
     const options: unknown[] = []
