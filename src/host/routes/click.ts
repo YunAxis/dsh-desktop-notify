@@ -7,9 +7,8 @@
  * The OS opens this URL in a browser tab, so the tab exists before this handler
  * runs and no script can close it. With an attached page the click is also
  * delivered as a navigate command — the existing tab switches without losing
- * its state — and this tab is then redirected to the authenticated deep link,
- * so it lands in DSH instead of parking on a dead end. Without an attached page
- * the same redirect is the only navigation.
+ * its state. The system-opened tab receives a regular DSH deep link; the
+ * notification's capability must not also authenticate the tab.
  */
 
 import type { ServerResponse } from 'node:http'
@@ -17,7 +16,7 @@ import { planActivation } from '../../domain/activation.ts'
 import type { AckResult, Runtime } from '../../shared/contract.ts'
 import { type ClickId, makeClickId } from '../../shared/ids.ts'
 import type { WebRouteLike } from '../dsh.ts'
-import type { EntryUrlCapture } from '../entry-url.ts'
+import type { DeepLink } from '../entry-url.ts'
 import type { ClickRecord } from '../ledger.ts'
 import type { PageRegistry } from '../page-registry.ts'
 import type { RateLimiter } from '../rate-limit.ts'
@@ -31,7 +30,7 @@ export interface ClickRouteDeps {
   readonly token: TokenService
   readonly registry: PageRegistry
   readonly hub: SseHub
-  readonly entry: EntryUrlCapture
+  readonly deepLink: DeepLink
   readonly limiter: RateLimiter
   readonly runtime: () => Runtime
   readonly now: () => number
@@ -77,11 +76,7 @@ export function createClickHandler(deps: ClickRouteDeps): WebRouteLike['handler'
       sendProblem(res, 'token-invalid', '缺少通知令牌。', '/dnotify/click')
       return
     }
-    const verified = deps.token.verify(raw)
-    if (!verified.ok) {
-      rejectToken(res, verified, '/dnotify/click')
-      return
-    }
+    // Invalid tokens share the same admission budget and are verified at most once.
     const decision = deps.limiter.take(remoteKey(req), deps.now())
     if (!decision.allowed) {
       rejectRateLimited(res, decision, '/dnotify/click')
@@ -122,76 +117,36 @@ export function createClickHandler(deps: ClickRouteDeps): WebRouteLike['handler'
         atMs: deps.now(),
       })
     }
-    const deepLink = (): string | null => {
-      try {
-        return canonicalRedirect(deps.entry.deepLink(target))
-      } catch {
-        return null
-      }
-    }
-    /** A navigate command reaches a page that already holds a session. */
-    const pageLink = (): string | null => {
-      try {
-        return canonicalRedirect(deps.entry.pageDeepLink(target))
-      } catch {
-        return null
-      }
-    }
     const plan = planActivation(target, deps.registry.deliveryPages())
-    switch (plan.kind) {
-      case 'ignore':
-        release()
-        sendEmpty(res, 204)
-        return
-      case 'open-url': {
-        const link = target.kind === 'url' ? canonicalRedirect(target.url) : deepLink()
-        if (link === null) {
-          release()
-          record('open-failed')
-          sendProblem(res, 'internal', '打开目标失败，详情见宿主日志。', '/dnotify/click')
-          return
-        }
-        record('navigated')
-        redirect(res, link)
-        return
-      }
-      case 'open-deep-link': {
-        const link = deepLink()
-        if (link === null) {
-          release()
-          record('open-failed')
-          sendProblem(res, 'internal', '打开目标失败，详情见宿主日志。', '/dnotify/click')
-          return
-        }
-        record('navigated')
-        redirect(res, link)
-        return
-      }
-      case 'deliver': {
-        const link = deepLink()
-        const navigationLink = pageLink()
-        if (link === null || navigationLink === null) {
-          release()
-          record('open-failed')
-          sendProblem(res, 'internal', '打开目标失败，详情见宿主日志。', '/dnotify/click')
-          return
-        }
-        const delivered = deps.hub.sendNavigate(plan.pageId, {
-          clickId,
-          target,
-          deepLink: navigationLink,
-          atMs: deps.now(),
-        })
-        if (!delivered) {
-          // The page vanished, or its queue refused the frame. This tab is
-          // still about to navigate to the deep link, so the click has a
-          // user-visible effect and the single-use reservation stays spent.
-          record('not-ready', plan.pageId)
-        } else {
-          record('navigated', plan.pageId)
-        }
-        redirect(res, link)
-      }
+    if (plan.kind === 'ignore') {
+      release()
+      sendEmpty(res, 204)
+      return
     }
+    let link: string | null = null
+    try {
+      link = plan.kind === 'open-url' ? canonicalRedirect(plan.url) : deps.deepLink(target)
+    } catch {
+      // Treat an unresolvable origin as a failure before any side effects.
+    }
+    if (link === null) {
+      release()
+      record('open-failed')
+      sendProblem(res, 'internal', '打开目标失败，详情见宿主日志。', '/dnotify/click')
+      return
+    }
+    if (plan.kind === 'deliver') {
+      const delivered = deps.hub.sendNavigate(plan.pageId, {
+        clickId,
+        target,
+        deepLink: link,
+        atMs: deps.now(),
+      })
+      // Even if the page vanished, the tab still navigates and the token stays spent.
+      record(delivered ? 'navigated' : 'not-ready', plan.pageId)
+    } else {
+      record('navigated')
+    }
+    redirect(res, link)
   }
 }

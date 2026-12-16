@@ -4,7 +4,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { createActivator } from '../../src/host/activator.ts'
 import type { LoggerLike } from '../../src/host/dsh.ts'
-import { EntryUrlCapture } from '../../src/host/entry-url.ts'
+import { buildDeepLink } from '../../src/host/entry-url.ts'
 import type { Launcher } from '../../src/host/launcher.ts'
 import { PageRegistry } from '../../src/host/page-registry.ts'
 import type { SseHub } from '../../src/host/sse-channel.ts'
@@ -35,11 +35,10 @@ function setup(runtime: Runtime = 'web') {
   const launcher = { open: vi.fn(async () => ({ ok: true as const })) } as unknown as Launcher & {
     open: ReturnType<typeof vi.fn>
   }
-  const entry = new EntryUrlCapture(() => ORIGIN)
   const activator = createActivator({
     registry,
     hub,
-    entry,
+    deepLink: (target) => buildDeepLink(ORIGIN, target),
     launcher,
     now: () => NOW,
     log: logger,
@@ -87,7 +86,7 @@ describe('createActivator', () => {
     expect(test.launcher.open).not.toHaveBeenCalled()
   })
 
-  it('opens the authenticated deep link when no page is attached', async () => {
+  it('opens a credential-free deep link when no page is attached', async () => {
     const test = setup()
     const outcome = await test.activator.activate(session, entry)
     expect(outcome.kind).toBe('opened')

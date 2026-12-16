@@ -5,8 +5,7 @@
  * Shared admission steps for the two OS-facing entrances.
  *
  * Both `/click` and `/activate` are anonymous at the framework layer, so the
- * handler proves the capability token, then applies the per-address rate
- * limit. The token is never echoed in a problem body or a log field.
+ * handler applies a per-address limit before verifying and reserving a capability. The token is never echoed in a problem body or a log field.
  */
 
 import type { IncomingMessage, ServerResponse } from 'node:http'

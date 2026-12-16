@@ -59,22 +59,11 @@ export interface LoggerLike {
   error(fields: Record<string, unknown>, message: string): void
 }
 
-/** One application entry URL published by the web app. */
-export interface EntryUrl {
-  readonly label: string
-  readonly url: string
-  readonly open: boolean
-}
-
 /** The host context surface this plugin needs. */
 export interface HostContext {
   readonly webServer: WebServerLike
   readonly logger: LoggerLike
   effect(execute: () => unknown, label?: string): () => void
-  on(
-    event: 'webserver/entry-url',
-    listener: (baseUrl: string, entries: EntryUrl[]) => void,
-  ): () => void
   on(event: 'session/event', listener: (session: unknown, event: unknown) => void): () => void
   on(event: 'subagent/end', listener: (info: unknown) => void): () => void
   /** Human question waterfall; a listener must return the next answerer's result. */
@@ -83,23 +72,8 @@ export interface HostContext {
     listener: (request: unknown, next: () => Promise<unknown>) => unknown,
     options?: boolean | { readonly prepend?: boolean; readonly global?: boolean },
   ): () => void
-  on(
-    event: 'webserver/request',
-    listener: (
-      req: IncomingMessage,
-      res: ServerResponse,
-      next: () => Promise<void>,
-    ) => Promise<void> | void,
-  ): () => void
   /** Register a Cordis service; the returned disposer withdraws it. */
   provide?(name: string, value: unknown): (() => void) | undefined
-  /**
-   * Emit a collection event on the web server's scope. The web app uses the
-   * same event to collect entry URLs, so a plugin that activated after the
-   * startup announcement can ask for a current credential instead of holding a
-   * stale one or falling back to an unauthenticated origin.
-   */
-  emit?(event: 'webserver/entry-url', baseUrl: string, entries: EntryUrl[]): void
   get(name: string): unknown
 }
 
@@ -160,25 +134,12 @@ export function asHostContext(value: unknown): HostContext {
             service,
           )
       : undefined
-  const emit =
-    typeof value.emit === 'function'
-      ? (event: 'webserver/entry-url', baseUrl: string, entries: EntryUrl[]): void => {
-          ;(value.emit as (subject: unknown, event: string, ...args: unknown[]) => void).call(
-            value,
-            webServer,
-            event,
-            baseUrl,
-            entries,
-          )
-        }
-      : undefined
   return {
     webServer: webServer as unknown as WebServerLike,
     logger: loggerOf(value.logger),
     effect: (value.effect as HostContext['effect']).bind(value),
     on: (value.on as HostContext['on']).bind(value),
     ...(provide === undefined ? {} : { provide }),
-    ...(emit === undefined ? {} : { emit }),
     get: (value.get as HostContext['get']).bind(value),
   }
 }

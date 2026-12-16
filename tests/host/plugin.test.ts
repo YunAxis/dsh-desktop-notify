@@ -197,6 +197,7 @@ describe('plugin load', () => {
     const test = harness(dir, { dshVersion: '0.2.2-rc.1' })
     await expect(apply(test.ctx, {})).rejects.toThrow(/self-check failed: dsh-version/)
     expect(test.provided.has('desktopNotify')).toBe(false)
+    expect(test.routes).toHaveLength(0)
     test.disposeAll()
   })
 

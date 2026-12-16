@@ -4,7 +4,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { type Activator, createActivator } from '../../src/host/activator.ts'
 import type { LoggerLike } from '../../src/host/dsh.ts'
-import { EntryUrlCapture } from '../../src/host/entry-url.ts'
+import { buildDeepLink, type DeepLink } from '../../src/host/entry-url.ts'
 import type { Launcher } from '../../src/host/launcher.ts'
 import type { ClickRecord } from '../../src/host/ledger.ts'
 import { PageRegistry } from '../../src/host/page-registry.ts'
@@ -19,6 +19,7 @@ import { FakeResponse, fakeRequest } from './fake-http.ts'
 
 const NOW = 1_767_225_600_000
 const ORIGIN = 'http://127.0.0.1:3080'
+const deepLink: DeepLink = (target) => buildDeepLink(ORIGIN, target)
 const SECRET = new Uint8Array(32).fill(3)
 const pageId = makePageId(() => 0xcd / 256)
 
@@ -46,20 +47,19 @@ function clickSetup(runtime: Runtime = 'web') {
   const token = tokenService()
   const registry = new PageRegistry({ now: () => NOW })
   const hub = { sendNavigate: vi.fn(() => true) } as unknown as SseHub
-  const entry = new EntryUrlCapture(() => ORIGIN)
   const clicks: ClickRecord[] = []
   const handler = createClickHandler({
     token,
     registry,
     hub,
-    entry,
+    deepLink,
     limiter: createRateLimiter({ windowMs: 60_000, limit: 2 }),
     runtime: () => runtime,
     now: () => NOW,
     makeClickId: () => 'c_0123456789abcdef' as ClickId,
     recordClick: (row) => clicks.push(row),
   })
-  return { token, registry, hub, entry, handler, clicks }
+  return { token, registry, hub, handler, clicks }
 }
 
 describe('createClickHandler', () => {
@@ -110,11 +110,8 @@ describe('createClickHandler', () => {
     ])
   })
 
-  it('sends a token-free navigate command to the attached page', async () => {
+  it('shares the same credential-free link with both tabs', async () => {
     const test = clickSetup()
-    test.entry.capture(`${ORIGIN}/`, [
-      { label: 'dsh web', url: `${ORIGIN}/?token=secret`, open: true },
-    ])
     test.registry.attach(pageId)
     test.registry.report(pageId, {
       seq: 1,
@@ -127,9 +124,11 @@ describe('createClickHandler', () => {
     const raw = test.token.issue({ kind: 'session', sessionId: 'session-a' })
     const response = new FakeResponse()
     await test.handler(fakeRequest({ url: `/dnotify/click?t=${raw}` }), response.asResponse())
+    const location = response.headers.get('location')
+    expect(location).toBe(`${ORIGIN}/#dsh-notify=session%3Asession-a`)
     expect(test.hub.sendNavigate).toHaveBeenCalledWith(
       pageId,
-      expect.objectContaining({ deepLink: `${ORIGIN}/#dsh-notify=session%3Asession-a` }),
+      expect.objectContaining({ deepLink: location }),
     )
   })
 
@@ -161,6 +160,19 @@ describe('createClickHandler', () => {
     )
     expect(desktopResponse.statusCode).toBe(410)
     expect(desktopResponse.body).toContain('/desktop-unsupported')
+  })
+
+  it('bounds admission work for invalid capabilities too', async () => {
+    const test = clickSetup()
+    for (const expected of [403, 403, 429]) {
+      const response = new FakeResponse()
+      await test.handler(
+        fakeRequest({ url: '/dnotify/click?t=placeholder' }),
+        response.asResponse(),
+      )
+      expect(response.statusCode).toBe(expected)
+    }
+    expect(test.hub.sendNavigate).not.toHaveBeenCalled()
   })
 
   it('rate limits repeated entrances', async () => {
@@ -233,11 +245,10 @@ function activateSetup(runtime: Runtime = 'web') {
   const registry = new PageRegistry({ now: () => NOW })
   const hub = { sendNavigate: vi.fn(() => true) } as unknown as SseHub
   const launcher = { open: vi.fn(async () => ({ ok: true as const })) } as unknown as Launcher
-  const entry = new EntryUrlCapture(() => ORIGIN)
   const activator = createActivator({
     registry,
     hub,
-    entry,
+    deepLink,
     launcher,
     now: () => NOW,
     log: logger,

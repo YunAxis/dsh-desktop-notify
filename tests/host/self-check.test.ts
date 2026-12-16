@@ -13,7 +13,7 @@ const good: SelfCheckInput = {
   swAsset: true,
   nativeBackend: 'win32-toast',
   nativeAvailable: true,
-  entryUrl: true,
+  entryReady: true,
 }
 
 describe('buildSelfCheck', () => {
@@ -43,7 +43,7 @@ describe('buildSelfCheck', () => {
       dshVersion: 'unknown',
       nativeBackend: 'none',
       nativeAvailable: false,
-      entryUrl: false,
+      entryReady: false,
     })
     expect(result.ok).toBe(true)
     expect(result.checks.find((check) => check.name === 'native')?.ok).toBe(false)

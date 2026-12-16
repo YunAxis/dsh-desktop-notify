@@ -362,8 +362,11 @@ export interface StatusSnapshot {
   /** Frames the SSE hub refused because one page stopped reading. */
   readonly sseDropped: number
   readonly selfCheck: SelfCheckSnapshot
+  /** @deprecated Notifications do not store authenticated entry URLs; always false. */
   readonly entryUrl: boolean
   readonly recentClicks: readonly RecentClick[]
+  /** Diagnostic rows lost without affecting click activation. */
+  readonly ledgerDropped?: number
 }
 
 /** Failure codes with their fixed HTTP status and title. */

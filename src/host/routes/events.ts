@@ -28,7 +28,7 @@ export function createEventsHandler(
   hub: SseHub,
   options: EventsRouteOptions = {},
 ): WebRouteLike['handler'] {
-  return (req, res) => {
+  return (req, res, peer) => {
     const url = requestUrl(req)
     const pageId = parsePageId(url.searchParams.get('pageId') ?? '')
     if (pageId === null) {
@@ -44,9 +44,18 @@ export function createEventsHandler(
       sendProblem(res, 'server-busy', '页面数量已达上限，请关闭闲置标签后重试。', '/dnotify/events')
       return
     }
+    // The default browser Peer is shared; a derived signal avoids adding one
+    // listener per tab directly to it. Revocation must stop existing streams too.
+    const signal = peer?.signal === undefined ? undefined : AbortSignal.any([peer.signal])
+    const revoke = (): void => {
+      res.destroy()
+    }
+    signal?.addEventListener('abort', revoke, { once: true })
+    if (signal?.aborted === true) revoke()
     hub.open(pageId, res, () => {
+      signal?.removeEventListener('abort', revoke)
       registry.detach(pageId)
     })
-    options.onAttached?.()
+    if (!res.destroyed && !res.writableEnded) options.onAttached?.()
   }
 }

@@ -25,7 +25,7 @@ export interface SelfCheckInput {
   readonly nativeAvailable: boolean
   /** The platform setting observed by the probe, when the backend read one. */
   readonly nativeSetting?: string | null
-  readonly entryUrl: boolean
+  readonly entryReady: boolean
 }
 
 const CRITICAL = new Set(['version', 'token-key', 'routes', 'service-worker'])
@@ -69,8 +69,8 @@ export function buildSelfCheck(input: SelfCheckInput): SelfCheckSnapshot {
     },
     {
       name: 'entry-url',
-      ok: input.entryUrl,
-      ...(input.entryUrl ? {} : { detail: 'not-captured' }),
+      ok: input.entryReady,
+      ...(input.entryReady ? {} : { detail: 'origin-unavailable' }),
     },
   ]
   const knownUnsupported =

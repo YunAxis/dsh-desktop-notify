@@ -49,7 +49,7 @@ export function createPageReportHandler(deps: PageReportDeps): WebRouteLike['han
     }
     const parsed = parsePageReport(json.value)
     if (!parsed.ok) {
-      deps.logger.debug({ route: 'pages-report', issue: parsed.message }, 'report.invalid')
+      deps.logger.debug({ route: 'pages-report', reason: 'schema-invalid' }, 'report.invalid')
       sendProblem(res, 'body-invalid', '请求体不符合 pages/report 契约。', '/dnotify/pages/report')
       return
     }

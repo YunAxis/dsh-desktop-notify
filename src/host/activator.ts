@@ -15,7 +15,7 @@ import { type ClickId, makeClickId } from '../shared/ids.ts'
 import type { ClickTarget } from '../shared/target.ts'
 import { DESKTOP_OPEN_URL } from './desktop.ts'
 import type { LoggerLike } from './dsh.ts'
-import type { EntryUrlCapture } from './entry-url.ts'
+import type { DeepLink } from './entry-url.ts'
 import type { Launcher } from './launcher.ts'
 import type { PageRegistry } from './page-registry.ts'
 import type { SseHub } from './sse-channel.ts'
@@ -48,7 +48,7 @@ export type ActivationOutcome =
 export interface ActivatorDeps {
   readonly registry: PageRegistry
   readonly hub: SseHub
-  readonly entry: EntryUrlCapture
+  readonly deepLink: DeepLink
   readonly launcher: Launcher
   readonly now: () => number
   readonly log: LoggerLike
@@ -81,38 +81,29 @@ export function createActivator(deps: ActivatorDeps): Activator {
         : { kind: 'failed', clickId, reason: 'open-failed', effective: false }
     }
 
+    const desktop = deps.runtime() === 'desktop'
+    if (decision.kind === 'open-deep-link' && desktop) {
+      const raised = await deps.launcher.open(DESKTOP_OPEN_URL)
+      return raised.ok
+        ? { kind: 'focused', clickId }
+        : { kind: 'failed', clickId, reason: 'open-failed', effective: false }
+    }
+
+    // A malformed origin must fail before opening or raising any window.
+    let link: string
+    try {
+      link = deps.deepLink(target)
+    } catch {
+      return { kind: 'failed', clickId, reason: 'open-failed', effective: false }
+    }
     if (decision.kind === 'open-deep-link') {
-      if (deps.runtime() === 'desktop') {
-        const raised = await deps.launcher.open(DESKTOP_OPEN_URL)
-        return raised.ok
-          ? { kind: 'focused', clickId }
-          : { kind: 'failed', clickId, reason: 'open-failed', effective: false }
-      }
-      const link = deps.entry.deepLink(target)
       const launched = await deps.launcher.open(link)
       return launched.ok
         ? { kind: 'opened', clickId, url: link }
         : { kind: 'failed', clickId, reason: 'open-failed', effective: false }
     }
 
-    // Build and validate every piece before raising a window. A failure after
-    // the raise must be reported as an effect so the caller keeps the token
-    // spent and does not replay a click that already brought the UI forward.
-    let command: NavigateCommand
-    try {
-      command = {
-        clickId,
-        target,
-        // The attached page already holds a session; the entry credential only
-        // exists for tabs that have none.
-        deepLink: deps.entry.pageDeepLink(target),
-        atMs: deps.now(),
-      }
-    } catch {
-      return { kind: 'failed', clickId, reason: 'open-failed', effective: false }
-    }
-
-    const desktop = deps.runtime() === 'desktop'
+    const command: NavigateCommand = { clickId, target, deepLink: link, atMs: deps.now() }
     let focused = false
     if (desktop) {
       const raised = await deps.launcher.open(DESKTOP_OPEN_URL)

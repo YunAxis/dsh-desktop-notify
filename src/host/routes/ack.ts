@@ -65,7 +65,7 @@ export function createAckHandler(deps: AckDeps): WebRouteLike['handler'] {
     }
     const parsed = parseAck(json.value)
     if (!parsed.ok) {
-      deps.logger.debug({ route: 'ack', issue: parsed.message }, 'ack.invalid')
+      deps.logger.debug({ route: 'ack', reason: 'schema-invalid' }, 'ack.invalid')
       sendProblem(res, 'body-invalid', '请求体不符合 ack 契约。', '/dnotify/ack')
       return
     }
