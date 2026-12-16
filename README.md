@@ -45,11 +45,11 @@ Release 附件中的 `dsh-desktop-notify-<版本>.tgz` 是预构建包，安装�
 
 | 项目 | 浏览器管线 | 原生管线 |
 | --- | --- | --- |
-| 投递方式 | 页面级 `Notification`，投递失败时由 Service Worker 重试 | Windows Toast/Linux D-Bus |
+| 投递方式 | 页面级 `Notification`，Web 上由专用 Service Worker 后备呈现 | Windows Toast/Linux D-Bus |
 | 点击行为 | 留在页面内切换会话；桌面端先请求宿主抬窗，再恢复窗口 | Windows web 端打开宿主 origin 的 `/dnotify/click` 后转入 DSH，桌面端原生仅抬窗，Linux 在宿主进程内回调 |
 | 页面关闭后 | 不再可用 | 仍可投递 |
 
-桌面端页面级通知的点击会先请求宿主唤起隐藏的 Electron 窗口，再切换会话；原生 Toast 点击最多抬窗，不能替代页面选择会话。
+桌面端页面级通知的点击会先请求宿主唤起隐藏的 Electron 窗口，再切换会话；原生 Toast 点击最多抬窗，不能替代页面选择会话。Web 通知点击不会登录 DSH；新标签页没有有效会话时，由 DSH 的正常认证流程处理。
 
 ### 默认配置
 
