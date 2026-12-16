@@ -110,15 +110,24 @@ try {
     # A token must not be sent through a system proxy, even one configured for
     # loopback-looking hosts.
     $request.Proxy = [System.Net.GlobalProxySelection]::GetEmptyWebProxy()
+    $request.AllowAutoRedirect = $false
     $request.Timeout = 5000
     $request.ReadWriteTimeout = 5000
     $body = [System.Text.Encoding]::UTF8.GetBytes('{}')
     $request.ContentLength = $body.Length
     $stream = $request.GetRequestStream()
-    $stream.Write($body, 0, $body.Length)
-    $stream.Close()
+    try {
+      $stream.Write($body, 0, $body.Length)
+    } finally {
+      $stream.Close()
+    }
     $response = $request.GetResponse()
-    $response.Close()
+    try {
+      $status = [int]$response.StatusCode
+    } finally {
+      $response.Close()
+    }
+    if ($status -lt 200 -or $status -ge 300) { Fail 'request-failed' }
   } catch {
     # The exception message can contain the token-bearing URL; never print it.
     Fail 'request-failed'

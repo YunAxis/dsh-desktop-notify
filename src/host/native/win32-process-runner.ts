@@ -1,12 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 苏拾柒 and 沐云Mvyvn
 
-/**
- * The production child-process runner for the Windows toast backend. Every
- * call is killed on timeout or abort, and captured stdout stays bounded.
- */
-
-import { spawn } from 'node:child_process'
+import { type ChildProcess, spawn } from 'node:child_process'
 import { OUTPUT_CAP } from './win32-toast-config.ts'
 import type {
   ProcessOutcome,
@@ -15,59 +10,121 @@ import type {
   Win32ProcessRunner,
 } from './win32-toast-types.ts'
 
+const REAP_GRACE_MS = 250
+
+type StopKind = 'cancelled' | 'timeout' | 'error'
+
 /** Create the `spawn`-based runner used when tests do not inject one. */
 export function createSpawnRunner(): Win32ProcessRunner {
+  const unreaped = new Set<ChildProcess>()
   return {
     run(request: ProcessRequest, signal: AbortSignal): Promise<ProcessOutcome> {
-      return new Promise<ProcessOutcome>((resolveOutcome) => {
-        let settled = false
-        let timedOut = false
-        let stdout = ''
-        let timer: ReturnType<typeof setTimeout> | undefined
-        let child: ReturnType<typeof spawn>
-        const finish = (kind: ProcessOutcomeKind, code: number | null): void => {
-          if (settled) return
-          settled = true
-          if (timer !== undefined) clearTimeout(timer)
-          signal.removeEventListener('abort', onAbort)
-          resolveOutcome({ kind, code, stdout })
-        }
-        const onAbort = (): void => {
-          child.kill('SIGKILL')
-        }
-        try {
-          child = spawn(request.file, [...request.args], {
-            windowsHide: true,
-            stdio: ['pipe', 'pipe', 'pipe'],
-          })
-        } catch {
-          resolveOutcome({ kind: 'error', code: null, stdout: '' })
-          return
-        }
-        timer = setTimeout(() => {
-          timedOut = true
-          child.kill('SIGKILL')
-        }, request.timeoutMs)
-        if (signal.aborted) onAbort()
-        else signal.addEventListener('abort', onAbort, { once: true })
-        child.stdout?.on('data', (chunk: Buffer) => {
-          if (stdout.length >= OUTPUT_CAP) return
-          stdout += chunk.toString('utf8').slice(0, OUTPUT_CAP - stdout.length)
+      if (signal.aborted) return Promise.resolve(outcome('cancelled'))
+      // An unresolved child still uses its process slot, even when the caller's
+      // wait has expired and its pool slot has been released.
+      if (unreaped.size !== 0) return Promise.resolve(outcome('overloaded'))
+      let child: ChildProcess
+      try {
+        child = spawn(request.file, [...request.args], {
+          windowsHide: true,
+          stdio: ['pipe', 'pipe', 'pipe'],
         })
-        // Drained so a noisy helper cannot block on a full pipe; never logged.
-        child.stderr?.on('data', () => undefined)
-        child.stdin?.on('error', () => undefined)
-        child.on('error', () => finish('error', null))
-        child.on('close', (code) => {
-          if (timedOut) finish('timeout', code)
-          else if (signal.aborted) finish('cancelled', code)
-          else if (code === 0) finish('ok', 0)
-          else if (code === null) finish('error', null)
-          else finish('exit', code)
-        })
-        if (request.stdin === undefined) child.stdin?.end()
-        else child.stdin?.end(request.stdin, 'utf8')
-      })
+      } catch {
+        return Promise.resolve(outcome('error'))
+      }
+      return trackChild(child, request, signal, unreaped)
     },
   }
+}
+
+function outcome(
+  kind: ProcessOutcomeKind,
+  code: number | null = null,
+  stdout = '',
+): ProcessOutcome {
+  return { kind, code, stdout }
+}
+
+function stopPipes(child: ChildProcess): void {
+  child.stdin?.destroy()
+  child.stdout?.destroy()
+  child.stderr?.destroy()
+}
+
+function trackChild(
+  child: ChildProcess,
+  request: ProcessRequest,
+  signal: AbortSignal,
+  unreaped: Set<ChildProcess>,
+): Promise<ProcessOutcome> {
+  return new Promise((resolve) => {
+    const output = Buffer.alloc(OUTPUT_CAP)
+    let length = 0
+    let deadline: ReturnType<typeof setTimeout> | undefined
+    let reap: ReturnType<typeof setTimeout> | undefined
+    let settled = false
+    let exited = false
+    let stopping: StopKind | undefined
+
+    const finish = (kind: ProcessOutcomeKind, code: number | null = null): void => {
+      if (settled) return
+      settled = true
+      clearTimeout(deadline)
+      clearTimeout(reap)
+      signal.removeEventListener('abort', onAbort)
+      resolve(outcome(kind, code, output.subarray(0, length).toString('utf8')))
+    }
+    const stop = (kind: StopKind): void => {
+      if (settled || stopping !== undefined) return
+      stopping = kind
+      clearTimeout(deadline)
+      stopPipes(child)
+      if (exited) {
+        finish(kind)
+        return
+      }
+      reap = setTimeout(() => {
+        unreaped.add(child)
+        child.unref()
+        finish(kind)
+      }, REAP_GRACE_MS)
+      try {
+        child.kill('SIGKILL')
+      } catch {
+        // A failed kill is not confirmation that the child has exited.
+      }
+    }
+    const onAbort = (): void => stop('cancelled')
+    const onExit = (code: number | null): void => {
+      exited = true
+      unreaped.delete(child)
+      if (stopping !== undefined) finish(stopping, code)
+    }
+
+    child.stdout?.on('data', (chunk: Buffer) => {
+      length += chunk.copy(output, length, 0, OUTPUT_CAP - length)
+    })
+    child.stderr?.on('data', () => undefined)
+    child.stdout?.on('error', () => undefined)
+    child.stderr?.on('error', () => undefined)
+    child.stdin?.on('error', () => undefined)
+    child.on('error', () => {
+      if (child.pid !== undefined) stop('error')
+      else {
+        stopPipes(child)
+        finish(stopping ?? 'error')
+      }
+    })
+    child.once('exit', onExit)
+    child.once('close', (code) => {
+      onExit(code)
+      finish(code === 0 ? 'ok' : code === null ? 'error' : 'exit', code)
+    })
+
+    deadline = setTimeout(() => stop('timeout'), request.timeoutMs)
+    signal.addEventListener('abort', onAbort, { once: true })
+    if (signal.aborted) onAbort()
+    else if (request.stdin === undefined) child.stdin?.end()
+    else child.stdin?.end(request.stdin, 'utf8')
+  })
 }
