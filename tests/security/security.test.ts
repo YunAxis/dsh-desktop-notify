@@ -25,22 +25,8 @@ function setup() {
     now: () => NOW,
     random: (bytes) => new Uint8Array(bytes).fill(6),
   })
-  const registry = new PageRegistry({ now: () => NOW })
-  const pageId = makePageId(() => 0x34 / 256)
-  registry.attach(pageId)
-  registry.report(pageId, {
-    seq: 1,
-    focused: true,
-    visibility: 'visible',
-    sessionId: 'session-a',
-    path: '/',
-    runtime: 'web',
-  })
-  const hub = { sendNavigate: vi.fn(() => true) } as unknown as SseHub
   const handler = createClickHandler({
     token,
-    registry,
-    hub,
     deepLink: (target) => buildDeepLink(`${ORIGIN}/?token=entry-placeholder`, target),
     limiter: createRateLimiter({ windowMs: 60_000, limit: 10 }),
     runtime: () => 'web',

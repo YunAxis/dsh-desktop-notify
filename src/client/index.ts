@@ -21,7 +21,7 @@ import { makePageId } from '../shared/ids.ts'
 import { readDeepLink, withoutDeepLink } from './deeplink.ts'
 import { asClientContext, type SessionsLike, serviceOf } from './dsh-ctx.ts'
 import { createEventStream } from './event-stream.ts'
-import { isFirefoxOnWindows, readFirefoxPref } from './firefox-pref.ts'
+import { isFirefoxOnWindows } from './firefox-pref.ts'
 import type { NavigateOutcome } from './navigate.ts'
 import { createNavigationQueue } from './navigation-queue.ts'
 import {
@@ -30,9 +30,11 @@ import {
   type PageNotifier,
   pageLaneUnavailable,
 } from './page-notify.ts'
-import { installPermissionPrompt, watchPermission } from './permission-prompt.ts'
+import { installPermissionPrompt } from './permission-prompt.ts'
+import { readPermissionState, watchPermission } from './permission-state.ts'
 import { createPresence, type Presence } from './presence.ts'
 import { raiseDesktopWindow } from './raise.ts'
+import { createReceiver } from './receiver.ts'
 import { postPageReport } from './report.ts'
 import { detectRuntime } from './runtime.ts'
 import { createSessionTracker } from './session-tracker.ts'
@@ -76,17 +78,17 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
   const sessions = serviceOf<SessionsLike>(ctx, 'sessions')
   const navigation = createNavigationQueue(ctx)
 
-  let reportNow: () => void = () => undefined
-  let browserReady = !isFirefoxOnWindows()
+  const firefoxWindows = runtime === 'web' && isFirefoxOnWindows()
+  let refreshPresence: () => void = () => undefined
+  const receiver = createReceiver(window, () => refreshPresence())
+  let browserReady = true
   let pageLaneTimer: ReturnType<typeof setTimeout> | null = null
   let disposed = false
   /** Connections this page has held; the first one is the load-time report. */
   let helloCount = 0
   const tracker = createSessionTracker({
     sessions,
-    onChange: () => {
-      reportNow()
-    },
+    onChange: () => refreshPresence(),
   })
 
   // Set once the stream exists: a report response can ask for a rebuild.
@@ -99,7 +101,11 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
     window,
     location,
     getSessionId: () => tracker.current(),
+    getReceiverId: receiver.current,
+    ...(runtime === 'web' ? { getPermission: readPermissionState } : {}),
     getBrowserReady: () => browserReady,
+    // The host's default profile is not proof of this browser's click path.
+    getClickReady: () => !firefoxWindows,
     // A page that already streamed is not a fresh visitor after a host
     // restart; the bit lets the report ask for a rebuild.
     getResume: () => helloCount > 0,
@@ -111,9 +117,7 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
       })
     },
   })
-  reportNow = () => {
-    presence.reportNow()
-  }
+  refreshPresence = presence.refresh
 
   const retirePageLane = (reason: PageNotificationFailure): void => {
     // A surface that cannot construct a notification would swallow every
@@ -123,12 +127,12 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
     // reports itself unable to present.
     if (disposed || !pageLaneUnavailable(reason) || !browserReady) return
     browserReady = false
-    reportNow()
+    refreshPresence()
     if (pageLaneTimer !== null) clearTimeout(pageLaneTimer)
     pageLaneTimer = setTimeout(() => {
       pageLaneTimer = null
       browserReady = true
-      reportNow()
+      refreshPresence()
     }, PAGE_LANE_RETRY_MS)
   }
 
@@ -141,21 +145,19 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
     // renderer still starts at `default`. One request at load makes the
     // page-level notification lane usable without a polling loop.
     void Notification.requestPermission().then(() => {
-      reportNow()
-    })
-  }
-
-  if (runtime === 'web' && isFirefoxOnWindows()) {
-    void readFirefoxPref().then((snapshot) => {
-      // Only a same-machine profile that the host can actually manage may
-      // gate the browser lane. A remote browser or an unreadable local
-      // profile is a manual limitation, not a reason to disable notifications.
-      browserReady = snapshot === null ? true : !(snapshot.writable && !snapshot.configured)
-      reportNow()
+      refreshPresence()
     })
   }
 
   const pageNotifier: PageNotifier = createPageNotifier({
+    ...(runtime === 'web'
+      ? {
+          permission: () => {
+            const state = readPermissionState()
+            return state === 'insecure' ? 'unsupported' : state
+          },
+        }
+      : {}),
     focus: () => {
       // Electron hides the window on close; a renderer focus call cannot show
       // it. Ask the host for the shell's own raise entrance before restoring
@@ -200,14 +202,10 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
   }
 
   const stopPermissionReporting =
-    runtime === 'web'
-      ? watchPermission(() => {
-          presence.reportNow()
-        })
-      : () => undefined
+    runtime === 'web' ? watchPermission(presence.refresh) : () => undefined
 
   const worker =
-    runtime === 'web' && 'serviceWorker' in navigator
+    runtime === 'web' && window.isSecureContext !== false && 'serviceWorker' in navigator
       ? createNotificationWorker({
           container: navigator.serviceWorker,
           origin: location.origin,
@@ -234,7 +232,8 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
     onHello: () => {
       // Re-announce after a reconnect: a delivery decision must not depend on
       // a report that only happened before the connection dropped.
-      presence.reportNow()
+      if (helloCount === 0) presence.reportNow()
+      else presence.refresh()
       // The first hello closes over the connection the load-time report
       // covers. A later one is a reconnect, which is how a host restart
       // reaches this page, and the new host's brief is still waiting for the
@@ -288,6 +287,7 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
       disposed = true
       navigation.dispose()
       presence.dispose()
+      receiver.dispose()
       stream.dispose()
       tracker.dispose()
       worker?.dispose()

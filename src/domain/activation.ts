@@ -2,10 +2,9 @@
 // Copyright (C) 2026 苏拾柒 and 沐云Mvyvn
 
 /**
- * Click planning: target plus current pages decide one of four mutually
- * exclusive actions. The browser and native entrances share this function so
- * "a page is open" and "a page gets a delivery and nothing else" cannot drift
- * apart.
+ * Native click planning: only pages on the local surface may receive a
+ * navigate command. The caller supplies that scope rather than reusing the
+ * latest Web page across devices.
  */
 
 import type { ClickTarget } from '../shared/target.ts'
@@ -28,6 +27,7 @@ export type ActivationPlan =
 export function planActivation(
   target: ClickTarget,
   pages: readonly DeliveryPage[],
+  now: number,
 ): ActivationPlan {
   switch (target.kind) {
     case 'none':
@@ -36,7 +36,7 @@ export function planActivation(
       return { kind: 'open-url', url: target.url }
     case 'session':
     case 'page': {
-      const page = pickAttachedPage(pages)
+      const page = pickAttachedPage(pages, now)
       return page === undefined
         ? { kind: 'open-deep-link' }
         : { kind: 'deliver', pageId: page.pageId }

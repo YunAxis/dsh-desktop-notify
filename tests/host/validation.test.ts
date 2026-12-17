@@ -36,6 +36,18 @@ describe('parsePageReport', () => {
     expect(parsePageReport({ ...validReport, sessionId: null }).ok).toBe(true)
   })
 
+  it('accepts scoped permission diagnostics without treating IP as a receiver identifier', () => {
+    const receiverId = `r_${'fc'.repeat(16)}`
+    const values = { receiverId, permission: 'insecure', browserReady: false, clickReady: false }
+    expect(parsePageReport({ ...validReport, ...values })).toMatchObject({
+      ok: true,
+      value: values,
+    })
+    expect(parsePageReport({ ...validReport, receiverId: '192.0.2.1' }).ok).toBe(false)
+    expect(parsePageReport({ ...validReport, receiverId: `${receiverId}0` }).ok).toBe(false)
+    expect(parsePageReport({ ...validReport, clickReady: 'yes' }).ok).toBe(false)
+  })
+
   it('takes the liveness beat flag and defaults it to a user event', () => {
     const beat = parsePageReport({ ...validReport, beat: true })
     expect(beat.ok).toBe(true)

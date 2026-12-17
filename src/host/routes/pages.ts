@@ -14,7 +14,14 @@ import type { LoggerLike, PeerScope, WebRouteLike } from '../dsh.ts'
 import { type PageRegistry, parsePageId } from '../page-registry.ts'
 import type { RateLimiter } from '../rate-limit.ts'
 import { parsePageReport } from '../validation.ts'
-import { isJsonContentType, parseJson, readBoundedBody, sendJson, sendProblem } from './http.ts'
+import {
+  isJsonContentType,
+  isLoopbackRequest,
+  parseJson,
+  readBoundedBody,
+  sendJson,
+  sendProblem,
+} from './http.ts'
 
 /** Dependencies of the report route. */
 export interface PageReportDeps {
@@ -67,7 +74,7 @@ export function createPageReportHandler(deps: PageReportDeps): WebRouteLike['han
       return
     }
 
-    const result = deps.registry.report(pageId, report)
+    const result = deps.registry.report(pageId, report, isLoopbackRequest(req))
     // A page that lost a stream it once held — or that says it had one before
     // this host process started — cannot receive deliveries; the client's own
     // retries are spent, so the answer asks for a rebuild. A page that never

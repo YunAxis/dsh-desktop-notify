@@ -16,7 +16,9 @@ import {
   CLICK_ID_PATTERN,
   DELIVERY_ID_PATTERN,
   PAGE_ID_PATTERN,
+  PAGE_PERMISSIONS,
   type PageReport,
+  RECEIVER_ID_PATTERN,
 } from '../shared/contract.ts'
 import { SESSION_ID_PATTERN, TARGET_KINDS } from '../shared/target.ts'
 
@@ -29,11 +31,10 @@ const PageReportSchema = z
     sessionId: z.string().regex(SESSION_ID_PATTERN).nullable(),
     path: z.string().max(2048),
     runtime: z.enum(['web', 'desktop']).default('web'),
-    permission: z
-      .enum(['granted', 'denied', 'default', 'unsupported'])
-      .optional()
-      .default('granted'),
-    browserReady: z.boolean().optional().default(true),
+    receiverId: z.string().regex(RECEIVER_ID_PATTERN).optional(),
+    permission: z.enum(PAGE_PERMISSIONS).default('granted'),
+    browserReady: z.boolean().default(true),
+    clickReady: z.boolean().optional(),
     resume: z.boolean().optional().default(false),
     beat: z.boolean().optional().default(false),
   })

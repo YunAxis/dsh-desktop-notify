@@ -2,6 +2,7 @@
 // Copyright (C) 2026 苏拾柒 and 沐云Mvyvn
 
 import { describe, expect, it } from 'vitest'
+import { currentRuntime } from '../../src/host/desktop.ts'
 import { PageRegistry, parsePageId } from '../../src/host/page-registry.ts'
 import { makePageId, type PageId } from '../../src/shared/ids.ts'
 
@@ -126,6 +127,40 @@ describe('PageRegistry', () => {
     registry.report(pageB, report(1, { focused: false, visibility: 'visible' }))
     expect(registry.bestPage()?.pageId).toBe(pageA)
     expect(registry.snapshot().map((page) => page.pageId)).toEqual([pageA, pageB])
+  })
+
+  it('keeps newer permission state and receiver grouping separate from stale focus', () => {
+    const times = clock()
+    const registry = new PageRegistry({ now: times.now })
+    const receiverId = `r_${'c3'.repeat(16)}`
+    registry.report(pageA, report(2, { receiverId, permission: 'insecure', beat: true }))
+    registry.report(
+      pageA,
+      report(1, { permission: 'granted', focused: true, visibility: 'visible' }),
+    )
+    registry.report(pageB, report(1, { permission: 'granted' }))
+    expect(registry.deliveryPages()).toMatchObject([
+      { pageId: pageA, receiverId, permission: 'insecure', focused: false, attentionMs: null },
+      { pageId: pageB, permission: 'granted' },
+    ])
+  })
+
+  it('recognizes a Desktop renderer only with local transport', () => {
+    const times = clock()
+    const registry = new PageRegistry({ now: times.now })
+    const desktop = report(1, { runtime: 'desktop' })
+    registry.attach(pageA)
+    registry.report(pageA, desktop)
+    expect(currentRuntime(registry)).toBe('web')
+    registry.attach(pageB)
+    registry.report(pageB, desktop, true)
+    times.advance(1)
+    registry.attach(pageC)
+    registry.report(pageC, report(1))
+    expect(currentRuntime(registry)).toBe('desktop')
+    expect(registry.nativeDesktopPages().map((page) => page.pageId)).toEqual([pageB])
+    registry.detach(pageB)
+    expect(currentRuntime(registry)).toBe('web')
   })
 
   it('refreshes presence on a beat without claiming attention', () => {

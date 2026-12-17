@@ -4,23 +4,18 @@
 /**
  * `GET /dnotify/click`: the HTTP fallback for an OS notification click.
  *
- * The OS opens this URL in a browser tab, so the tab exists before this handler
- * runs and no script can close it. With an attached page the click is also
- * delivered as a navigate command — the existing tab switches without losing
- * its state. The system-opened tab receives a regular DSH deep link; the
- * notification's capability must not also authenticate the tab.
+ * The OS opened this tab already. Route the tab to its target without sending
+ * a second navigation to an unrelated browser or device. The click capability
+ * does not authenticate the tab.
  */
 
 import type { ServerResponse } from 'node:http'
-import { planActivation } from '../../domain/activation.ts'
 import type { AckResult, Runtime } from '../../shared/contract.ts'
 import { type ClickId, makeClickId } from '../../shared/ids.ts'
 import type { WebRouteLike } from '../dsh.ts'
 import type { DeepLink } from '../entry-url.ts'
 import type { ClickRecord } from '../ledger.ts'
-import type { PageRegistry } from '../page-registry.ts'
 import type { RateLimiter } from '../rate-limit.ts'
-import type { SseHub } from '../sse-channel.ts'
 import type { TokenService } from '../token.ts'
 import { readToken, rejectRateLimited, rejectToken, remoteKey } from './admission.ts'
 import { sendEmpty, sendProblem } from './http.ts'
@@ -28,8 +23,6 @@ import { sendEmpty, sendProblem } from './http.ts'
 /** Dependencies of the click fallback. */
 export interface ClickRouteDeps {
   readonly token: TokenService
-  readonly registry: PageRegistry
-  readonly hub: SseHub
   readonly deepLink: DeepLink
   readonly limiter: RateLimiter
   readonly runtime: () => Runtime
@@ -107,25 +100,24 @@ export function createClickHandler(deps: ClickRouteDeps): WebRouteLike['handler'
 
     const target = claimed.target
     const clickId = makeId()
-    const record = (result: AckResult, pageId: string | null = null): void => {
+    const record = (result: AckResult): void => {
       deps.recordClick?.({
         clickId,
         entry: 'http',
         result,
         targetKind: target.kind,
-        pageId,
+        pageId: null,
         atMs: deps.now(),
       })
     }
-    const plan = planActivation(target, deps.registry.deliveryPages())
-    if (plan.kind === 'ignore') {
+    if (target.kind === 'none') {
       release()
       sendEmpty(res, 204)
       return
     }
     let link: string | null = null
     try {
-      link = plan.kind === 'open-url' ? canonicalRedirect(plan.url) : deps.deepLink(target)
+      link = canonicalRedirect(target.kind === 'url' ? target.url : deps.deepLink(target))
     } catch {
       // Treat an unresolvable origin as a failure before any side effects.
     }
@@ -135,18 +127,7 @@ export function createClickHandler(deps: ClickRouteDeps): WebRouteLike['handler'
       sendProblem(res, 'internal', '打开目标失败，详情见宿主日志。', '/dnotify/click')
       return
     }
-    if (plan.kind === 'deliver') {
-      const delivered = deps.hub.sendNavigate(plan.pageId, {
-        clickId,
-        target,
-        deepLink: link,
-        atMs: deps.now(),
-      })
-      // Even if the page vanished, the tab still navigates and the token stays spent.
-      record(delivered ? 'navigated' : 'not-ready', plan.pageId)
-    } else {
-      record('navigated')
-    }
+    record('navigated')
     redirect(res, link)
   }
 }

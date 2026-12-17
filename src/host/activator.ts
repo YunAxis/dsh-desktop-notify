@@ -9,7 +9,7 @@
  * click must never open a window and deliver a notification.
  */
 
-import { type ActivationPlan, planActivation } from '../domain/activation.ts'
+import { planActivation } from '../domain/activation.ts'
 import type { ClickEntry, NavigateCommand, Runtime } from '../shared/contract.ts'
 import { type ClickId, makeClickId } from '../shared/ids.ts'
 import type { ClickTarget } from '../shared/target.ts'
@@ -59,19 +59,19 @@ export interface ActivatorDeps {
 /** The activation port the routes call. */
 export interface Activator {
   activate(target: ClickTarget, entry: ClickEntry): Promise<ActivationOutcome>
-  plan(target: ClickTarget): ActivationPlan
 }
 
 /** Build the activator. */
 export function createActivator(deps: ActivatorDeps): Activator {
   const makeId = deps.makeClickId ?? (() => makeClickId())
 
-  const plan = (target: ClickTarget): ActivationPlan =>
-    planActivation(target, deps.registry.deliveryPages())
-
   const activate = async (target: ClickTarget, entry: ClickEntry): Promise<ActivationOutcome> => {
     const clickId = makeId()
-    const decision = plan(target)
+    const desktop = deps.runtime() === 'desktop'
+    // Web shares no trusted receiver with the host launcher. Open its target
+    // on the host instead of navigating whichever remote browser is focused.
+    const pages = desktop ? deps.registry.nativeDesktopPages() : []
+    const decision = planActivation(target, pages, deps.now())
     if (decision.kind === 'ignore') return { kind: 'ignored', clickId }
 
     if (decision.kind === 'open-url') {
@@ -81,7 +81,6 @@ export function createActivator(deps: ActivatorDeps): Activator {
         : { kind: 'failed', clickId, reason: 'open-failed', effective: false }
     }
 
-    const desktop = deps.runtime() === 'desktop'
     if (decision.kind === 'open-deep-link' && desktop) {
       const raised = await deps.launcher.open(DESKTOP_OPEN_URL)
       return raised.ok
@@ -120,5 +119,5 @@ export function createActivator(deps: ActivatorDeps): Activator {
     return { kind: 'delivered', clickId, pageId: decision.pageId, focused }
   }
 
-  return { activate, plan }
+  return { activate }
 }

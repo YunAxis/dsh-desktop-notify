@@ -1,20 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 苏拾柒 and 沐云Mvyvn
 
-/**
- * Lane selection: one notification produces exactly one channel.
- *
- * Silence wins over both channels. On web, an attached page means the browser
- * channel. On desktop, an attached page also receives a page-level
- * Notification: Electron shows it through the OS, the click stays in the page,
- * and the page can switch the session without opening a browser tab. Native is
- * the fallback for a desktop shell with no attached page, or one whose window
- * stopped reporting.
- */
+/** A notification takes at most one channel; attention is scoped to its receiver. */
 
 import type { Runtime } from '../shared/contract.ts'
-import { type DeliveryPage, deliveryRefusal, pickDeliveryPage } from './page-selection.ts'
-import { type SilenceMode, type SilenceReason, silenceReason } from './silence.ts'
+import {
+  type DeliveryPage,
+  deliveryRefusal,
+  type PageRefusal,
+  pickDeliveryPage,
+  receiverKey,
+} from './page-selection.ts'
+import {
+  type SilenceMode,
+  type SilenceReason,
+  silencedReceivers,
+  silenceReason,
+} from './silence.ts'
 
 /** The one channel a notification takes. */
 export type Lane =
@@ -23,13 +25,7 @@ export type Lane =
   | { readonly kind: 'silent'; readonly reason: SilenceReason }
 
 /** Why a notification took the native channel. */
-export type NativeReason =
-  | 'browser-disabled'
-  | 'no-page'
-  | 'page-idle'
-  | 'permission'
-  | 'browser-ready'
-  | 'desktop-no-page'
+export type NativeReason = PageRefusal | 'browser-disabled' | 'desktop-no-page'
 
 /** Inputs of one lane decision. */
 export interface LaneInput {
@@ -45,33 +41,33 @@ export interface LaneInput {
   readonly now: number
 }
 
-/** Decide the channel for one notification. */
-export function decideLane(input: LaneInput): Lane {
-  const reason = silenceReason({
-    mode: input.mode,
-    sessionId: input.sessionId,
-    ...(input.sessionIds === undefined ? {} : { sessionIds: input.sessionIds }),
-    pages: input.pages,
-    now: input.now,
-  })
-  if (reason !== null) return { kind: 'silent', reason }
-  if (!input.browser) return { kind: 'native', reason: 'browser-disabled' }
+function nativeLane(input: LaneInput, reason: NativeReason): Lane {
+  // A browser's focus does not establish attention at the native destination.
+  // Only the local Desktop shell has an explicit relation to that surface.
   if (input.runtime === 'desktop') {
-    // A desktop page still has to be able to *show* a notification. Electron
-    // usually grants permission, but a renderer that reported
-    // `browserReady: false` (permission denied, a failed Notification) would
-    // fail every delivery while the native entrance waits. Enforce the same
-    // delivery predicate as web, then translate the refusal for diagnostics.
-    const page = pickDeliveryPage(input.pages, input.now)
-    if (page !== undefined) return { kind: 'browser', pageId: page.pageId }
-    const refusal = deliveryRefusal(input.pages)
-    return {
-      kind: 'native',
-      reason: refusal === 'no-page' ? 'desktop-no-page' : refusal,
-    }
+    const watching = silenceReason({
+      ...input,
+      pages: input.pages.filter((page) => page.hostDesktop === true),
+    })
+    if (watching !== null) return { kind: 'silent', reason: watching }
+    if (reason === 'no-page') return { kind: 'native', reason: 'desktop-no-page' }
   }
-  const page = pickDeliveryPage(input.pages, input.now)
-  return page === undefined
-    ? { kind: 'native', reason: deliveryRefusal(input.pages) }
-    : { kind: 'browser', pageId: page.pageId }
+  return { kind: 'native', reason }
+}
+
+/** Choose one eligible page outside muted receivers; never broadcast or spill after silence. */
+export function decideLane(input: LaneInput): Lane {
+  if (!input.browser) return nativeLane(input, 'browser-disabled')
+  const preferred = pickDeliveryPage(input.pages, input.now)
+  if (preferred === undefined) return nativeLane(input, deliveryRefusal(input.pages))
+
+  const muted = silencedReceivers(input)
+  const page = muted.has(receiverKey(preferred))
+    ? pickDeliveryPage(
+        input.pages.filter((candidate) => !muted.has(receiverKey(candidate))),
+        input.now,
+      )
+    : preferred
+  if (page !== undefined) return { kind: 'browser', pageId: page.pageId }
+  return { kind: 'silent', reason: input.mode === 'tab' ? 'watching-tab' : 'watching-session' }
 }

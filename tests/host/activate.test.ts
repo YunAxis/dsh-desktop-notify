@@ -59,14 +59,11 @@ function setup(runtime: Runtime = 'web') {
 
 function attachPage(registry: PageRegistry, runtime: Runtime = 'web', stale = false): void {
   registry.attach(pageId)
-  registry.report(pageId, {
-    seq: 1,
-    focused: true,
-    visibility: 'visible',
-    sessionId: 'session-a',
-    path: '/',
-    runtime,
-  })
+  registry.report(
+    pageId,
+    { seq: 1, focused: true, visibility: 'visible', sessionId: 'session-a', path: '/', runtime },
+    runtime === 'desktop',
+  )
   if (stale) {
     // A page whose last report is older than the idle window is unusable.
     const store = (registry as unknown as { pages: Map<string, { lastSeenMs: number }> }).pages
@@ -96,13 +93,13 @@ describe('createActivator', () => {
     expect(test.launcher.open).toHaveBeenCalledTimes(1)
   })
 
-  it('delivers to the attached page and never opens a window', async () => {
+  it('never issues a navigate command to an attached web browser', async () => {
     const test = setup()
     attachPage(test.registry)
     const outcome = await test.activator.activate(session, entry)
-    expect(outcome).toMatchObject({ kind: 'delivered', pageId, focused: false })
-    expect(test.launcher.open).not.toHaveBeenCalled()
-    expect(test.commands[0]).toMatchObject({ clickId: 'c_0123456789abcdef', target: session })
+    expect(outcome.kind).toBe('opened')
+    expect(test.launcher.open).toHaveBeenCalledWith(`${ORIGIN}/#dsh-notify=session%3Asession-a`)
+    expect(test.commands).toHaveLength(0)
   })
 
   it('opens an external url target even when a page is attached', async () => {
@@ -135,18 +132,13 @@ describe('createActivator', () => {
     expect(test.hub.sendNavigate).not.toHaveBeenCalled()
   })
 
-  it('reports not-ready instead of falling back when the page disappeared', async () => {
-    const test = setup()
+  it('raises Desktop without navigating an attached web browser', async () => {
+    const test = setup('desktop')
     attachPage(test.registry)
-    ;(test.hub.sendNavigate as unknown as ReturnType<typeof vi.fn>).mockReturnValue(false)
     const outcome = await test.activator.activate(session, entry)
-    expect(outcome).toEqual({
-      kind: 'failed',
-      clickId: 'c_0123456789abcdef',
-      reason: 'not-ready',
-      effective: false,
-    })
-    expect(test.launcher.open).not.toHaveBeenCalled()
+    expect(outcome.kind).toBe('focused')
+    expect(test.launcher.open).toHaveBeenCalledWith('dsh://open')
+    expect(test.hub.sendNavigate).not.toHaveBeenCalled()
   })
 
   it('marks a desktop failure after raising the window as effective', async () => {
@@ -163,12 +155,12 @@ describe('createActivator', () => {
     expect(test.launcher.open).toHaveBeenCalledWith('dsh://open')
   })
 
-  it('delivers to a stale page while its stream is still attached', async () => {
-    const test = setup()
-    attachPage(test.registry, 'web', true)
+  it('can still navigate an idle local Desktop renderer with a live stream', async () => {
+    const test = setup('desktop')
+    attachPage(test.registry, 'desktop', true)
     const outcome = await test.activator.activate(session, entry)
     expect(outcome.kind).toBe('delivered')
     expect(test.hub.sendNavigate).toHaveBeenCalledTimes(1)
-    expect(test.launcher.open).not.toHaveBeenCalled()
+    expect(test.launcher.open).toHaveBeenCalledWith('dsh://open')
   })
 })

@@ -141,6 +141,66 @@ describe('decideLane', () => {
     })
   })
 
+  it('delivers once to another browser instead of letting the focused one mute it', () => {
+    const watching = { ...focused, receiverId: 'r_first' }
+    const other = page({ pageId: 'p_other', receiverId: 'r_second' })
+    for (const mode of ['session', 'tab'] as const) {
+      expect(
+        decideLane({
+          ...base,
+          runtime: 'web',
+          mode,
+          sessionId: 'session-a',
+          pages: [watching, other],
+        }),
+      ).toEqual({ kind: 'browser', pageId: other.pageId })
+    }
+  })
+
+  it('lets a focused tab mute another tab of only the same browser profile', () => {
+    const watching = { ...focused, receiverId: 'r_first', permission: 'default' as const }
+    const sibling = page({ pageId: 'p_sibling', receiverId: 'r_first', permission: 'granted' })
+    expect(
+      decideLane({ ...base, runtime: 'web', sessionId: 'session-a', pages: [watching, sibling] }),
+    ).toEqual({ kind: 'silent', reason: 'watching-session' })
+  })
+
+  it('does not let insecure LAN pages mute browser or host-native deliveries', () => {
+    const lan = { ...focused, receiverId: 'r_lan', permission: 'insecure' as const }
+    const web = page({ pageId: 'p_web', receiverId: 'r_web', permission: 'granted' })
+    expect(decideLane({ ...base, runtime: 'web', mode: 'tab', pages: [lan, web] })).toEqual({
+      kind: 'browser',
+      pageId: web.pageId,
+    })
+    expect(decideLane({ ...base, runtime: 'web', mode: 'tab', pages: [lan] })).toEqual({
+      kind: 'native',
+      reason: 'insecure-context',
+    })
+    expect(
+      decideLane({ ...base, runtime: 'web', mode: 'tab', browser: false, pages: [lan] }),
+    ).toEqual({
+      kind: 'native',
+      reason: 'browser-disabled',
+    })
+  })
+
+  it('does not pool old clients without a receiver id', () => {
+    const other = page({ pageId: 'p_other' })
+    expect(decideLane({ ...base, runtime: 'web', mode: 'tab', pages: [focused, other] })).toEqual({
+      kind: 'browser',
+      pageId: other.pageId,
+    })
+  })
+
+  it('preserves native Desktop silence only for its local renderer', () => {
+    const input = { ...base, runtime: 'desktop' as const, mode: 'tab' as const, browser: false }
+    expect(decideLane(input)).toEqual({ kind: 'native', reason: 'browser-disabled' })
+    expect(decideLane({ ...input, pages: [{ ...focused, hostDesktop: true }] })).toEqual({
+      kind: 'silent',
+      reason: 'watching-tab',
+    })
+  })
+
   it('never silences in never mode', () => {
     expect(decideLane({ ...base, runtime: 'web', mode: 'never' })).toEqual({
       kind: 'browser',

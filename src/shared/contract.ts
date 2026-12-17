@@ -213,10 +213,14 @@ export interface PageReport {
   readonly sessionId: string | null
   readonly path: string
   readonly runtime: Runtime
+  /** Random browser-profile/origin group; never an authentication credential. */
+  readonly receiverId?: string | undefined
   /** Optional for wire compatibility with pages that predate the field. */
   readonly permission?: PagePermission
-  /** False when a Firefox page still needs the compatibility preference. */
+  /** False when this page cannot present through the browser lane. */
   readonly browserReady?: boolean
+  /** False for Windows Firefox where the active profile's click path is unknown. */
+  readonly clickReady?: boolean | undefined
   /**
    * True once this page has held a delivery stream in its lifetime.
    *
@@ -295,6 +299,9 @@ export interface PageStatus {
   readonly streams: number
   readonly seq: number
   readonly lastSeenAgeMs: number
+  readonly permission?: PagePermission
+  readonly browserReady?: boolean
+  readonly clickReady?: boolean
 }
 
 /** Native backend facts in `/status`. */
@@ -405,6 +412,9 @@ export interface Problem {
 
 /** Fixed page-id shape; the client generates it, the host enforces its bounds. */
 export const PAGE_ID_PATTERN = /^p_[0-9a-f]{16}$/
+
+/** A receiver ID is 128 random bits without a device or network fingerprint. */
+export const RECEIVER_ID_PATTERN = /^r_[0-9a-f]{32}$/
 
 /** Fixed delivery-id shape. */
 export const DELIVERY_ID_PATTERN = /^d_[0-9a-f]{16}$/

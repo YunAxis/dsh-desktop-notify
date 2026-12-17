@@ -312,6 +312,9 @@ export async function compose(ctx: HostContext, config: PluginConfig): Promise<C
         streams: page.streams,
         seq: page.seq,
         lastSeenAgeMs: Math.max(0, now() - page.lastSeenMs),
+        permission: page.permission,
+        browserReady: page.browserReady,
+        clickReady: page.clickReady,
       })),
       native: {
         backend: backend?.kind ?? 'none',
@@ -354,8 +357,6 @@ export async function compose(ctx: HostContext, config: PluginConfig): Promise<C
     'pages-report': createPageReportHandler({ registry, limiter: reportLimiter, now, logger }),
     click: createClickHandler({
       token,
-      registry,
-      hub,
       deepLink,
       limiter: clickLimiter,
       runtime,
