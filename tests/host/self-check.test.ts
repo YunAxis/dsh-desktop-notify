@@ -5,7 +5,7 @@ import { describe, expect, it } from 'vitest'
 import { buildSelfCheck, type SelfCheckInput } from '../../src/host/self-check.ts'
 
 const good: SelfCheckInput = {
-  version: '3.0.0-rc.7',
+  version: '3.0.0-rc.8',
   dshVersion: '0.2.2-rc.5',
   tokenDegraded: false,
   routeCount: 10,
@@ -13,7 +13,7 @@ const good: SelfCheckInput = {
   swAsset: true,
   nativeBackend: 'win32-toast',
   nativeAvailable: true,
-  entryUrl: true,
+  entryReady: true,
 }
 
 describe('buildSelfCheck', () => {
@@ -43,7 +43,7 @@ describe('buildSelfCheck', () => {
       dshVersion: 'unknown',
       nativeBackend: 'none',
       nativeAvailable: false,
-      entryUrl: false,
+      entryReady: false,
     })
     expect(result.ok).toBe(true)
     expect(result.checks.find((check) => check.name === 'native')?.ok).toBe(false)
@@ -57,7 +57,7 @@ describe('buildSelfCheck', () => {
   })
 
   it('accepts the 0.3 release-candidate line', () => {
-    for (const dshVersion of ['0.3.0-rc.1', '0.3.0-rc.2', '0.3.0', '0.3.1']) {
+    for (const dshVersion of ['0.3.0-rc.1', '0.3.0-rc.2', '0.3.0-rc.3', '0.3.0', '0.3.1']) {
       const result = buildSelfCheck({ ...good, dshVersion })
       expect(result.ok, dshVersion).toBe(true)
       expect(result.checks.find((check) => check.name === 'dsh-version')?.ok).toBe(true)

@@ -4,7 +4,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { type Activator, createActivator } from '../../src/host/activator.ts'
 import type { LoggerLike } from '../../src/host/dsh.ts'
-import { EntryUrlCapture } from '../../src/host/entry-url.ts'
+import { buildDeepLink, type DeepLink } from '../../src/host/entry-url.ts'
 import type { Launcher } from '../../src/host/launcher.ts'
 import type { ClickRecord } from '../../src/host/ledger.ts'
 import { PageRegistry } from '../../src/host/page-registry.ts'
@@ -19,6 +19,7 @@ import { FakeResponse, fakeRequest } from './fake-http.ts'
 
 const NOW = 1_767_225_600_000
 const ORIGIN = 'http://127.0.0.1:3080'
+const deepLink: DeepLink = (target) => buildDeepLink(ORIGIN, target)
 const SECRET = new Uint8Array(32).fill(3)
 const pageId = makePageId(() => 0xcd / 256)
 
@@ -44,22 +45,17 @@ function tokenService() {
 
 function clickSetup(runtime: Runtime = 'web') {
   const token = tokenService()
-  const registry = new PageRegistry({ now: () => NOW })
-  const hub = { sendNavigate: vi.fn(() => true) } as unknown as SseHub
-  const entry = new EntryUrlCapture(() => ORIGIN)
   const clicks: ClickRecord[] = []
   const handler = createClickHandler({
     token,
-    registry,
-    hub,
-    entry,
+    deepLink,
     limiter: createRateLimiter({ windowMs: 60_000, limit: 2 }),
     runtime: () => runtime,
     now: () => NOW,
     makeClickId: () => 'c_0123456789abcdef' as ClickId,
     recordClick: (row) => clicks.push(row),
   })
-  return { token, registry, hub, entry, handler, clicks }
+  return { token, handler, clicks }
 }
 
 describe('createClickHandler', () => {
@@ -84,53 +80,6 @@ describe('createClickHandler', () => {
     expect(response.statusCode).toBe(302)
     expect(response.headers.get('location')).toBe('https://example.com/%E4%BD%A0%E5%A5%BD')
     expect(test.clicks).toMatchObject([{ entry: 'http', result: 'navigated', targetKind: 'url' }])
-  })
-
-  it('delivers and sends the system tab into DSH when a page exists', async () => {
-    const test = clickSetup()
-    test.registry.attach(pageId)
-    test.registry.report(pageId, {
-      seq: 1,
-      focused: false,
-      visibility: 'visible',
-      sessionId: null,
-      path: '/',
-      runtime: 'web',
-    })
-    const raw = test.token.issue({ kind: 'session', sessionId: 'session-a' })
-    const response = new FakeResponse()
-    await test.handler(fakeRequest({ url: `/dnotify/click?t=${raw}` }), response.asResponse())
-    // The OS already opened this tab; a static explanation would park the user
-    // there. The existing page switches over SSE and the tab lands in DSH.
-    expect(response.statusCode).toBe(302)
-    expect(response.headers.get('location')).toBe(`${ORIGIN}/#dsh-notify=session%3Asession-a`)
-    expect(test.hub.sendNavigate).toHaveBeenCalledTimes(1)
-    expect(test.clicks).toMatchObject([
-      { entry: 'http', result: 'navigated', targetKind: 'session', pageId: pageId },
-    ])
-  })
-
-  it('sends a token-free navigate command to the attached page', async () => {
-    const test = clickSetup()
-    test.entry.capture(`${ORIGIN}/`, [
-      { label: 'dsh web', url: `${ORIGIN}/?token=secret`, open: true },
-    ])
-    test.registry.attach(pageId)
-    test.registry.report(pageId, {
-      seq: 1,
-      focused: false,
-      visibility: 'visible',
-      sessionId: null,
-      path: '/',
-      runtime: 'web',
-    })
-    const raw = test.token.issue({ kind: 'session', sessionId: 'session-a' })
-    const response = new FakeResponse()
-    await test.handler(fakeRequest({ url: `/dnotify/click?t=${raw}` }), response.asResponse())
-    expect(test.hub.sendNavigate).toHaveBeenCalledWith(
-      pageId,
-      expect.objectContaining({ deepLink: `${ORIGIN}/#dsh-notify=session%3Asession-a` }),
-    )
   })
 
   it('rejects a missing token, an expired token, and a desktop runtime', async () => {
@@ -163,6 +112,18 @@ describe('createClickHandler', () => {
     expect(desktopResponse.body).toContain('/desktop-unsupported')
   })
 
+  it('bounds admission work for invalid capabilities too', async () => {
+    const test = clickSetup()
+    for (const expected of [403, 403, 429]) {
+      const response = new FakeResponse()
+      await test.handler(
+        fakeRequest({ url: '/dnotify/click?t=placeholder' }),
+        response.asResponse(),
+      )
+      expect(response.statusCode).toBe(expected)
+    }
+  })
+
   it('rate limits repeated entrances', async () => {
     const test = clickSetup()
     const raw = test.token.issue({ kind: 'none' })
@@ -177,54 +138,18 @@ describe('createClickHandler', () => {
     expect(limited.headers.get('retry-after')).toBe('60')
   })
 
-  it('rejects a second click of a notification that already navigated', async () => {
+  it('rejects a second click after routing the OS-opened tab to DSH', async () => {
     const test = clickSetup()
-    test.registry.attach(pageId)
-    test.registry.report(pageId, {
-      seq: 1,
-      focused: false,
-      visibility: 'visible',
-      sessionId: null,
-      path: '/',
-      runtime: 'web',
-    })
     const raw = test.token.issue({ kind: 'session', sessionId: 'session-a' })
     const first = new FakeResponse()
     await test.handler(fakeRequest({ url: `/dnotify/click?t=${raw}` }), first.asResponse())
     expect(first.statusCode).toBe(302)
+    expect(first.headers.get('location')).toBe(`${ORIGIN}/#dsh-notify=session%3Asession-a`)
+    expect(test.clicks).toMatchObject([{ entry: 'http', result: 'navigated', pageId: null }])
     const replay = new FakeResponse()
     await test.handler(fakeRequest({ url: `/dnotify/click?t=${raw}` }), replay.asResponse())
     expect(replay.statusCode).toBe(409)
     expect(replay.body).toContain('/token-reused')
-    expect(test.hub.sendNavigate).toHaveBeenCalledTimes(1)
-  })
-
-  it('still sends the tab to the target when the page vanished mid-click', async () => {
-    const test = clickSetup()
-    test.registry.attach(pageId)
-    test.registry.report(pageId, {
-      seq: 1,
-      focused: false,
-      visibility: 'visible',
-      sessionId: null,
-      path: '/',
-      runtime: 'web',
-    })
-    vi.mocked(test.hub.sendNavigate).mockReturnValue(false)
-    const raw = test.token.issue({ kind: 'session', sessionId: 'session-a' })
-    const first = new FakeResponse()
-    await test.handler(fakeRequest({ url: `/dnotify/click?t=${raw}` }), first.asResponse())
-    // The tab is a working entrance even when the SSE write failed.
-    expect(first.statusCode).toBe(302)
-    expect(first.headers.get('location')).toBe(`${ORIGIN}/#dsh-notify=session%3Asession-a`)
-    expect(test.clicks).toMatchObject([{ entry: 'http', result: 'not-ready', pageId: pageId }])
-    // The tab already navigated, so the click has an effect: the token stays
-    // spent and a second click cannot open another navigation.
-    const second = new FakeResponse()
-    await test.handler(fakeRequest({ url: `/dnotify/click?t=${raw}` }), second.asResponse())
-    expect(second.statusCode).toBe(409)
-    expect(second.body).toContain('/token-reused')
-    expect(test.hub.sendNavigate).toHaveBeenCalledTimes(1)
   })
 })
 
@@ -233,11 +158,10 @@ function activateSetup(runtime: Runtime = 'web') {
   const registry = new PageRegistry({ now: () => NOW })
   const hub = { sendNavigate: vi.fn(() => true) } as unknown as SseHub
   const launcher = { open: vi.fn(async () => ({ ok: true as const })) } as unknown as Launcher
-  const entry = new EntryUrlCapture(() => ORIGIN)
   const activator = createActivator({
     registry,
     hub,
-    entry,
+    deepLink,
     launcher,
     now: () => NOW,
     log: logger,
@@ -268,7 +192,7 @@ describe('createActivateHandler', () => {
     expect(test.launcher.open).toHaveBeenCalledWith(`${ORIGIN}/#dsh-notify=session%3Asession-a`)
   })
 
-  it('reports delivered with the page id when a page accepts the navigation', async () => {
+  it('opens on the host without navigating an attached LAN page', async () => {
     const test = activateSetup()
     test.registry.attach(pageId)
     test.registry.report(pageId, {
@@ -286,20 +210,26 @@ describe('createActivateHandler', () => {
       response.asResponse(),
     )
     expect(response.statusCode).toBe(200)
-    expect(JSON.parse(response.body)).toEqual({ plan: 'delivered', delivered: true, pageId })
+    expect(JSON.parse(response.body)).toEqual({ plan: 'opened' })
+    expect(test.launcher.open).toHaveBeenCalledWith(`${ORIGIN}/#dsh-notify=session%3Asession-a`)
+    expect(test.hub.sendNavigate).not.toHaveBeenCalled()
   })
 
   it('keeps the token spent when a raised desktop window outlives a failed delivery', async () => {
     const test = activateSetup('desktop')
     test.registry.attach(pageId)
-    test.registry.report(pageId, {
-      seq: 1,
-      focused: true,
-      visibility: 'visible',
-      sessionId: null,
-      path: '/',
-      runtime: 'desktop',
-    })
+    test.registry.report(
+      pageId,
+      {
+        seq: 1,
+        focused: true,
+        visibility: 'visible',
+        sessionId: null,
+        path: '/',
+        runtime: 'desktop',
+      },
+      true,
+    )
     vi.mocked(test.hub.sendNavigate).mockReturnValue(false)
     const raw = test.token.issue({ kind: 'session', sessionId: 'session-a' })
     const first = new FakeResponse()

@@ -4,10 +4,9 @@
 /**
  * The browser half of the plugin.
  *
- * One page load owns one page id, one presence reporter, and one delivery
- * stream. The page shows notifications through the service worker so a click
- * survives the page being closed; on desktop the host uses the native lane and
- * this half only reports presence and executes `navigate` commands.
+ * A page owns one presence reporter and delivery stream. Page notifications
+ * keep their click handler in the page; web browsers without that surface
+ * can use the plugin's dedicated service worker.
  */
 
 import {
@@ -19,35 +18,34 @@ import {
   type Runtime,
 } from '../shared/contract.ts'
 import { makePageId } from '../shared/ids.ts'
+import { confirmChatGptRelogin } from './chatgpt-relogin.ts'
 import { readDeepLink, withoutDeepLink } from './deeplink.ts'
 import { asClientContext, type SessionsLike, serviceOf } from './dsh-ctx.ts'
 import { createEventStream } from './event-stream.ts'
-import { isFirefoxOnWindows, readFirefoxPref } from './firefox-pref.ts'
+import { isFirefoxOnWindows } from './firefox-pref.ts'
 import type { NavigateOutcome } from './navigate.ts'
 import { createNavigationQueue } from './navigation-queue.ts'
-import { type NotificationRegistration, showDelivery } from './notify.ts'
 import {
   createPageNotifier,
   type PageNotificationFailure,
   type PageNotifier,
   pageLaneUnavailable,
 } from './page-notify.ts'
-import { installPermissionPrompt, watchPermission } from './permission-prompt.ts'
+import { installPermissionPrompt } from './permission-prompt.ts'
+import { readPermissionState, watchPermission } from './permission-state.ts'
 import { createPresence, type Presence } from './presence.ts'
 import { raiseDesktopWindow } from './raise.ts'
+import { createReceiver } from './receiver.ts'
 import { postPageReport } from './report.ts'
 import { detectRuntime } from './runtime.ts'
 import { createSessionTracker } from './session-tracker.ts'
 import { type ReactLike, registerSettingsUi } from './settings-ui.ts'
 import { reportStartup } from './startup.ts'
-import { parseNavigateMessage } from './sw-message.ts'
-import { createServiceWorkerRegistrar, type ServiceWorkerRegistrar } from './sw-register.ts'
+import { createNotificationWorker, type NotificationWorker } from './sw-client.ts'
 
 const ACK_ENDPOINT = '/dnotify/ack'
-const SW_URL = '/dnotify/sw.js'
 /** How long the desktop page lane steps aside after a failed show. */
 const PAGE_LANE_RETRY_MS = 60_000
-const READY_TIMEOUT_MS = 3_000
 const ACK_TIMEOUT_MS = 1_500
 
 function postAck(report: AckReport): void {
@@ -69,21 +67,6 @@ function resultOf(outcome: NavigateOutcome): AckResult {
   return outcome.reason === 'not-ready' ? 'not-ready' : 'open-failed'
 }
 
-async function registrationWithin(ms: number): Promise<NotificationRegistration | null> {
-  if (!('serviceWorker' in navigator)) return null
-  try {
-    const ready = await Promise.race([
-      navigator.serviceWorker.ready,
-      new Promise<null>((resolve) => {
-        setTimeout(() => resolve(null), ms)
-      }),
-    ])
-    return ready === null ? null : (ready as unknown as NotificationRegistration)
-  } catch {
-    return null
-  }
-}
-
 /**
  * Load the browser half. Called by the shell's client module loader; the same
  * function is registered by `register.ts`. `ui.react` is the shell's React
@@ -96,17 +79,17 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
   const sessions = serviceOf<SessionsLike>(ctx, 'sessions')
   const navigation = createNavigationQueue(ctx)
 
-  let reportNow: () => void = () => undefined
-  let browserReady = !isFirefoxOnWindows()
+  const firefoxWindows = runtime === 'web' && isFirefoxOnWindows()
+  let refreshPresence: () => void = () => undefined
+  const receiver = createReceiver(window, () => refreshPresence())
+  let browserReady = true
   let pageLaneTimer: ReturnType<typeof setTimeout> | null = null
-  let swRegistrar: ServiceWorkerRegistrar | null = null
+  let disposed = false
   /** Connections this page has held; the first one is the load-time report. */
   let helloCount = 0
   const tracker = createSessionTracker({
     sessions,
-    onChange: () => {
-      reportNow()
-    },
+    onChange: () => refreshPresence(),
   })
 
   // Set once the stream exists: a report response can ask for a rebuild.
@@ -119,7 +102,11 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
     window,
     location,
     getSessionId: () => tracker.current(),
+    getReceiverId: receiver.current,
+    ...(runtime === 'web' ? { getPermission: readPermissionState } : {}),
     getBrowserReady: () => browserReady,
+    // The host's default profile is not proof of this browser's click path.
+    getClickReady: () => !firefoxWindows,
     // A page that already streamed is not a fresh visitor after a host
     // restart; the bit lets the report ask for a rebuild.
     getResume: () => helloCount > 0,
@@ -131,9 +118,7 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
       })
     },
   })
-  reportNow = () => {
-    presence.reportNow()
-  }
+  refreshPresence = presence.refresh
 
   const retirePageLane = (reason: PageNotificationFailure): void => {
     // A surface that cannot construct a notification would swallow every
@@ -141,14 +126,14 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
     // too (or on desktop, which has no worker), step aside for one retry
     // window; the host falls back to the native backend while this page
     // reports itself unable to present.
-    if (!pageLaneUnavailable(reason) || !browserReady) return
+    if (disposed || !pageLaneUnavailable(reason) || !browserReady) return
     browserReady = false
-    reportNow()
+    refreshPresence()
     if (pageLaneTimer !== null) clearTimeout(pageLaneTimer)
     pageLaneTimer = setTimeout(() => {
       pageLaneTimer = null
       browserReady = true
-      reportNow()
+      refreshPresence()
     }, PAGE_LANE_RETRY_MS)
   }
 
@@ -161,21 +146,19 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
     // renderer still starts at `default`. One request at load makes the
     // page-level notification lane usable without a polling loop.
     void Notification.requestPermission().then(() => {
-      reportNow()
-    })
-  }
-
-  if (runtime === 'web' && isFirefoxOnWindows()) {
-    void readFirefoxPref().then((snapshot) => {
-      // Only a same-machine profile that the host can actually manage may
-      // gate the browser lane. A remote browser or an unreadable local
-      // profile is a manual limitation, not a reason to disable notifications.
-      browserReady = snapshot === null ? true : !(snapshot.writable && !snapshot.configured)
-      reportNow()
+      refreshPresence()
     })
   }
 
   const pageNotifier: PageNotifier = createPageNotifier({
+    ...(runtime === 'web'
+      ? {
+          permission: () => {
+            const state = readPermissionState()
+            return state === 'insecure' ? 'unsupported' : state
+          },
+        }
+      : {}),
     focus: () => {
       // Electron hides the window on close; a renderer focus call cannot show
       // it. Ask the host for the shell's own raise entrance before restoring
@@ -214,32 +197,48 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
   if (ui !== undefined) {
     registerSettingsUi(ctx, { react: ui.react as ReactLike })
   }
-  void reportStartup()
   if (runtime === 'web') {
     installPermissionPrompt(ctx)
   }
 
   const stopPermissionReporting =
-    runtime === 'web'
-      ? watchPermission(() => {
-          presence.reportNow()
+    runtime === 'web' ? watchPermission(presence.refresh) : () => undefined
+
+  const worker =
+    runtime === 'web' && window.isSecureContext !== false && 'serviceWorker' in navigator
+      ? createNotificationWorker({
+          container: navigator.serviceWorker,
+          origin: location.origin,
+          onlineTarget: window,
+          onNavigate: ({ message, target }) => {
+            navigation.dispatch(target, (outcome) => {
+              postAck({
+                clickId: message.clickId,
+                deliveryId: message.deliveryId,
+                entry: 'browser-sw',
+                result: resultOf(outcome),
+                detail: outcome.ok ? target.kind : outcome.reason,
+                targetKind: target.kind,
+              })
+            })
+          },
         })
-      : () => undefined
+      : null
 
   const stream = createEventStream({
     pageId,
     document,
     window,
-    onHello: () => {
+    onChatGptCheck: (check, signal) => {
+      void confirmChatGptRelogin(check, pageId, signal)
+    },
+    onHello: (hello) => {
       // Re-announce after a reconnect: a delivery decision must not depend on
       // a report that only happened before the connection dropped.
-      presence.reportNow()
-      // The first hello closes over the connection the load-time report
-      // covers. A later one is a reconnect, which is how a host restart
-      // reaches this page, and the new host's brief is still waiting for the
-      // market count.
+      if (helloCount === 0) presence.reportNow()
+      else presence.refresh()
       helloCount += 1
-      if (helloCount > 1) void reportStartup()
+      void reportStartup(hello)
     },
     onPing: () => {
       // The host's keepalive is the only clock this page needs: it answers
@@ -252,10 +251,10 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
       // The host is unloading the plugin: dismiss what this page still shows
       // and what the worker posted, so nothing stale survives the restart.
       pageNotifier.closeAll()
-      void closeServiceWorkerNotifications()
+      void worker?.closeNotifications()
     },
     onDelivery: (delivery: Delivery) => {
-      void presentDelivery(runtime, delivery, pageNotifier, retirePageLane)
+      void presentDelivery(runtime, delivery, pageNotifier, retirePageLane, worker)
     },
     onNavigate: (command) => {
       raiseDesktopWindow()
@@ -264,33 +263,6 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
   })
   requestReconnect = () => {
     stream.reconnect()
-  }
-
-  const onWorkerMessage = (event: MessageEvent): void => {
-    const parsed = parseNavigateMessage(event.data)
-    if (parsed === null) return
-    navigation.dispatch(parsed.target, (outcome) => {
-      postAck({
-        clickId: parsed.message.clickId,
-        deliveryId: parsed.message.deliveryId,
-        entry: 'browser-sw',
-        result: resultOf(outcome),
-        detail: outcome.ok ? parsed.target.kind : outcome.reason,
-        targetKind: parsed.target.kind,
-      })
-    })
-  }
-
-  if (runtime === 'web' && 'serviceWorker' in navigator) {
-    // Registration races a host restart: a 502 at load time must not disable
-    // the worker fallback for the life of the page. The registrar retries with
-    // a capped ladder, resets on `online`, and stops with this page.
-    swRegistrar = createServiceWorkerRegistrar({
-      register: () => navigator.serviceWorker.register(SW_URL, { scope: '/' }),
-      onlineTarget: window,
-    })
-    swRegistrar.start()
-    navigator.serviceWorker.addEventListener('message', onWorkerMessage)
   }
 
   // A link opened by the OS carries its target in the fragment; consume it
@@ -303,7 +275,7 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
     } catch {
       // A sandboxed page may refuse history writes; navigating still works.
     }
-    navigation.dispatch(initialTarget)
+    if (initialTarget.kind !== 'url') navigation.dispatch(initialTarget)
   }
 
   stream.start()
@@ -311,14 +283,13 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
 
   ctx.effect(
     () => () => {
+      disposed = true
       navigation.dispose()
       presence.dispose()
+      receiver.dispose()
       stream.dispose()
       tracker.dispose()
-      if (runtime === 'web' && 'serviceWorker' in navigator) {
-        navigator.serviceWorker.removeEventListener('message', onWorkerMessage)
-      }
-      swRegistrar?.dispose()
+      worker?.dispose()
       window.removeEventListener('pagehide', closePageNotifications)
       stopPermissionReporting()
       if (pageLaneTimer !== null) clearTimeout(pageLaneTimer)
@@ -328,38 +299,21 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
   )
 }
 
-/** Close the worker's notifications; the browser owns what it keeps afterwards. */
-async function closeServiceWorkerNotifications(): Promise<void> {
-  if (!('serviceWorker' in navigator)) return
-  try {
-    const registration = await navigator.serviceWorker.getRegistration('/')
-    const notifications = registration === undefined ? [] : await registration.getNotifications()
-    for (const notification of notifications) notification.close()
-  } catch {
-    // A missing registration or permission only leaves the history as it was.
-  }
-}
-
 export async function presentDelivery(
   runtime: Runtime,
   delivery: Delivery,
   pageNotifier: PageNotifier,
   onUnavailable: (reason: PageNotificationFailure) => void,
+  worker: Pick<NotificationWorker, 'show'> | null = null,
 ): Promise<void> {
   // The page path keeps the click handler in the page. On desktop this is the
   // only path that can avoid opening a browser: Electron still shows the
   // Notification, but the click stays in the page and can switch the session.
   const pageResult = pageNotifier.show(delivery)
   if (pageResult.shown) return
-  if (runtime === 'web' && pageResult.reason === 'show-failed') {
-    // The worker is the web fallback. Only if it is unavailable or its show
-    // also fails should the host hear that this page lane cannot currently
-    // display notifications.
-    const registration = await registrationWithin(READY_TIMEOUT_MS)
-    if (registration !== null) {
-      const fallback = await showDelivery(registration, delivery)
-      if (fallback.shown) return
-    }
+  if (runtime === 'web' && pageResult.reason === 'show-failed' && worker !== null) {
+    const fallback = await worker.show(delivery)
+    if (fallback.shown) return
   }
   onUnavailable(pageResult.reason)
 }

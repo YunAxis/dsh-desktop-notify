@@ -13,9 +13,9 @@
  *
  * Failure policy is fail-closed: a journal that cannot be read, and a write
  * that fails, refuse further reservations instead of silently reopening a
- * replay window. A crash can leave a partial last line, which the replay
- * discards because an interrupted append never wrote its newline; a malformed
- * complete line is corruption, not a crash artifact, and fails closed.
+ * replay window. A crash can leave a partial last line. Replay repairs that
+ * tail before accepting another append; a malformed complete line is
+ * corruption, not a crash artifact, and fails closed.
  */
 
 import {
@@ -77,13 +77,18 @@ function parseRecord(line: string): ReservationRecord | null {
   return { jti, expiresAtMs, release: false }
 }
 
-function isMissing(error: unknown): boolean {
-  return (
-    typeof error === 'object' &&
-    error !== null &&
-    'code' in error &&
-    (error as { code?: unknown }).code === 'ENOENT'
-  )
+function errorCode(error: unknown): unknown {
+  return typeof error === 'object' && error !== null && 'code' in error ? error.code : undefined
+}
+
+function writeAll(handle: number, text: string): void {
+  const bytes = Buffer.from(text, 'utf8')
+  let offset = 0
+  while (offset < bytes.length) {
+    const written = writeSync(handle, bytes, offset, bytes.length - offset)
+    if (written <= 0) throw new Error('short write in the token journal')
+    offset += written
+  }
 }
 
 let temporaryCounter = 0
@@ -153,14 +158,12 @@ export class ConsumedStore {
     try {
       text = readFileSync(this.path as string, 'utf8')
     } catch (error) {
-      if (isMissing(error)) return
+      if (errorCode(error) === 'ENOENT') return
       this.unusable = true
       return
     }
     const lines = text.split('\n')
-    // The final element is either the empty tail after a completed newline or
-    // a partially written append; both carry no complete record.
-    lines.pop()
+    const hasPartialTail = lines.pop() !== ''
     for (const line of lines) {
       if (line.trim() === '') continue
       const record = parseRecord(line)
@@ -174,7 +177,9 @@ export class ConsumedStore {
     }
     if (this.unusable) return
     this.prune(this.now())
-    if (this.lines > Math.max(COMPACT_MIN_LINES, this.entries.size * 4)) {
+    // Ignoring a torn tail in memory alone lets the next append turn it into
+    // a corrupt complete line. Replace the journal before any new reservation.
+    if (hasPartialTail || this.lines > Math.max(COMPACT_MIN_LINES, this.entries.size * 4)) {
       this.compact()
     }
   }
@@ -199,12 +204,15 @@ export class ConsumedStore {
     const line = record.release
       ? JSON.stringify({ j: record.jti, r: 1 })
       : JSON.stringify({ j: record.jti, e: record.expiresAtMs })
+    const directory = dirname(path)
     let handle: number | undefined
     try {
-      mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
+      mkdirSync(directory, { recursive: true, mode: 0o700 })
       handle = openSync(path, 'a', 0o600)
-      writeSync(handle, `${line}\n`, undefined, 'utf8')
+      writeAll(handle, `${line}\n`)
       fsyncSync(handle)
+      // The first record may also have created the journal's directory entry.
+      if (this.lines === 0) this.syncDirectory(directory)
       return true
     } catch {
       return false
@@ -236,42 +244,44 @@ export class ConsumedStore {
       .map(([jti, expiresAtMs]) => JSON.stringify({ j: jti, e: expiresAtMs }))
       .join('\n')}\n`
     const temporary = `${path}.${process.pid}.${String(++temporaryCounter)}.tmp`
+    let ownsTemporary = false
     try {
       const handle = openSync(temporary, 'wx', 0o600)
+      ownsTemporary = true
       try {
-        const bytes = Buffer.from(body, 'utf8')
-        let offset = 0
-        while (offset < bytes.length) {
-          const written = writeSync(handle, bytes, offset, bytes.length - offset)
-          if (written <= 0) throw new Error('short write while compacting the token journal')
-          offset += written
-        }
+        writeAll(handle, body)
         fsyncSync(handle)
       } finally {
         closeSync(handle)
       }
       renameSync(temporary, path)
+      ownsTemporary = false
       this.syncDirectory(dirname(path))
       this.lines = this.entries.size
     } catch {
       this.unusable = true
-      try {
-        unlinkSync(temporary)
-      } catch {
-        // Nothing to clean up when the temporary file was never created.
+      if (ownsTemporary) {
+        try {
+          unlinkSync(temporary)
+        } catch {
+          // Failure to clean up an unpublished file cannot reset reservations.
+        }
       }
     }
   }
 
-  /** Best-effort directory fsync; not every platform or filesystem supports it. */
+  /** Sync directory entries where the platform and filesystem support it. */
   private syncDirectory(directory: string): void {
     if (process.platform === 'win32') return
     let handle: number | undefined
     try {
       handle = openSync(directory, constants.O_RDONLY)
-      fsyncSync(handle)
-    } catch {
-      // The data file itself is already fsynced; directory semantics differ by filesystem.
+      try {
+        fsyncSync(handle)
+      } catch (error) {
+        const code = errorCode(error)
+        if (code !== 'EINVAL' && code !== 'ENOTSUP' && code !== 'EOPNOTSUPP') throw error
+      }
     } finally {
       if (handle !== undefined) {
         try {

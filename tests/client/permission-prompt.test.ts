@@ -5,25 +5,37 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { ClientContext } from '../../src/client/dsh-ctx.ts'
 import {
   installPermissionPrompt,
-  readPermissionState,
-  requestNotificationPermission,
-  watchPermission,
+  type PermissionPromptOptions,
 } from '../../src/client/permission-prompt.ts'
 
-/** 只实现通知提示所触碰接口的最小 DOM 节点。 */
-class FakeNode {
-  readonly tagName: string
+class FakeNode extends EventTarget {
   readonly attributes = new Map<string, string>()
   readonly children: FakeNode[] = []
   parent: FakeNode | null = null
   className = ''
   id = ''
   textContent = ''
-  isConnected = true
-  focused = false
+  type = ''
+  disabled = false
 
-  constructor(tagName: string) {
-    this.tagName = tagName
+  constructor(
+    readonly tagName: string,
+    private readonly document: FakeDocument,
+  ) {
+    super()
+  }
+
+  get isConnected(): boolean {
+    return this.parent?.isConnected ?? this.tagName === 'body'
+  }
+
+  get parentNode(): FakeNode | null {
+    return this.parent
+  }
+
+  prepend(node: FakeNode): void {
+    node.parent = this
+    this.children.unshift(node)
   }
 
   setAttribute(name: string, value: string): void {
@@ -33,7 +45,6 @@ class FakeNode {
   append(...nodes: FakeNode[]): void {
     for (const node of nodes) {
       node.parent = this
-      node.isConnected = true
       this.children.push(node)
     }
   }
@@ -43,176 +54,321 @@ class FakeNode {
     const index = this.parent.children.indexOf(this)
     if (index >= 0) this.parent.children.splice(index, 1)
     this.parent = null
-    this.isConnected = false
   }
 
-  addEventListener(): void {}
+  contains(node: FakeNode | null): boolean {
+    return node !== null && (node === this || this.children.some((child) => child.contains(node)))
+  }
 
   focus(): void {
-    this.focused = true
+    this.document.activeElement = this
+  }
+
+  click(): void {
+    if (!this.disabled) this.dispatchEvent(new Event('click'))
   }
 }
 
-function fakePromptDocument(): { document: Record<string, unknown>; body: FakeNode } {
-  const body = new FakeNode('body')
-  const head = new FakeNode('head')
+class FakeDocument extends EventTarget {
+  readonly body = new FakeNode('body', this)
+  readonly head = new FakeNode('head', this)
+  activeElement: FakeNode | null = null
+
+  getElementById(id: string): FakeNode | null {
+    return this.head.children.find((node) => node.id === id) ?? null
+  }
+
+  createElement(tagName: string): FakeNode {
+    return new FakeNode(tagName, this)
+  }
+}
+
+function fakeStorage() {
+  const entries = new Map<string, string>()
   return {
-    body,
-    document: {
-      activeElement: null,
-      body,
-      head,
-      getElementById: () => null,
-      createElement: (tagName: string) => new FakeNode(tagName),
-      addEventListener: vi.fn(),
-      removeEventListener: vi.fn(),
-    },
+    entries,
+    getItem: (key: string) => entries.get(key) ?? null,
+    setItem: (key: string, value: string) => entries.set(key, value),
+    removeItem: (key: string) => entries.delete(key),
   }
 }
 
-function textOf(node: FakeNode): string {
-  const own = node.textContent.length > 0 ? [node.textContent] : []
-  return [...own, ...node.children.map((child) => textOf(child))].join(' ')
-}
+const cleanups: (() => void)[] = []
 
-function buttonsOf(node: FakeNode): FakeNode[] {
-  const found: FakeNode[] = node.tagName === 'button' ? [node] : []
-  for (const child of node.children) found.push(...buttonsOf(child))
-  return found
-}
-
-afterEach(() => {
-  vi.unstubAllGlobals()
-})
-
-describe('notification permission', () => {
-  it('maps the three Notification states and the missing API', () => {
-    vi.stubGlobal('Notification', { permission: 'granted' })
-    expect(readPermissionState()).toBe('granted')
-    vi.stubGlobal('Notification', { permission: 'denied' })
-    expect(readPermissionState()).toBe('denied')
-    vi.stubGlobal('Notification', { permission: 'default' })
-    expect(readPermissionState()).toBe('default')
-    vi.unstubAllGlobals()
-    expect(readPermissionState()).toBe('unsupported')
+function page(options?: {
+  readonly permission?: NotificationPermission
+  readonly secure?: boolean
+  readonly storage?: ReturnType<typeof fakeStorage> | null
+}) {
+  const document = new FakeDocument()
+  const window = Object.assign(new EventTarget(), { isSecureContext: options?.secure ?? true })
+  const storage = options?.storage === undefined ? fakeStorage() : options.storage
+  Object.defineProperty(window, 'localStorage', {
+    get: () => {
+      if (storage === null) throw new Error('storage disabled')
+      return storage
+    },
   })
+  const notification = { permission: options?.permission ?? 'default' }
+  vi.stubGlobal('window', window)
+  vi.stubGlobal('document', document)
+  vi.stubGlobal('HTMLElement', FakeNode)
+  vi.stubGlobal('navigator', {})
+  vi.stubGlobal('Notification', notification)
 
-  it('reports an insecure context instead of denied, default, or unsupported', () => {
-    vi.stubGlobal('window', { isSecureContext: false })
-    vi.stubGlobal('Notification', { permission: 'denied' })
-    expect(readPermissionState()).toBe('insecure')
-    vi.stubGlobal('Notification', { permission: 'default' })
-    expect(readPermissionState()).toBe('insecure')
-    vi.stubGlobal('Notification', { permission: 'granted' })
-    expect(readPermissionState()).toBe('insecure')
-    vi.unstubAllGlobals()
-    vi.stubGlobal('window', { isSecureContext: false })
-    expect(readPermissionState()).toBe('insecure')
-  })
-
-  it('still reports the real permission when the context is secure', () => {
-    vi.stubGlobal('window', { isSecureContext: true })
-    vi.stubGlobal('Notification', { permission: 'denied' })
-    expect(readPermissionState()).toBe('denied')
-    vi.stubGlobal('window', {})
-    expect(readPermissionState()).toBe('denied')
-  })
-
-  it('normalizes a browser request result', async () => {
-    vi.stubGlobal('Notification', {
-      permission: 'default',
-      requestPermission: async () => 'granted',
-    })
-    await expect(requestNotificationPermission()).resolves.toBe('granted')
-    vi.stubGlobal('Notification', {
-      permission: 'default',
-      requestPermission: async () => 'denied',
-    })
-    await expect(requestNotificationPermission()).resolves.toBe('denied')
-  })
-
-  it('does not ask the browser in an insecure context', async () => {
-    const requestPermission = vi.fn(async () => 'granted')
-    vi.stubGlobal('window', { isSecureContext: false })
-    vi.stubGlobal('Notification', { permission: 'denied', requestPermission })
-    await expect(requestNotificationPermission()).resolves.toBe('insecure')
-    expect(requestPermission).not.toHaveBeenCalled()
-  })
-
-  it('explains an insecure context without a settings action', () => {
-    const { document, body } = fakePromptDocument()
-    const request = vi.fn(async () => 'insecure' as const)
-    vi.stubGlobal('window', {
-      isSecureContext: false,
-      addEventListener: vi.fn(),
-      removeEventListener: vi.fn(),
-    })
-    vi.stubGlobal('document', document)
-    vi.stubGlobal('navigator', {})
-    // 浏览器在这个环境通常把权限报告为 denied，不能据此提示用户去改站点权限。
-    vi.stubGlobal('Notification', { permission: 'denied' })
-
-    let cleanup: (() => void) | undefined
-    const ctx = {
-      effect: (execute: () => unknown) => {
-        const dispose = execute()
-        if (typeof dispose === 'function') cleanup = dispose as () => void
-        return () => undefined
+  function install(promptOptions?: PermissionPromptOptions): () => void {
+    let dispose = (): void => undefined
+    const ctx: ClientContext = {
+      effect: (execute) => {
+        const result = execute()
+        if (typeof result === 'function') dispose = () => result()
+        return dispose
       },
       get: () => undefined,
       on: () => () => undefined,
-    } satisfies ClientContext
-    installPermissionPrompt(ctx, { request })
+    }
+    installPermissionPrompt(ctx, promptOptions)
+    cleanups.push(dispose)
+    return dispose
+  }
 
-    const root = body.children.find((node) => node.attributes.has('data-ddn-permission-prompt'))
-    expect(root).toBeDefined()
-    if (root === undefined) return
-    const text = textOf(root)
-    expect(text).toContain('当前页面不是安全上下文')
-    expect(text).toContain('HTTPS')
-    expect(text).toContain('localhost')
-    expect(text).toContain('SSH')
-    expect(text).toContain('反向代理')
-    expect(text).toContain('站点权限中允许通知不会生效')
-    expect(buttonsOf(root).map((button) => button.textContent)).toEqual(['关闭', '知道了'])
+  const modals = () =>
+    document.body.children.filter((node) => node.attributes.has('data-ddn-permission-prompt'))
+  return { window, document, notification, install, modals }
+}
+
+function textOf(node: FakeNode | undefined): string {
+  return node === undefined ? '' : [node.textContent, ...node.children.map(textOf)].join(' ')
+}
+
+function button(node: FakeNode | undefined, label: string): FakeNode | undefined {
+  if (node === undefined) return undefined
+  if (node.tagName === 'button' && node.textContent === label) return node
+  for (const child of node.children) {
+    const found = button(child, label)
+    if (found !== undefined) return found
+  }
+  return undefined
+}
+
+function dismiss(test: ReturnType<typeof page>, label = '稍后设置'): void {
+  const action = button(test.modals()[0], label)
+  expect(action).toBeDefined()
+  action?.click()
+  expect(test.modals()).toHaveLength(0)
+}
+
+afterEach(() => {
+  for (const cleanup of cleanups.splice(0)) cleanup()
+  vi.restoreAllMocks()
+  vi.unstubAllGlobals()
+})
+
+describe('notification permission prompt', () => {
+  it('explains insecure LAN access without a permission action', () => {
+    const test = page({ secure: false, permission: 'denied' })
+    const request = vi.fn(async () => 'insecure' as const)
+    test.install({ request })
+
+    const modal = test.modals()[0]
+    expect(textOf(modal)).toContain('当前页面不是安全上下文')
+    expect(textOf(modal)).toContain('HTTPS')
+    expect(textOf(modal)).toContain('localhost')
+    expect(textOf(modal)).toContain('SSH')
+    expect(textOf(modal)).toContain('站点权限')
+    expect(button(modal, '申请授权')).toBeUndefined()
+    dismiss(test, '知道了')
     expect(request).not.toHaveBeenCalled()
-    cleanup?.()
   })
 
-  it('does nothing outside a browser document', () => {
-    const ctx = {
-      effect: () => () => undefined,
-      get: () => undefined,
-      on: () => () => undefined,
-    } satisfies ClientContext
-    expect(() => installPermissionPrompt(ctx)).not.toThrow()
+  it('updates one modal when permission changes ahead of an older request result', async () => {
+    const test = page()
+    const previousFocus = test.document.createElement('button')
+    test.document.body.append(previousFocus)
+    previousFocus.focus()
+    const result = Promise.withResolvers<'default'>()
+    const request = vi.fn(() => result.promise)
+    test.install({ request })
+    const modal = test.modals()[0]
+    const accept = button(modal, '申请授权')
+    expect(accept).toBeDefined()
+    expect(request).not.toHaveBeenCalled()
+    accept?.click()
+    accept?.click()
+    expect(request).toHaveBeenCalledTimes(1)
+    expect(textOf(modal)).toContain('等待浏览器授权')
+
+    test.notification.permission = 'denied'
+    test.window.dispatchEvent(new Event('focus'))
+    expect(test.modals()).toEqual([modal])
+    expect(textOf(modal)).toContain('当前浏览器已拒绝通知')
+    expect(button(modal, '申请授权')).toBeUndefined()
+    result.resolve('default')
+    await result.promise
+    expect(test.modals()).toEqual([modal])
+    expect(textOf(modal)).toContain('当前浏览器已拒绝通知')
+
+    test.notification.permission = 'granted'
+    test.document.dispatchEvent(new Event('visibilitychange'))
+    expect(test.modals()).toHaveLength(0)
+    expect(test.document.activeElement).toBe(previousFocus)
   })
 
-  it('shares one PermissionStatus watcher with every consumer', async () => {
-    const notification = { permission: 'default' }
-    const status = { onchange: null as (() => void) | null }
-    const query = vi.fn(async () => status)
-    vi.stubGlobal('Notification', notification)
-    vi.stubGlobal('navigator', { permissions: { query } })
-    vi.stubGlobal('window', { addEventListener: vi.fn(), removeEventListener: vi.fn() })
-    vi.stubGlobal('document', { addEventListener: vi.fn(), removeEventListener: vi.fn() })
+  it('does not remount from a permission request after dismissal or disposal', async () => {
+    const test = page()
+    const result = Promise.withResolvers<'default'>()
+    const request = vi.fn(() => result.promise)
+    const off = test.install({ request })
+    const modal = test.modals()[0]
+    if (modal === undefined) throw new Error('expected permission dialog')
+    const removeKey = vi.spyOn(modal, 'removeEventListener')
+    button(modal, '申请授权')?.click()
+    const escapeKey = Object.assign(new Event('keydown', { cancelable: true }), { key: 'Escape' })
+    const consumed = vi.spyOn(escapeKey, 'stopPropagation')
+    test.document.dispatchEvent(escapeKey)
+    expect(escapeKey.defaultPrevented).toBe(false)
+    modal.dispatchEvent(escapeKey)
+    expect(consumed).toHaveBeenCalledOnce()
+    expect(escapeKey.defaultPrevented).toBe(true)
+    expect(test.modals()).toHaveLength(0)
+    result.resolve('default')
+    await result.promise
+    expect(test.modals()).toHaveLength(0)
 
-    const first: string[] = []
-    const second: string[] = []
-    const offFirst = watchPermission((state) => first.push(state))
-    const offSecond = watchPermission((state) => second.push(state))
-    expect(first).toEqual(['default'])
-    expect(second).toEqual(['default'])
-    await vi.waitFor(() => expect(status.onchange).toBeTypeOf('function'))
-    expect(query).toHaveBeenCalledTimes(1)
+    test.notification.permission = 'denied'
+    test.window.dispatchEvent(new Event('focus'))
+    expect(test.modals()).toHaveLength(1)
+    off()
+    expect(test.modals()).toHaveLength(0)
+    expect(removeKey).toHaveBeenCalledWith('keydown', expect.any(Function))
+  })
 
-    notification.permission = 'granted'
-    status.onchange?.()
-    expect(first.at(-1)).toBe('granted')
-    expect(second.at(-1)).toBe('granted')
-
+  it('shares one dialog owner across overlapping installations and releases on last disposal', async () => {
+    const test = page()
+    const result = Promise.withResolvers<'default'>()
+    const request = vi.fn(() => result.promise)
+    const offFirst = test.install({ request })
+    const offSecond = test.install({ request })
+    expect(test.modals()).toHaveLength(1)
+    const accept = button(test.modals()[0], '申请授权')
+    accept?.click()
     offFirst()
+    expect(test.modals()).toHaveLength(1)
     offSecond()
-    expect(status.onchange).toBeNull()
+    expect(test.modals()).toHaveLength(0)
+    test.notification.permission = 'denied'
+    result.resolve('default')
+    await result.promise
+    test.window.dispatchEvent(new Event('focus'))
+    expect(test.modals()).toHaveLength(0)
+    expect(request).toHaveBeenCalledTimes(1)
+  })
+
+  it('remembers a dismissal only in the same browser storage and only for its live state', () => {
+    const storage = fakeStorage()
+    const first = page({ storage })
+    first.install()
+    dismiss(first)
+    expect(storage.entries.size).toBe(1)
+
+    const sameOriginAndProfile = page({ storage })
+    sameOriginAndProfile.install()
+    expect(sameOriginAndProfile.modals()).toHaveLength(0)
+
+    const otherOriginOrProfile = page()
+    otherOriginOrProfile.install()
+    expect(otherOriginOrProfile.modals()).toHaveLength(1)
+
+    const granted = page({ storage, permission: 'granted' })
+    granted.install()
+    expect(granted.modals()).toHaveLength(0)
+    expect(storage.entries.size).toBe(0)
+    granted.notification.permission = 'default'
+    granted.window.dispatchEvent(new Event('pageshow'))
+    expect(granted.modals()).toHaveLength(1)
+  })
+
+  it('expires the cached dismissal and does not accept a corrupt or forged grant', () => {
+    const now = vi.spyOn(Date, 'now').mockReturnValue(1_000_000)
+    const storage = fakeStorage()
+    const first = page({ storage })
+    first.install()
+    dismiss(first)
+    const key = [...storage.entries.keys()][0]
+    if (key === undefined) throw new Error('dismissal cache key missing')
+
+    now.mockReturnValue(1_000_000 + 24 * 60 * 60 * 1_000 - 1)
+    const beforeExpiry = page({ storage })
+    beforeExpiry.install()
+    expect(beforeExpiry.modals()).toHaveLength(0)
+    now.mockReturnValue(Date.now() + 1)
+    beforeExpiry.window.dispatchEvent(new Event('focus'))
+    expect(beforeExpiry.modals()).toHaveLength(1)
+
+    for (const value of [
+      '{',
+      JSON.stringify({ state: 'granted', expiresAt: Date.now() + 1_000 }),
+      JSON.stringify({ state: 'default', expiresAt: Number.MAX_SAFE_INTEGER }),
+    ]) {
+      storage.entries.set(key, value)
+      const invalid = page({ storage })
+      invalid.install()
+      expect(invalid.modals()).toHaveLength(1)
+    }
+  })
+
+  it('honors a same-origin tab dismissal without persisting permission', () => {
+    const storage = fakeStorage()
+    const first = page({ storage })
+    const second = page({ storage })
+    // Both tabs start with the same live permission but independent DOMs.
+    vi.stubGlobal('document', first.document)
+    vi.stubGlobal('window', first.window)
+    first.install()
+    vi.stubGlobal('document', second.document)
+    vi.stubGlobal('window', second.window)
+    second.install()
+    expect(second.modals()).toHaveLength(1)
+
+    dismiss(first)
+    const key = [...storage.entries.keys()][0]
+    expect(key).toBeDefined()
+    second.window.dispatchEvent(Object.assign(new Event('storage'), { key }))
+    expect(second.modals()).toHaveLength(0)
+    expect(second.notification.permission).toBe('default')
+  })
+
+  it('focuses the safe action and keeps keyboard focus within the mounted dialog', () => {
+    const test = page()
+    const previousFocus = test.document.createElement('button')
+    test.document.body.append(previousFocus)
+    previousFocus.focus()
+    test.install()
+    const modal = test.modals()[0]
+    const cancel = button(modal, '稍后设置')
+    const accept = button(modal, '申请授权')
+    expect(test.document.activeElement).toBe(cancel)
+    const pressTab = (shiftKey: boolean) =>
+      modal?.dispatchEvent(
+        Object.assign(new Event('keydown', { cancelable: true }), { key: 'Tab', shiftKey }),
+      )
+    expect(pressTab(true)).toBe(false)
+    expect(test.document.activeElement).toBe(accept)
+    expect(pressTab(false)).toBe(false)
+    expect(test.document.activeElement).toBe(cancel)
+    dismiss(test)
+    expect(test.document.activeElement).toBe(previousFocus)
+    expect(pressTab(true)).toBe(true)
+  })
+
+  it('can dismiss for the current page when storage access throws', () => {
+    const test = page({ storage: null })
+    test.install()
+    dismiss(test)
+    test.window.dispatchEvent(new Event('focus'))
+    expect(test.modals()).toHaveLength(0)
+    test.notification.permission = 'denied'
+    test.window.dispatchEvent(new Event('focus'))
+    expect(textOf(test.modals()[0])).toContain('当前浏览器已拒绝通知')
   })
 })

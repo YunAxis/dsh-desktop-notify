@@ -5,9 +5,9 @@
 ## 环境
 
 - Node.js `^24.9.0 || >=26.0.0`
-- npm 12 或更新版本
+- npm 11 或更新版本
 - Windows 10/11 或 Linux
-- DSH 适配版本 0.3.0-rc.2（兼容范围 `>=0.2.2-rc.2 <=0.3.1`）
+- DSH 适配版本 0.3.0-rc.3（兼容范围 `>=0.2.2-rc.2 <=0.3.1`）
 
 ## 仓库结构
 
@@ -42,7 +42,7 @@ npm ci
 npm run verify
 ```
 
-`verify` 依次执行格式与类型检查（含测试文件和测试夹具）、依赖方向检查、带 domain 90% 行覆盖率门槛的测试、构建与性能预算检查（`check:budget`）。CI 在 Linux Node matrix 与 Windows 上运行同一命令；`npm run audit` 的 high/critical 依赖审计是独立的必过步骤。
+`verify` 依次执行格式与类型检查（含测试文件和测试夹具）、依赖方向检查、带 domain 90% 行覆盖率门槛的测试、构建与性能预算检查（`check:budget`）。CI 在 Linux Node matrix 与 Windows 上运行同一命令；`npm run audit` 的 high/critical 依赖审计是独立的必过步骤。发布构建仅有仓库读取权限；上传仅使用经标签、内容和 SHA-256 校验的制品。
 
 ## 质量优先级
 
@@ -107,7 +107,7 @@ npm run verify
 
 - 每条 HTTP 路由显式声明鉴权策略，未知路径拒绝；不依赖框架默认值。
 - OS 入口使用 HMAC 能力令牌，绑定目标、受众与过期时间；令牌只存内存或 0600 状态文件。
-- 数据路由要求 DSH Peer、同源来源与自定义请求头；跨源表单不能触发写操作。
+- 数据路由要求有效的 DSH owner Peer、同源来源与路由规定的客户端头；跨源表单不能触发写操作。
 - 所有外部字符串按输出位置编码：JSON、HTML、Toast XML、D-Bus、日志分别处理。
 - 禁止 `shell` 拼接、`eval`、`new Function`、`innerHTML` 处理通知文本。
 - 日志与账本脱敏：不记录令牌、Cookie、Authorization、通知正文或完整 URL。
@@ -132,7 +132,7 @@ npm run verify
 | 宿主常驻内存         | < 30MB       |
 | 页面记录             | ≤64          |
 | 每页面 SSE 队列      | ≤16 条       |
-| 点击账本             | 5 × 1MB 轮转 |
+| 点击账本             | 活动文件与 5 个轮转副本，每个 ≤1 MiB |
 | 启动自检             | < 50ms       |
 
 热点路径的往返次数在实现前写清；超过 3 次需要拆分或说明。性能优化提交附测量命令与前后数据。

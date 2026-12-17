@@ -4,25 +4,20 @@
 /**
  * Desktop-runtime facts shared by the routes and the status snapshot.
  *
- * The runtime is inferred from the most recent page report: `dsh-app:` is the
- * Electron shell, http(s) is the web shell. No page means web, because a
- * desktop shell that has never opened a page cannot receive a delivery anyway.
+ * Without profile metadata, only an attached local Desktop renderer is a
+ * reason to prefer the shell. A remote browser's fresher report cannot flip
+ * that choice.
  */
 
 import type { Runtime } from '../shared/contract.ts'
-import type { PageRegistry, PageState } from './page-registry.ts'
+import type { PageRegistry } from './page-registry.ts'
 
 /** The scheme the DSH Desktop shell registers for raising its window. */
 export const DESKTOP_OPEN_URL = 'dsh://open'
 
-/** Runtime of the page that reported most recently. */
+/** Fallback for hosts that do not publish their profile runtime. */
 export function currentRuntime(registry: PageRegistry): Runtime {
-  let latest: PageState | undefined
-  for (const page of registry.snapshot()) {
-    if (page.streams <= 0) continue
-    if (latest === undefined || page.lastSeenMs > latest.lastSeenMs) latest = page
-  }
-  return latest?.runtime ?? 'web'
+  return registry.nativeDesktopPages().some((page) => page.streams > 0) ? 'desktop' : 'web'
 }
 
 /**

@@ -4,13 +4,12 @@
 /**
  * Report dsh-market's upgrade count to the host startup brief.
  *
- * The market API is same-origin and cookie-authenticated, so only the page can
- * read it. The page is also the earliest trigger: this request starts the
- * market's own update check, and the host waits for the answer instead of
- * racing it. A failed check reports `null` so the host stops waiting.
+ * Only the page has a browser session for the same-origin market API. The
+ * host requests the check in `hello` when active integrations are allowed and
+ * its brief is still pending. A failed check reports `null`.
  */
 
-import { CLIENT_HEADER, CLIENT_HEADER_VALUE } from '../shared/contract.ts'
+import { CLIENT_HEADER, CLIENT_HEADER_VALUE, type HelloData } from '../shared/contract.ts'
 
 const MARKET_SUMMARY = '/dsh-market/api/v1/updates/summary'
 const MARKET_NOTIFICATIONS = '/dsh-market/update-notifications'
@@ -157,14 +156,9 @@ async function sendReport(): Promise<void> {
 
 let pending: Promise<void> | null = null
 
-/**
- * Report once per page load, sharing one request.
- *
- * The page reports on load and again on a later stream hello, which is how a
- * host restart reaches it. Concurrent calls share one market read, so the
- * hello that follows the load adds no second check.
- */
-export function reportStartup(): Promise<void> {
+/** Ignore legacy greetings and share a pending read across reconnects. */
+export function reportStartup(hello: Pick<HelloData, 'startupMarket'>): Promise<void> {
+  if (hello.startupMarket !== true) return Promise.resolve()
   pending ??= sendReport().finally(() => {
     pending = null
   })

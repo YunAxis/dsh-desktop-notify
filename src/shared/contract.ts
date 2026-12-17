@@ -13,6 +13,10 @@ import type { ClickTarget, TargetKind } from './target.ts'
 
 /** Every endpoint lives under this prefix. */
 export const ROUTE_PREFIX = '/dnotify'
+export const CHATGPT_RELOGIN_REPORT_PATH = `${ROUTE_PREFIX}/chatgpt-relogin-report`
+export const CHATGPT_CHECK_QUERY = 'chatgptRelogin'
+export const CHATGPT_CHECK_ID_PATTERN = /^[0-9a-f]{32}$/
+export const CHATGPT_RELOGIN_CODES = ['token.refresh-terminal', 'state.no-login'] as const
 
 /** Admission policy declared per route; there is no group default. */
 export type RouteAuth = 'anonymous' | 'required' | 'deny'
@@ -44,6 +48,7 @@ export type RouteId =
   | 'status'
   | 'firefox-pref'
   | 'startup-report'
+  | 'chatgpt-relogin-report'
   | 'raise'
   | 'uninstall-windows'
   | 'fallback'
@@ -136,6 +141,15 @@ export const ROUTES = [
     clientHeader: true,
   },
   {
+    id: 'chatgpt-relogin-report',
+    kind: 'exact',
+    path: CHATGPT_RELOGIN_REPORT_PATH,
+    method: 'POST',
+    auth: 'required',
+    token: false,
+    clientHeader: true,
+  },
+  {
     id: 'raise',
     kind: 'exact',
     path: `${ROUTE_PREFIX}/raise`,
@@ -165,8 +179,22 @@ export const ROUTES = [
   },
 ] as const satisfies readonly RouteSpec[]
 
+/** A one-use request to check the account plugin on an authenticated page. */
+export interface ChatGptCheck {
+  readonly checkId: string
+}
+
+export type ChatGptReloginCode = (typeof CHATGPT_RELOGIN_CODES)[number]
+
+/** The only account facts accepted back from the selected page. */
+export interface ChatGptReloginReport extends ChatGptCheck {
+  readonly pageId: string
+  readonly code: ChatGptReloginCode
+  readonly lastSyncAt: number
+}
+
 /** SSE event names the host may send. */
-export const SSE_EVENTS = ['hello', 'deliver', 'navigate', 'bye'] as const
+export const SSE_EVENTS = ['hello', 'deliver', 'navigate', 'chatgpt-check', 'bye'] as const
 
 /** One SSE event name. */
 export type SseEventName = (typeof SSE_EVENTS)[number]
@@ -177,8 +205,9 @@ export type Runtime = 'web' | 'desktop'
 /** `document.visibilityState` as the protocol narrows it. */
 export type PageVisibility = 'visible' | 'hidden'
 
-/** Browser notification permission as the page reports it. */
-export type PagePermission = 'granted' | 'denied' | 'default' | 'unsupported'
+/** Browser notification permission or the reason the page cannot ask for it. */
+export const PAGE_PERMISSIONS = ['granted', 'denied', 'default', 'unsupported', 'insecure'] as const
+export type PagePermission = (typeof PAGE_PERMISSIONS)[number]
 
 /** The delivery a browser page receives over SSE. */
 export interface Delivery {
@@ -196,6 +225,8 @@ export interface HelloData {
   readonly pageId: string
   readonly serverTimeMs: number
   readonly deliverySeq: number
+  /** Explicit request to enrich an outstanding startup brief. */
+  readonly startupMarket?: true
 }
 
 /** Last SSE frame before the host closes a replaced or shutting-down stream. */
@@ -212,10 +243,14 @@ export interface PageReport {
   readonly sessionId: string | null
   readonly path: string
   readonly runtime: Runtime
+  /** Random browser-profile/origin group; never an authentication credential. */
+  readonly receiverId?: string | undefined
   /** Optional for wire compatibility with pages that predate the field. */
   readonly permission?: PagePermission
-  /** False when a Firefox page still needs the compatibility preference. */
+  /** False when this page cannot present through the browser lane. */
   readonly browserReady?: boolean
+  /** False for Windows Firefox where the active profile's click path is unknown. */
+  readonly clickReady?: boolean | undefined
   /**
    * True once this page has held a delivery stream in its lifetime.
    *
@@ -294,6 +329,9 @@ export interface PageStatus {
   readonly streams: number
   readonly seq: number
   readonly lastSeenAgeMs: number
+  readonly permission?: PagePermission
+  readonly browserReady?: boolean
+  readonly clickReady?: boolean
 }
 
 /** Native backend facts in `/status`. */
@@ -362,8 +400,11 @@ export interface StatusSnapshot {
   /** Frames the SSE hub refused because one page stopped reading. */
   readonly sseDropped: number
   readonly selfCheck: SelfCheckSnapshot
+  /** @deprecated Notifications do not store authenticated entry URLs; always false. */
   readonly entryUrl: boolean
   readonly recentClicks: readonly RecentClick[]
+  /** Diagnostic rows lost without affecting click activation. */
+  readonly ledgerDropped?: number
 }
 
 /** Failure codes with their fixed HTTP status and title. */
@@ -402,6 +443,9 @@ export interface Problem {
 /** Fixed page-id shape; the client generates it, the host enforces its bounds. */
 export const PAGE_ID_PATTERN = /^p_[0-9a-f]{16}$/
 
+/** A receiver ID is 128 random bits without a device or network fingerprint. */
+export const RECEIVER_ID_PATTERN = /^r_[0-9a-f]{32}$/
+
 /** Fixed delivery-id shape. */
 export const DELIVERY_ID_PATTERN = /^d_[0-9a-f]{16}$/
 
@@ -437,6 +481,10 @@ export interface NotificationContext {
   readonly sessionTitle: string | null
   readonly pageId: string | null
 }
+
+/** Firefox's Windows Notification Server preference, also shown for manual setup. */
+export const FIREFOX_NOTIFICATION_PREF =
+  'alerts.useSystemBackend.windows.notificationserver.enabled'
 
 /** Actions the plugin page may ask the host to perform on the Firefox profile. */
 export type FirefoxPrefAction = 'status' | 'set' | 'revert'

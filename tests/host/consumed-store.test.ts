@@ -69,16 +69,29 @@ describe('ConsumedStore', () => {
     expect(store.reserve('0123456789abcdef', 5_000, 1_000)).toBe('unusable')
   })
 
-  it('ignores a partially written last line but refuses malformed complete lines', () => {
-    const partial = new ConsumedStore({ path, now: () => 1_000 })
-    partial.reserve('0123456789abcdef', 9_000, 1_000)
-    writeFileSync(path, `${readFileSync(path, 'utf8')}{"j":"0000`)
-    const replayed = new ConsumedStore({ path, now: () => 1_100 })
-    expect(replayed.has('0123456789abcdef')).toBe(true)
+  it('repairs a partial last line before accepting an append', () => {
+    const original = new ConsumedStore({ path, now: () => 1_000 })
+    expect(original.reserve('0123456789abcdef', 9_000, 1_000)).toBe('reserved')
+    const complete = readFileSync(path, 'utf8')
+    writeFileSync(path, `${complete}{"j":"0000`)
 
-    writeFileSync(path, '{"j":"bad"}\n')
+    const recovered = new ConsumedStore({ path, now: () => 1_100 })
+    expect(readFileSync(path, 'utf8')).toBe(complete)
+    expect(recovered.has('0123456789abcdef')).toBe(true)
+    expect(recovered.reserve('fedcba9876543210', 9_000, 1_100)).toBe('reserved')
+
+    const restarted = new ConsumedStore({ path, now: () => 1_200 })
+    expect(restarted.has('0123456789abcdef')).toBe(true)
+    expect(restarted.has('fedcba9876543210')).toBe(true)
+    expect(restarted.reserve('0000000000000001', 9_000, 1_200)).toBe('reserved')
+  })
+
+  it('refuses and preserves a malformed complete line even with a partial tail', () => {
+    const corrupted = '{"j":"bad"}\n{"j":"0000'
+    writeFileSync(path, corrupted)
     const malformed = new ConsumedStore({ path, now: () => 1_100 })
     expect(malformed.reserve('fedcba9876543210', 9_000, 1_100)).toBe('unusable')
+    expect(readFileSync(path, 'utf8')).toBe(corrupted)
   })
 
   it('starts empty when the journal is absent', () => {

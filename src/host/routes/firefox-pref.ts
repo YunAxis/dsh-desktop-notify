@@ -32,33 +32,29 @@ export interface FirefoxPrefRouteDeps {
   readonly now?: () => number
 }
 
-function actionOf(value: unknown): FirefoxPrefAction | null {
+function requestOf(value: unknown): {
+  readonly action: FirefoxPrefAction
+  readonly restart: boolean
+  readonly reopenUrl: unknown
+} | null {
   if (typeof value !== 'object' || value === null) return null
-  const action = (value as { action?: unknown }).action
-  return typeof action === 'string' && (ACTIONS as readonly string[]).includes(action)
-    ? (action as FirefoxPrefAction)
-    : null
+  const { action, restart, reopenUrl } = value as Record<string, unknown>
+  if (typeof action !== 'string' || !(ACTIONS as readonly string[]).includes(action)) return null
+  return { action: action as FirefoxPrefAction, restart: restart === true, reopenUrl }
 }
 
-/**
- * Accept only a same-origin HTTP(S) page the host may reopen.
- *
- * The origin comes from the host webserver, never from a client-controlled
- * `Origin` header. The DSH entry token is stripped even though the page already
- * removes it before calling this route.
- */
-function safeReopenUrl(value: unknown, origin: string): string | null {
-  if (typeof value !== 'string' || value.length === 0 || value.length > 2048) return null
+/** Reopen only the configured DSH root, without browser state or URL credentials. */
+function safeReopenUrl(value: unknown, hostOrigin: () => string): string | undefined {
+  if (typeof value !== 'string' || value.length === 0 || value.length > 2048) return undefined
   try {
-    const base = new URL(origin).origin
+    const base = new URL(hostOrigin()).origin
     const url = new URL(value)
-    if (url.protocol !== 'http:' && url.protocol !== 'https:') return null
-    if (url.origin !== base) return null
-    if (url.username !== '' || url.password !== '') return null
-    url.searchParams.delete('token')
-    return url.href
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return undefined
+    if (url.origin !== base || url.pathname !== '/') return undefined
+    if (url.username !== '' || url.password !== '') return undefined
+    return `${base}/`
   } catch {
-    return null
+    return undefined
   }
 }
 
@@ -90,8 +86,8 @@ export function createFirefoxPrefHandler(deps: FirefoxPrefRouteDeps): WebRouteLi
       sendProblem(res, 'body-invalid', '请求体不是合法 JSON。', '/dnotify/firefox-pref')
       return
     }
-    const action = actionOf(json.value)
-    if (action === null) {
+    const request = requestOf(json.value)
+    if (request === null) {
       sendProblem(
         res,
         'body-invalid',
@@ -101,9 +97,15 @@ export function createFirefoxPrefHandler(deps: FirefoxPrefRouteDeps): WebRouteLi
       return
     }
 
+    const { action, restart, reopenUrl } = request
     const local = isLoopbackRequest(req)
-    if (action === 'status') {
-      sendJson(res, 200, deps.manager.status({ local }))
+    if (action === 'status' || !local) {
+      const snapshot = deps.manager.status({ local })
+      sendJson(
+        res,
+        200,
+        action !== 'status' && restart ? { ...snapshot, restart: 'failed' } : snapshot,
+      )
       return
     }
 
@@ -123,11 +125,7 @@ export function createFirefoxPrefHandler(deps: FirefoxPrefRouteDeps): WebRouteLi
         )
         return
       }
-      const wantsRestart =
-        typeof json.value === 'object' &&
-        json.value !== null &&
-        (json.value as { restart?: unknown }).restart === true
-      if (!wantsRestart) {
+      if (!restart) {
         sendJson(res, 200, result.snapshot)
         return
       }
@@ -138,17 +136,10 @@ export function createFirefoxPrefHandler(deps: FirefoxPrefRouteDeps): WebRouteLi
         })
         return
       }
-      const rawReopen =
-        typeof json.value === 'object' && json.value !== null
-          ? (json.value as { reopenUrl?: unknown }).reopenUrl
-          : undefined
-      let reopenUrl: string | null = null
-      try {
-        reopenUrl = safeReopenUrl(rawReopen, deps.origin())
-      } catch {
-        reopenUrl = null
-      }
-      const restarted = await restartFirefox({ path: result.profilePath }, reopenUrl ?? undefined)
+      const restarted = await restartFirefox(
+        { path: result.profilePath },
+        safeReopenUrl(reopenUrl, deps.origin),
+      )
       sendJson(res, 200, {
         ...result.snapshot,
         restart: restarted.ok

@@ -7,7 +7,7 @@ import type { SessionsLike, SnapshotStore } from '../../src/client/dsh-ctx.ts'
 import { createPresence } from '../../src/client/presence.ts'
 import { detectRuntime } from '../../src/client/runtime.ts'
 import { createSessionTracker } from '../../src/client/session-tracker.ts'
-import type { PageReport } from '../../src/shared/contract.ts'
+import type { PagePermission, PageReport } from '../../src/shared/contract.ts'
 
 class FakeTarget {
   private readonly listeners = new Map<string, Set<() => void>>()
@@ -41,7 +41,7 @@ class FakeDocument extends FakeTarget {
 
 class FakeWindow extends FakeTarget {}
 
-function presenceFixture() {
+function presenceFixture(location = { pathname: '/', search: '', hash: '' }) {
   const document = new FakeDocument()
   const window = new FakeWindow()
   const sent: { report: PageReport; keepalive: boolean }[] = []
@@ -50,7 +50,7 @@ function presenceFixture() {
     runtime: 'web',
     document: document as unknown as Document,
     window: window as unknown as Window,
-    location: { pathname: '/', search: '', hash: '' },
+    location,
     getSessionId: () => 'session-a',
     getPermission: () => 'granted',
     getBrowserReady: () => true,
@@ -117,6 +117,39 @@ describe('createPresence', () => {
     window.emit('hashchange')
     expect(sent[0]?.path.length).toBe(2048)
     expect(sent[0]?.runtime).toBe('desktop')
+    presence.dispose()
+  })
+
+  it('reports local permission and receiver changes without creating attention', () => {
+    const document = new FakeDocument()
+    const window = new FakeWindow()
+    const sent: PageReport[] = []
+    let permission: PagePermission = 'insecure'
+    let receiverId: string | undefined = `r_${'2c'.repeat(16)}`
+    const presence = createPresence({
+      pageId: 'p_0123456789abcdef',
+      runtime: 'web',
+      document,
+      window,
+      location: { pathname: '/', search: '', hash: '' },
+      getSessionId: () => 'session-a',
+      getPermission: () => permission,
+      getReceiverId: () => receiverId,
+      getClickReady: () => false,
+      send: (report) => sent.push(report),
+    })
+    presence.refresh()
+    expect(sent[0]).toMatchObject({
+      receiverId,
+      permission: 'insecure',
+      beat: true,
+      clickReady: false,
+    })
+    permission = 'denied'
+    receiverId = undefined
+    presence.refresh()
+    expect(sent[1]).toMatchObject({ permission: 'denied', beat: true })
+    expect(sent[1]).not.toHaveProperty('receiverId')
     presence.dispose()
   })
 
@@ -210,14 +243,23 @@ describe('runtime and deep links', () => {
     expect(withoutDeepLink('#other=1')).toBe('#other=1')
     expect(withoutDeepLink('#dsh-notify=none')).toBe('')
     expect(readDeepLink('')).toBeNull()
+    expect(readDeepLink('#dsh-notify=page%3Adsh-chatgpt-sub')).toEqual({
+      kind: 'page',
+      page: 'dsh-chatgpt-sub',
+    })
     expect(readDeepLink('#dsh-notify=page%3Aunknown')).toBeNull()
   })
 })
 
 describe('presence report shape', () => {
-  it('includes the runtime and never a token', () => {
-    const { window, sent } = presenceFixture()
+  it('includes only the pathname from the location', () => {
+    const { window, sent } = presenceFixture({
+      pathname: '/workspace',
+      search: '?token=placeholder',
+      hash: '#private-routing-state',
+    })
     window.emit('focus')
+    expect(sent[0]?.report.path).toBe('/workspace')
     expect(Object.keys(sent[0]?.report ?? {}).sort()).toEqual([
       'browserReady',
       'focused',

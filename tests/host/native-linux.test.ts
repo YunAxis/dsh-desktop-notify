@@ -22,8 +22,12 @@ import {
 } from '../../src/host/native/linux-notify.ts'
 
 const BUS_ADDRESS = 'unix:path=/run/user/1000/bus'
+const BUS_NAME = 'org.freedesktop.DBus'
+const BUS_PATH = '/org/freedesktop/DBus'
 const NOTIFICATIONS_INTERFACE = 'org.freedesktop.Notifications'
 const NOTIFICATIONS_PATH = '/org/freedesktop/Notifications'
+const NOTIFICATION_OWNER = ':1.51'
+const NEXT_NOTIFICATION_OWNER = ':1.52'
 
 const ITEM: NotificationItem = {
   deliveryId: 'd_0123456789abcdef',
@@ -105,24 +109,36 @@ class FakeTransport implements DbusTransport {
     this.close()
   }
 
-  reply(call: DbusMessage, signature: string, body: readonly WireValue[]): void {
+  reply(
+    call: DbusMessage,
+    signature: string,
+    body: readonly WireValue[],
+    sender = call.destination ?? NOTIFICATION_OWNER,
+  ): void {
     this.emitData(
       encodeMessage({
         kind: 'method-return',
         serial: this.#nextReplySerial(),
         replySerial: call.serial,
+        sender,
         signature,
         body,
       }),
     )
   }
 
-  replyError(call: DbusMessage, errorName: string, text: string): void {
+  replyError(
+    call: DbusMessage,
+    errorName: string,
+    text: string,
+    sender = call.destination ?? NOTIFICATION_OWNER,
+  ): void {
     this.emitData(
       encodeMessage({
         kind: 'error',
         serial: this.#nextReplySerial(),
         replySerial: call.serial,
+        sender,
         errorName,
         signature: 's',
         body: [text],
@@ -135,18 +151,27 @@ class FakeTransport implements DbusTransport {
     member: string,
     signature: string,
     body: readonly WireValue[],
+    headers: { readonly sender?: string; readonly path?: string } = {},
   ): void {
     this.emitData(
       encodeMessage({
         kind: 'signal',
         serial: this.#nextReplySerial(),
-        path: NOTIFICATIONS_PATH,
+        path: headers.path ?? NOTIFICATIONS_PATH,
+        sender: headers.sender ?? NOTIFICATION_OWNER,
         interface: interfaceName,
         member,
         signature,
         body,
       }),
     )
+  }
+
+  ownerChanged(previous: string, next: string): void {
+    this.signal(BUS_NAME, 'NameOwnerChanged', 'sss', [NOTIFICATIONS_INTERFACE, previous, next], {
+      sender: BUS_NAME,
+      path: BUS_PATH,
+    })
   }
 
   async waitForWrite(index: number): Promise<Buffer> {
@@ -238,8 +263,8 @@ async function fakeAt(h: Harness, index: number): Promise<FakeTransport> {
   return fake
 }
 
-/** Answer SASL, Hello, and AddMatch on a fake that a probe just opened. */
-async function pumpHandshake(fake: FakeTransport): Promise<void> {
+/** Answer SASL, Hello, and the match rules before the initial owner snapshot. */
+async function pumpMatches(fake: FakeTransport): Promise<void> {
   const auth = await fake.waitForWrite(0)
   expect(auth[0]).toBe(0)
   expect(auth.subarray(1).toString('ascii')).toMatch(/^AUTH EXTERNAL [0-9a-f]+\r\n$/)
@@ -257,16 +282,33 @@ async function pumpHandshake(fake: FakeTransport): Promise<void> {
   })
   fake.reply(hello, 's', [':1.42'])
 
-  const addMatch = await fake.nextFrame()
-  expect(addMatch).toMatchObject({
+  const ownerMatch = await fake.nextFrame()
+  expect(ownerMatch).toMatchObject({
     kind: 'method-call',
-    destination: 'org.freedesktop.DBus',
+    destination: BUS_NAME,
     member: 'AddMatch',
-    signature: 's',
   })
-  expect(addMatch.body).toHaveLength(1)
-  expect(String(addMatch.body[0])).toContain("member='ActionInvoked'")
-  fake.reply(addMatch, '', [])
+  expect(ownerMatch.body[0]).toContain("member='NameOwnerChanged'")
+  expect(ownerMatch.body[0]).toContain(`arg0='${NOTIFICATIONS_INTERFACE}'`)
+  fake.reply(ownerMatch, '', [])
+
+  const actionMatch = await fake.nextFrame()
+  expect(actionMatch).toMatchObject({
+    kind: 'method-call',
+    destination: BUS_NAME,
+    member: 'AddMatch',
+  })
+  expect(actionMatch.body[0]).toContain("member='ActionInvoked'")
+  expect(actionMatch.body[0]).toContain(`path='${NOTIFICATIONS_PATH}'`)
+  fake.reply(actionMatch, '', [])
+}
+
+async function pumpHandshake(fake: FakeTransport): Promise<void> {
+  await pumpMatches(fake)
+  const owner = await fake.nextFrame()
+  expect(owner).toMatchObject({ destination: BUS_NAME, member: 'GetNameOwner', signature: 's' })
+  expect(owner.body).toEqual([NOTIFICATIONS_INTERFACE])
+  fake.reply(owner, 's', [NOTIFICATION_OWNER])
 }
 
 /** Complete a probe that is already in flight and return its result. */
@@ -741,11 +783,57 @@ describe('Linux D-Bus backend', () => {
     const h = createHarness()
     const probe = h.backend.probe()
     const fake = await fakeAt(h, 0)
-    await pumpHandshake(fake)
-    const call = await fake.nextFrame()
-    expect(call.member).toBe('GetCapabilities')
-    fake.replyError(call, 'org.freedesktop.DBus.Error.ServiceUnknown', 'no service')
+    await pumpMatches(fake)
+    const owner = await fake.nextFrame()
+    fake.replyError(owner, 'org.freedesktop.DBus.Error.NameHasNoOwner', 'no current owner')
+    const start = await fake.nextFrame()
+    expect(start).toMatchObject({ destination: BUS_NAME, member: 'StartServiceByName' })
+    fake.replyError(start, 'org.freedesktop.DBus.Error.ServiceUnknown', 'no service')
     await expect(probe).resolves.toBe(false)
+  })
+
+  it.each(['signal', 'snapshot'])(
+    'starts an activatable service and confirms its unique owner by %s',
+    async (source) => {
+      const h = createHarness()
+      const show = h.backend.show(ITEM)
+      const fake = await fakeAt(h, 0)
+      await pumpMatches(fake)
+      const owner = await fake.nextFrame()
+      fake.replyError(owner, 'org.freedesktop.DBus.Error.NameHasNoOwner', 'no current owner')
+      const start = await fake.nextFrame()
+      expect(start).toMatchObject({
+        destination: BUS_NAME,
+        member: 'StartServiceByName',
+        signature: 'su',
+        body: [NOTIFICATIONS_INTERFACE, 0],
+      })
+      if (source === 'signal') fake.ownerChanged('', NOTIFICATION_OWNER)
+      fake.reply(start, 'u', [source === 'signal' ? 1 : 2])
+      if (source === 'snapshot') {
+        const snapshot = await fake.nextFrame()
+        expect(snapshot).toMatchObject({ destination: BUS_NAME, member: 'GetNameOwner' })
+        fake.reply(snapshot, 's', [NOTIFICATION_OWNER])
+      }
+      const notify = await fake.nextFrame()
+      expect(notify).toMatchObject({ destination: NOTIFICATION_OWNER, member: 'Notify' })
+      fake.reply(notify, 'u', [1])
+      await expect(show).resolves.toEqual({ ok: true })
+    },
+  )
+
+  it('keeps an owner transition received with the initial snapshot reply', async () => {
+    const h = createHarness()
+    const probe = h.backend.probe()
+    const fake = await fakeAt(h, 0)
+    await pumpMatches(fake)
+    const owner = await fake.nextFrame()
+    fake.reply(owner, 's', [NOTIFICATION_OWNER])
+    fake.ownerChanged(NOTIFICATION_OWNER, NEXT_NOTIFICATION_OWNER)
+    const capabilities = await fake.nextFrame()
+    expect(capabilities.destination).toBe(NEXT_NOTIFICATION_OWNER)
+    fake.reply(capabilities, 'as', [[]])
+    await expect(probe).resolves.toBe(true)
   })
 
   it('probes false when the handshake sends a malformed frame', async () => {
@@ -768,7 +856,7 @@ describe('Linux D-Bus backend', () => {
     const notify = await fake.nextFrame()
     expect(notify).toMatchObject({
       kind: 'method-call',
-      destination: NOTIFICATIONS_INTERFACE,
+      destination: NOTIFICATION_OWNER,
       path: NOTIFICATIONS_PATH,
       interface: NOTIFICATIONS_INTERFACE,
       member: 'Notify',
@@ -902,7 +990,107 @@ describe('Linux D-Bus backend', () => {
     fake.signal('org.example.Other', 'ActionInvoked', 'us', [7, 'default'])
     fake.signal(NOTIFICATIONS_INTERFACE, 'NotificationClosed', 'uu', [7, 2])
     fake.signal(NOTIFICATIONS_INTERFACE, 'ActionInvoked', 's', ['default'])
+    fake.signal(NOTIFICATIONS_INTERFACE, 'ActionInvoked', 'us', [7, 'default'], {
+      path: '/org/example/Other',
+    })
+    fake.signal(NOTIFICATIONS_INTERFACE, 'ActionInvoked', 'us', [7, 'default'], {
+      sender: NEXT_NOTIFICATION_OWNER,
+    })
     expect(h.activations).toEqual([])
+
+    fake.signal(
+      BUS_NAME,
+      'NameOwnerChanged',
+      'sss',
+      [NOTIFICATIONS_INTERFACE, NOTIFICATION_OWNER, ''],
+      { sender: NEXT_NOTIFICATION_OWNER, path: BUS_PATH },
+    )
+    fake.signal(NOTIFICATIONS_INTERFACE, 'ActionInvoked', 'us', [7, 'default'])
+    expect(h.activations).toEqual([ITEM.activationUrl])
+  })
+
+  it('correlates Notify replies only with the addressed service', async () => {
+    const h = createHarness()
+    const fake = await openReady(h)
+    const show = h.backend.show(ITEM)
+    const notify = await fake.nextFrame()
+    fake.reply(notify, 'u', [41], NEXT_NOTIFICATION_OWNER)
+    fake.reply(notify, 'u', [42])
+    await expect(show).resolves.toEqual({ ok: true })
+    fake.signal(NOTIFICATIONS_INTERFACE, 'ActionInvoked', 'us', [41, 'default'])
+    expect(h.activations).toEqual([])
+    fake.signal(NOTIFICATIONS_INTERFACE, 'ActionInvoked', 'us', [42, 'default'])
+    expect(h.activations).toEqual([ITEM.activationUrl])
+  })
+
+  it('invalidates cached IDs and late delivery results across a service handoff', async () => {
+    const h = createHarness()
+    const fake = await openReady(h)
+    const first = h.backend.show(ITEM)
+    fake.reply(await fake.nextFrame(), 'u', [41])
+    await expect(first).resolves.toEqual({ ok: true })
+
+    const pending = h.backend.show(ITEM)
+    fake.reply(await fake.nextFrame(), 'u', [42])
+    fake.ownerChanged(NOTIFICATION_OWNER, NEXT_NOTIFICATION_OWNER)
+    await expect(pending).resolves.toEqual({ ok: false, reason: 'stale-session' })
+    for (const id of [41, 42]) {
+      fake.signal(NOTIFICATIONS_INTERFACE, 'ActionInvoked', 'us', [id, 'default'], {
+        sender: NEXT_NOTIFICATION_OWNER,
+      })
+    }
+    expect(h.activations).toEqual([])
+
+    const replacement = h.backend.show(ITEM)
+    const notify = await fake.nextFrame()
+    expect(notify.destination).toBe(NEXT_NOTIFICATION_OWNER)
+    fake.reply(notify, 'u', [41])
+    await expect(replacement).resolves.toEqual({ ok: true })
+    fake.signal(NOTIFICATIONS_INTERFACE, 'ActionInvoked', 'us', [41, 'default'], {
+      sender: NEXT_NOTIFICATION_OWNER,
+    })
+    expect(h.activations).toEqual([ITEM.activationUrl])
+  })
+
+  it('keeps a pending click for the new owner when the old callback finishes', async () => {
+    vi.useFakeTimers()
+    const fake = new FakeTransport()
+    const completion: Array<(retryable: boolean) => void> = []
+    const backend = createLinuxDbusBackend({
+      address: BUS_ADDRESS,
+      connect: () => fake,
+      onActivate: () => new Promise<boolean>((resolve) => completion.push(resolve)),
+    })
+    const probe = backend.probe()
+    await expect(finishProbe(fake, probe)).resolves.toBe(true)
+
+    const first = backend.show(ITEM)
+    fake.reply(await fake.nextFrame(), 'u', [42])
+    await expect(first).resolves.toEqual({ ok: true })
+    fake.signal(NOTIFICATIONS_INTERFACE, 'ActionInvoked', 'us', [42, 'default'])
+    expect(completion).toHaveLength(1)
+
+    fake.ownerChanged(NOTIFICATION_OWNER, NEXT_NOTIFICATION_OWNER)
+    const second = backend.show(ITEM)
+    fake.reply(await fake.nextFrame(), 'u', [42])
+    await expect(second).resolves.toEqual({ ok: true })
+    const clickAgain = (): void => {
+      fake.signal(NOTIFICATIONS_INTERFACE, 'ActionInvoked', 'us', [42, 'default'], {
+        sender: NEXT_NOTIFICATION_OWNER,
+      })
+    }
+    clickAgain()
+    expect(completion).toHaveLength(2)
+    completion[0]?.(false)
+    await vi.advanceTimersByTimeAsync(0)
+    clickAgain()
+    expect(completion).toHaveLength(2)
+    completion[1]?.(true)
+    await vi.advanceTimersByTimeAsync(0)
+    clickAgain()
+    expect(completion).toHaveLength(3)
+    completion[2]?.(false)
+    await backend.dispose()
   })
 
   it('times out a Notify call and reports a safe failure reason', async () => {

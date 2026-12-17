@@ -5,7 +5,7 @@
  * `POST /dnotify/activate`: the protocol forwarder entrance.
  *
  * The forwarder only posts; the host decides whether to deliver to an open
- * page or to launch the authenticated deep link. On the desktop runtime the
+ * page or to launch a regular DSH deep link. On the desktop runtime the
  * shell window is raised first and the target is delivered over SSE, because
  * `dsh://open` carries no session parameter.
  */
@@ -41,11 +41,7 @@ export function createActivateHandler(deps: ActivateRouteDeps): WebRouteLike['ha
       sendProblem(res, 'token-invalid', '缺少通知令牌。', '/dnotify/activate')
       return
     }
-    const verified = deps.token.verify(raw)
-    if (!verified.ok) {
-      rejectToken(res, verified, '/dnotify/activate')
-      return
-    }
+    // Invalid tokens share the same admission budget and are verified at most once.
     const decision = deps.limiter.take(remoteKey(req), deps.now())
     if (!decision.allowed) {
       rejectRateLimited(res, decision, '/dnotify/activate')

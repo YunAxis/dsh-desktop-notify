@@ -13,6 +13,7 @@
 import type { Delivery } from '../shared/contract.ts'
 import { makeClickId } from '../shared/ids.ts'
 import { encodeTarget } from '../shared/target.ts'
+import { notificationLink } from './deeplink.ts'
 import type { NotificationClickData } from './sw-types.ts'
 
 /** Why a delivery produced no system notification. */
@@ -79,17 +80,19 @@ function failureOf(state: Exclude<Permission, 'granted'>): ShowFailure {
 export async function showDelivery(
   registration: NotificationRegistration,
   delivery: Delivery,
+  origin: string,
 ): Promise<ShowResult> {
   const state = permission()
   if (state !== 'granted') return { shown: false, reason: failureOf(state) }
 
-  const data: NotificationClickData = {
-    deliveryId: delivery.deliveryId,
-    clickId: makeClickId(),
-    target: encodeTarget(delivery.target),
-    deepLink: delivery.deepLink,
-  }
   try {
+    const target = encodeTarget(delivery.target)
+    const data: NotificationClickData = {
+      deliveryId: delivery.deliveryId,
+      clickId: makeClickId(),
+      target,
+      deepLink: notificationLink(origin, target),
+    }
     await registration.showNotification(delivery.title, {
       // The host truncates in Unicode code points; cutting again here would
       // re-measure already-shortened text and could split a surrogate pair.

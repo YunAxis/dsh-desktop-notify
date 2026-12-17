@@ -6,8 +6,10 @@ import {
   createEventStream,
   createSseParser,
   parseDelivery,
+  parseNavigate,
   type SseMessage,
   STREAM_IDLE_TIMEOUT_MS,
+  STREAM_START_TIMEOUT_MS,
 } from '../../src/client/event-stream.ts'
 import type { Delivery } from '../../src/shared/contract.ts'
 
@@ -40,6 +42,7 @@ class FakeDocument extends FakeTarget {
 class FakeWindow extends FakeTarget {}
 
 const encoder = new TextEncoder()
+const SSE_HEADERS = { 'content-type': 'text/event-stream; charset=utf-8' }
 
 function streamOf(...chunks: string[]): ReadableStream<Uint8Array> {
   return new ReadableStream({
@@ -66,10 +69,10 @@ describe('createSseParser', () => {
   it('parses events split across chunks and ignores comments', () => {
     const messages: SseMessage[] = []
     const parser = createSseParser((message) => messages.push(message))
-    parser.push(': ping\n\n')
-    parser.push('event: del')
-    parser.push('iver\ndata: {"a":1}\n\n')
-    parser.push('data: line-one\ndata: line-two\n\n')
+    parser.push(encoder.encode(': ping\n\n'))
+    parser.push(encoder.encode('event: del'))
+    parser.push(encoder.encode('iver\ndata: {"a":1}\n\n'))
+    parser.push(encoder.encode('data: line-one\ndata: line-two\n\n'))
     expect(messages).toEqual([
       { event: 'deliver', data: '{"a":1}' },
       { event: 'message', data: 'line-one\nline-two' },
@@ -78,18 +81,57 @@ describe('createSseParser', () => {
 
   it('treats CRLF as a frame boundary', () => {
     const messages: SseMessage[] = []
-    createSseParser((message) => messages.push(message)).push('event: x\r\ndata: 1\r\n\r\n')
+    createSseParser((message) => messages.push(message)).push(
+      encoder.encode('event: x\r\ndata: 1\r\n\r\n'),
+    )
     expect(messages).toEqual([{ event: 'x', data: '1' }])
+  })
+
+  it('accepts split CRLF, bare CR, and split UTF-8 without changing fields', () => {
+    const messages: SseMessage[] = []
+    const parser = createSseParser((message) => messages.push(message))
+    const bytes = encoder.encode('\uFEFFevent: notice\r\ndata: 消息\r\n\r\ndata: one\r\r')
+    for (const byte of bytes) parser.push(Uint8Array.of(byte))
+    expect(messages).toEqual([
+      { event: 'notice', data: '消息' },
+      { event: 'message', data: 'one' },
+    ])
+  })
+
+  it('enforces the host frame bytes even across segments, excluding following frames', () => {
+    const messages: SseMessage[] = []
+    const parser = createSseParser((message) => messages.push(message))
+    const cap = 32 * 1024
+    const overhead = 'data: \n\n'.length
+    const text = 'é'.repeat((cap - overhead) / 2)
+    const boundary = encoder.encode(`data: ${text}\n\n`)
+    expect(boundary.length).toBe(cap)
+    parser.push(boundary)
+    parser.push(encoder.encode('data: next\n\n'))
+    expect(messages).toEqual([
+      { event: 'message', data: text },
+      { event: 'message', data: 'next' },
+    ])
+    parser.push(encoder.encode('data: '))
+    expect(() => parser.push(encoder.encode('é'.repeat(cap / 2)))).toThrow(RangeError)
+    expect(messages).toHaveLength(2)
+  })
+
+  it('bounds the number of lines in a single event', () => {
+    const onMessage = vi.fn()
+    const parser = createSseParser(onMessage)
+    expect(() => parser.push(encoder.encode('data:\n'.repeat(1024)))).toThrow(RangeError)
+    expect(onMessage).not.toHaveBeenCalled()
   })
 
   it('reports a comment-only block as one keepalive tick', () => {
     const messages: SseMessage[] = []
     const ping = vi.fn()
     const parser = createSseParser((message) => messages.push(message), ping)
-    parser.push(': ping\n\n')
-    parser.push(': keepalive\n\n')
+    parser.push(encoder.encode(': ping\n\n'))
+    parser.push(encoder.encode(': keepalive\n\n'))
     // A frame that carries data is not a tick even when it has a comment.
-    parser.push(': note\nevent: deliver\ndata: {}\n\n')
+    parser.push(encoder.encode(': note\nevent: deliver\ndata: {}\n\n'))
     expect(ping).toHaveBeenCalledTimes(2)
     expect(messages).toEqual([{ event: 'deliver', data: '{}' }])
   })
@@ -123,7 +165,178 @@ describe('parseDelivery', () => {
   })
 })
 
+describe('wire navigation', () => {
+  it('retains the fixed ChatGPT detail target in deliveries and navigation commands', () => {
+    const target = { kind: 'page', page: 'dsh-chatgpt-sub' } as const
+    const deepLink = 'https://example.test/#dsh-notify=page%3Adsh-chatgpt-sub'
+    const delivery = { ...validDelivery(), target, deepLink }
+    const command = { clickId: 'c_0123456789abcdef', atMs: 1, target, deepLink }
+    expect(parseDelivery(delivery)).toEqual(delivery)
+    expect(parseNavigate(command)).toEqual(command)
+    expect(parseNavigate({ ...command, target: { kind: 'page', page: 'other-plugin' } })).toBeNull()
+  })
+
+  it('accepts only the internal targets the host puts on a navigation stream', () => {
+    const command = {
+      clickId: 'c_0123456789abcdef',
+      atMs: 1,
+      deepLink: validDelivery().deepLink,
+      target: { kind: 'page', page: 'plugins' },
+    }
+    expect(parseNavigate(command)).toEqual(command)
+    expect(parseNavigate({ ...command, clickId: 'invalid' })).toBeNull()
+    expect(
+      parseNavigate({ ...command, target: { kind: 'url', url: 'https://docs.example.test/' } }),
+    ).toBeNull()
+    expect(parseDelivery({ ...validDelivery(), tag: 'other-plugin' })).toBeNull()
+  })
+})
+
 describe('createEventStream', () => {
+  it('negotiates checks, requires a valid hello and cancels a check with its stream', async () => {
+    const pageId = 'p_0123456789abcdef'
+    const check = { checkId: 'b'.repeat(32) }
+    const onChatGptCheck = vi.fn<(payload: { checkId: string }, signal: AbortSignal) => void>()
+    const checkFrame = `event: chatgpt-check\ndata: ${JSON.stringify(check)}\n\n`
+    const frames =
+      checkFrame +
+      `event: hello\ndata: ${JSON.stringify({ pageId, serverTimeMs: 100, deliverySeq: 0 })}\n\n` +
+      'event: chatgpt-check\ndata: {"checkId":"bad"}\n\n' +
+      checkFrame +
+      checkFrame
+    const fetchImpl = vi.fn<typeof fetch>(
+      async () =>
+        new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(encoder.encode(frames))
+            },
+          }),
+          { headers: SSE_HEADERS },
+        ),
+    )
+    const stream = createEventStream({
+      pageId,
+      fetchImpl,
+      document: new FakeDocument() as unknown as Document,
+      window: new FakeWindow() as unknown as Window,
+      onDelivery: vi.fn(),
+      onChatGptCheck,
+    })
+    stream.start()
+    try {
+      await vi.waitFor(() => expect(onChatGptCheck).toHaveBeenCalledTimes(1))
+      expect(String(fetchImpl.mock.calls[0]?.[0])).toContain('chatgptRelogin=1')
+      expect(onChatGptCheck.mock.calls[0]?.[0]).toEqual(check)
+      expect(onChatGptCheck.mock.calls[0]?.[1].aborted).toBe(false)
+    } finally {
+      stream.dispose()
+    }
+    expect(onChatGptCheck.mock.calls[0]?.[1].aborted).toBe(true)
+  })
+
+  it('cancels a successful response with the wrong MIME without opening the stream', async () => {
+    const cancelled = vi.fn()
+    const states = vi.fn()
+    const fetchImpl = vi.fn(
+      async () =>
+        new Response(new ReadableStream({ cancel: cancelled }), {
+          headers: { 'content-type': 'text/html' },
+        }),
+    )
+    const stream = createEventStream({
+      pageId: 'p_0123456789abcdef',
+      fetchImpl,
+      document: new FakeDocument() as unknown as Document,
+      window: new FakeWindow() as unknown as Window,
+      onDelivery: vi.fn(),
+      onState: states,
+    })
+    stream.start()
+    try {
+      await vi.waitFor(() => expect(cancelled).toHaveBeenCalledTimes(1))
+      expect(states).not.toHaveBeenCalled()
+    } finally {
+      stream.dispose()
+    }
+  })
+
+  it.each(['headers', 'first bytes'] as const)(
+    'bounds the wait for %s and reconnects',
+    async (stall) => {
+      vi.useFakeTimers()
+      const cancelled = vi.fn()
+      const body = new ReadableStream({ cancel: cancelled })
+      let signal: AbortSignal | null | undefined
+      const fetchImpl = vi.fn((_input: RequestInfo | URL, init?: RequestInit) => {
+        signal = init?.signal
+        if (stall === 'first bytes' && fetchImpl.mock.calls.length === 1) {
+          return Promise.resolve(new Response(body, { headers: SSE_HEADERS }))
+        }
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(new Error('cancelled')), {
+            once: true,
+          })
+        })
+      })
+      const stream = createEventStream({
+        pageId: 'p_0123456789abcdef',
+        fetchImpl,
+        document: new FakeDocument() as unknown as Document,
+        window: new FakeWindow() as unknown as Window,
+        onDelivery: vi.fn(),
+        retryDelayMs: 1_000,
+      })
+      stream.start()
+      try {
+        await vi.advanceTimersByTimeAsync(STREAM_START_TIMEOUT_MS - 1)
+        expect(signal?.aborted).toBe(false)
+        await vi.advanceTimersByTimeAsync(1)
+        expect(signal?.aborted).toBe(true)
+        if (stall === 'first bytes') expect(cancelled).toHaveBeenCalledOnce()
+        expect(body.locked).toBe(false)
+        await vi.advanceTimersByTimeAsync(1_000)
+        expect(fetchImpl).toHaveBeenCalledTimes(2)
+      } finally {
+        stream.dispose()
+        vi.useRealTimers()
+      }
+    },
+  )
+
+  it('disposes the body and releases its lock when the host sends a terminal frame', async () => {
+    const cancelled = vi.fn()
+    const delivery = vi.fn()
+    const body = new ReadableStream({
+      start(controller) {
+        controller.enqueue(
+          encoder.encode(
+            [
+              'event: bye\ndata: {"reason":"shutdown"}\n\n',
+              `event: deliver\ndata: ${JSON.stringify(validDelivery())}\n\n`,
+            ].join(''),
+          ),
+        )
+      },
+      cancel: cancelled,
+    })
+    const stream = createEventStream({
+      pageId: 'p_0123456789abcdef',
+      fetchImpl: async () => new Response(body, { headers: SSE_HEADERS }),
+      document: new FakeDocument() as unknown as Document,
+      window: new FakeWindow() as unknown as Window,
+      onDelivery: delivery,
+    })
+    stream.start()
+    try {
+      await vi.waitFor(() => expect(cancelled).toHaveBeenCalledTimes(1))
+      expect(delivery).not.toHaveBeenCalled()
+      expect(body.locked).toBe(false)
+    } finally {
+      stream.dispose()
+    }
+  })
+
   it('delivers frames, reports state, and disposes', async () => {
     const document = new FakeDocument()
     const window = new FakeWindow()
@@ -137,7 +350,7 @@ describe('createEventStream', () => {
             `event: hello\ndata: {"pageId":"p_0123456789abcdef","serverTimeMs":1,"deliverySeq":0}\n\n`,
             `event: deliver\ndata: ${JSON.stringify(validDelivery())}\n\n`,
           ),
-          { status: 200, headers: { 'content-type': 'text/event-stream' } },
+          { status: 200, headers: SSE_HEADERS },
         ),
     )
 
@@ -164,12 +377,53 @@ describe('createEventStream', () => {
     stream.dispose()
   })
 
+  it.each([undefined, false, 'true', true])(
+    'validates a single hello with startupMarket %s and ignores an unknown bye reason',
+    async (startupMarket) => {
+      const onHello = vi.fn()
+      const onBye = vi.fn()
+      const onDelivery = vi.fn()
+      const hello = { pageId: 'p_0123456789abcdef', serverTimeMs: 1, deliverySeq: 0 }
+      const greeting = `event: hello\ndata: ${JSON.stringify({ ...hello, startupMarket })}\n\n`
+      const stream = createEventStream({
+        pageId: hello.pageId,
+        document: new FakeDocument() as unknown as Document,
+        window: new FakeWindow() as unknown as Window,
+        fetchImpl: async () =>
+          new Response(
+            streamOf(
+              'event: hello\ndata: {"pageId":"unknown"}\n\n',
+              greeting,
+              greeting,
+              'event: bye\ndata: {"reason":"unknown"}\n\n',
+              `event: deliver\ndata: ${JSON.stringify(validDelivery())}\n\n`,
+            ),
+            { headers: SSE_HEADERS },
+          ),
+        onHello,
+        onBye,
+        onDelivery,
+      })
+      stream.start()
+      try {
+        await vi.waitFor(() => expect(onDelivery).toHaveBeenCalledOnce())
+        expect(onHello).toHaveBeenCalledExactlyOnceWith(
+          startupMarket === true ? { ...hello, startupMarket: true } : hello,
+        )
+        expect(onBye).not.toHaveBeenCalled()
+      } finally {
+        stream.dispose()
+      }
+    },
+  )
+
   it('forwards a keepalive frame to the page', async () => {
     const ping = vi.fn()
     const fetchImpl = vi.fn(
       async () =>
         new Response(streamOf(': ping\n\nevent: bye\ndata: {"reason":"shutdown"}\n\n'), {
           status: 200,
+          headers: SSE_HEADERS,
         }),
     )
     const stream = createEventStream({
@@ -195,13 +449,14 @@ describe('createEventStream', () => {
       if (calls === 1) {
         return new Response(streamOf('event: bye\ndata: {"reason":"shutdown"}\n\n'), {
           status: 200,
+          headers: SSE_HEADERS,
         })
       }
       return new Response(
         streamOf(
           'event: hello\ndata: {"pageId":"p_0123456789abcdef","serverTimeMs":1,"deliverySeq":0}\n\n',
         ),
-        { status: 200 },
+        { status: 200, headers: SSE_HEADERS },
       )
     })
     const stream = createEventStream({
@@ -225,7 +480,10 @@ describe('createEventStream', () => {
   it('does not retry after a replacement bye', async () => {
     const fetchImpl = vi.fn(
       async () =>
-        new Response(streamOf('event: bye\ndata: {"reason":"replaced"}\n\n'), { status: 200 }),
+        new Response(streamOf('event: bye\ndata: {"reason":"replaced"}\n\n'), {
+          status: 200,
+          headers: SSE_HEADERS,
+        }),
     )
     const stream = createEventStream({
       pageId: 'p_0123456789abcdef',
@@ -251,7 +509,10 @@ describe('createEventStream', () => {
     const reasons: string[] = []
     const fetchImpl = vi.fn(
       async () =>
-        new Response(streamOf('event: bye\ndata: {"reason":"shutdown"}\n\n'), { status: 200 }),
+        new Response(streamOf('event: bye\ndata: {"reason":"shutdown"}\n\n'), {
+          status: 200,
+          headers: SSE_HEADERS,
+        }),
     )
     const stream = createEventStream({
       pageId: 'p_0123456789abcdef',
@@ -282,6 +543,7 @@ describe('createEventStream', () => {
         ),
         {
           status: 200,
+          headers: SSE_HEADERS,
         },
       )
     })
@@ -359,7 +621,10 @@ describe('createEventStream', () => {
   it('does not resurrect a stream replaced by another tab', async () => {
     const fetchImpl = vi.fn(
       async () =>
-        new Response(streamOf('event: bye\ndata: {"reason":"replaced"}\n\n'), { status: 200 }),
+        new Response(streamOf('event: bye\ndata: {"reason":"replaced"}\n\n'), {
+          status: 200,
+          headers: SSE_HEADERS,
+        }),
     )
     const stream = createEventStream({
       pageId: 'p_0123456789abcdef',
@@ -413,7 +678,7 @@ describe('createEventStream', () => {
                 controller.enqueue(encoder.encode(': ping\n\n'))
               },
             }),
-            { status: 200 },
+            { status: 200, headers: SSE_HEADERS },
           ),
       )
       const stream = createEventStream({
@@ -449,7 +714,7 @@ describe('createEventStream', () => {
               controller.enqueue(encoder.encode(': ping\n\n'))
             },
           }),
-          { status: 200 },
+          { status: 200, headers: SSE_HEADERS },
         )
       })
       const stream = createEventStream({

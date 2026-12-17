@@ -17,7 +17,6 @@ import {
   normalizeKindSettings,
 } from '../shared/kinds.ts'
 import type { ConfigFormLike, ConfigFormSnapshotLike } from './dsh-ctx.ts'
-import type { PermissionState } from './permission-prompt.ts'
 
 /** The bundle key used by the Plugin Manager page. */
 export const PACKAGE_NAME = '@yunaxis/dsh-desktop-notify'
@@ -46,6 +45,8 @@ export function hostValueOf(field: string, value: Readonly<Record<string, unknow
       return value.native !== false
     case 'debug':
       return value.debug === true
+    case 'activeIntegrations':
+      return value.activeIntegrations !== false
     case 'api':
       if (typeof value.api === 'boolean') return value.api
       // v2 profiles may still carry only `apiEnabled`; the host treats it as
@@ -100,55 +101,53 @@ export function applyKindPatch(
 }
 
 export interface SettingsViewState {
-  readonly value: Readonly<Record<string, unknown>>
   readonly writable: boolean
   readonly types: readonly KindSetting[]
   readonly browserOn: boolean
-  readonly browserBlocked: boolean
   readonly nativeOn: boolean
   readonly debugOn: boolean
   readonly apiOn: boolean
-  readonly firefoxGate: boolean
+  readonly activeIntegrationsOn: boolean
 }
 
 export interface SettingsViewInput {
   readonly snapshot: ConfigFormSnapshotLike
   readonly incoming: ConfigFormSnapshotLike | null | undefined
   readonly optimistic: Readonly<Record<string, unknown>>
-  readonly permission: PermissionState
-  readonly firefox: FirefoxPrefSnapshot | null
 }
 
-/** Combine the host snapshot, optimistic overrides and permission state for rendering. */
+/** Host switches reflect only host settings and pending edits, never this browser's permission. */
 export function deriveSettingsView(input: SettingsViewInput): SettingsViewState {
-  const value = input.snapshot.value ?? {}
-  const writable = input.snapshot.writable === true && input.incoming?.status !== 'unavailable'
-  const types =
-    (input.optimistic.types as readonly KindSetting[] | undefined) ?? normalizedTypes(value)
-  const browserConfiguredOn =
-    typeof input.optimistic.browser === 'boolean'
-      ? input.optimistic.browser
-      : value.browser !== false
-  const nativeOn =
-    typeof input.optimistic.native === 'boolean' ? input.optimistic.native : value.native !== false
-  const debugOn =
-    typeof input.optimistic.debug === 'boolean' ? input.optimistic.debug : value.debug === true
-  const apiOn =
-    typeof input.optimistic.api === 'boolean'
-      ? input.optimistic.api
-      : (hostValueOf('api', value) as boolean)
-  const firefoxGate = input.firefox?.writable === true && input.firefox?.configured === false
-  const browserBlocked = input.permission !== 'granted' || firefoxGate
-  const browserOn = browserConfiguredOn && !browserBlocked
-  return {
-    value,
-    writable,
-    types,
-    browserOn,
-    browserBlocked,
-    nativeOn,
-    debugOn,
-    apiOn,
-    firefoxGate,
+  const { snapshot, incoming, optimistic } = input
+  const value = snapshot.value ?? {}
+  const flag = (key: string): boolean => {
+    const next = optimistic[key]
+    return typeof next === 'boolean' ? next : hostValueOf(key, value) === true
   }
+  return {
+    writable: snapshot.writable === true && incoming?.status !== 'unavailable',
+    types: (optimistic.types as readonly KindSetting[] | undefined) ?? normalizedTypes(value),
+    browserOn: flag('browser'),
+    nativeOn: flag('native'),
+    debugOn: flag('debug'),
+    apiOn: flag('api'),
+    activeIntegrationsOn: flag('activeIntegrations'),
+  }
+}
+
+export type FirefoxCompatibility =
+  | 'not-applicable'
+  | 'checking'
+  | 'manual'
+  | 'needs-setup'
+  | 'configured'
+
+export function deriveFirefoxCompatibility(
+  firefoxOnWindows: boolean,
+  snapshot: FirefoxPrefSnapshot | null,
+): FirefoxCompatibility {
+  if (!firefoxOnWindows) return 'not-applicable'
+  if (snapshot === null) return 'checking'
+  if (!snapshot.local || !snapshot.available || !snapshot.writable) return 'manual'
+  return snapshot.configured ? 'configured' : 'needs-setup'
 }

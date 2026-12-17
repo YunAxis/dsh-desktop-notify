@@ -50,6 +50,10 @@ export const Config = Schema.object({
     .description('写入额外诊断日志；不会记录令牌或通知正文。')
     .volatile(),
   api: Schema.boolean().description('允许其它插件通过 desktopNotify 服务推送通知。').volatile(),
+  activeIntegrations: Schema.boolean()
+    .default(true)
+    .description('控制桌面通知主动接入其他插件的可选联动；与对外 API 独立。')
+    .volatile(),
   // v2 row kept hidden so an existing profile patch still passes the schema.
   apiEnabled: Schema.boolean().hidden(),
   ledPort: Schema.string().default('auto').hidden(),
@@ -81,6 +85,8 @@ export interface PluginConfig {
   readonly debug: boolean
   /** Whether other plugins may push through the `desktopNotify` service. */
   readonly api: boolean
+  /** Whether desktop notifications may initiate optional cross-plugin integrations. */
+  readonly activeIntegrations: boolean
   /** One complete, ordered row per known kind, read live from the settings. */
   readonly kindSettings: readonly KindSetting[]
 }
@@ -101,6 +107,7 @@ const ConfigSchema = z
     native: z.boolean().default(true),
     debug: z.boolean().default(false),
     api: z.boolean().default(true),
+    activeIntegrations: z.boolean().default(true),
     apiEnabled: z.boolean().optional(),
     ledPort: z.string().optional(),
     ledBaud: z.number().optional(),
@@ -136,6 +143,7 @@ export function parseConfig(raw: unknown): PluginConfig {
     native: unwrap(source.native),
     debug: unwrap(source.debug),
     api: unwrap(source.api),
+    activeIntegrations: unwrap(source.activeIntegrations),
     types: unwrap(source.types),
   }
   const parsed = ConfigSchema.safeParse(initial)
@@ -179,6 +187,9 @@ export function parseConfig(raw: unknown): PluginConfig {
     },
     get api() {
       return api()
+    },
+    get activeIntegrations() {
+      return read('activeIntegrations', parsed.data.activeIntegrations)
     },
     get kindSettings() {
       return normalizeKindSettings(read('types', parsed.data.types), configuredSilence())

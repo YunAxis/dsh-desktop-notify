@@ -31,11 +31,13 @@ import {
 } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, join, resolve, sep } from 'node:path'
-import type { FirefoxPrefReason, FirefoxPrefSnapshot } from '../shared/contract.ts'
+import {
+  FIREFOX_NOTIFICATION_PREF,
+  type FirefoxPrefReason,
+  type FirefoxPrefSnapshot,
+} from '../shared/contract.ts'
 
-/** Firefox's Windows notification-server preference. */
-export const FIREFOX_NOTIFICATION_PREF =
-  'alerts.useSystemBackend.windows.notificationserver.enabled'
+export { FIREFOX_NOTIFICATION_PREF } from '../shared/contract.ts'
 
 const BLOCK_START = '// >>> dsh-desktop-notify firefox pref >>>'
 const BLOCK_END = '// <<< dsh-desktop-notify firefox pref <<<'

@@ -4,16 +4,18 @@
 /**
  * Firefox compatibility preference state for the settings form.
  *
- * The snapshot is cached across page remounts; the write asks the host to set
- * or revert the preference and restart Firefox when it can.
+ * An operation is available only after a fresh status read in this view.
+ * This snapshot describes the host-selected profile, not the running browser.
  */
 
 import type { FirefoxPrefSnapshot } from '../shared/contract.ts'
 import { changeFirefoxPref, isFirefoxOnWindows, readFirefoxPref } from './firefox-pref.ts'
 import type { ReactLike } from './settings-ui-types.ts'
 
-/** Last Firefox preference snapshot, reused when the page remounts. */
-let cachedFirefoxPref: FirefoxPrefSnapshot | null = null
+interface ViewLifetime {
+  ready: boolean
+  pending: boolean
+}
 
 export interface FirefoxPrefState {
   readonly firefox: FirefoxPrefSnapshot | null
@@ -31,7 +33,7 @@ export function firefoxStatus(firefox: FirefoxPrefSnapshot | null): {
     case 'not-windows':
       return { label: '当前主机不是 Windows', tone: 'warn' }
     case 'remote':
-      return { label: '浏览器与 DSH 不在同一设备', tone: 'warn' }
+      return { label: '当前连接不能管理宿主 Firefox', tone: 'warn' }
     case 'no-profile':
       return { label: '未找到默认配置', tone: 'warn' }
     case 'default-profile-outside-root':
@@ -44,7 +46,9 @@ export function firefoxStatus(firefox: FirefoxPrefSnapshot | null): {
       break
   }
   if (firefox.available && firefox.writable) {
-    return firefox.configured ? { label: '已设置', tone: 'ok' } : { label: '未设置', tone: 'warn' }
+    return firefox.configured
+      ? { label: '宿主配置已设', tone: 'ok' }
+      : { label: '宿主配置未设', tone: 'warn' }
   }
   return { label: '不可用', tone: 'error' }
 }
@@ -54,81 +58,98 @@ function firefoxToggleAction(options: {
   readonly setFirefox: (next: FirefoxPrefSnapshot) => void
   readonly setBusy: (busy: boolean) => void
   readonly setError: (message: string | null) => void
+  readonly lifetime: { readonly current: ViewLifetime | null }
 }): () => void {
   return () => {
+    const active = options.lifetime.current
+    if (!active?.ready || active.pending) return
     const action = options.firefox.configured ? 'revert' : 'set'
     const verb = action === 'set' ? '设置' : '撤回设置'
-    if (!window.confirm(`将${verb}并关闭所有 Firefox 窗口后重启，未保存的页面可能丢失。继续？`)) {
-      return
-    }
-    const url = new URL(window.location.href)
-    url.searchParams.delete('token')
-    const reopenUrl = url.href
+    const confirmText = [
+      `将${verb}宿主选定的 Firefox 配置（通常是默认配置，不一定是当前配置）。`,
+      '将关闭 DSH 宿主设备上的所有 Firefox 窗口并尝试重启，不影响其他浏览器；Firefox 中未保存的内容可能丢失。',
+      '插件只尝试重新打开一个 DSH 入口。其他网页能否恢复由 Firefox 自身设置决定。继续？',
+    ].join('\n')
+    if (!window.confirm(confirmText) || options.lifetime.current !== active) return
+    const reopenUrl = `${window.location.origin}/`
+    active.pending = true
     options.setBusy(true)
     options.setError(null)
+    const finish = (): boolean => {
+      if (options.lifetime.current !== active) return false
+      active.pending = false
+      options.setBusy(false)
+      return true
+    }
     void changeFirefoxPref(action, true, reopenUrl).then(
       (next) => {
-        options.setBusy(false)
+        if (!finish()) return
         if (next === null) {
           options.setError('请求中断；若 Firefox 已重启，请刷新页面确认状态。')
           return
         }
         options.setFirefox(next)
-        cachedFirefoxPref = next
-        if (next.restart === 'failed') {
+        active.ready = next.local && next.writable
+        if (!next.local) {
+          options.setError('当前连接不能管理宿主 Firefox；配置未改。')
+        } else if (next.restart === 'no-profile') {
+          options.setError('未找到可用的 Firefox 配置，未重启。')
+        } else if (!next.writable) {
+          options.setError('无法确认宿主 Firefox 的配置已写入，请检查并手动处理。')
+        } else if (next.restart === 'failed') {
           options.setError('已写入，但自动重启 Firefox 失败，请关闭所有 Firefox 窗口后手动重启。')
         } else if (next.restart === 'unsupported') {
           options.setError('已写入，当前平台需手动重启 Firefox。')
-        } else if (next.restart === 'no-profile') {
-          options.setError('未找到可用的 Firefox 配置，未重启。')
         }
       },
       () => {
-        options.setBusy(false)
-        options.setError('写入 Firefox 配置失败。')
+        if (finish()) options.setError('写入 Firefox 配置失败。')
       },
     )
   }
 }
 
-/** Load the cached preference once per mount and expose its set/revert action. */
-export function useFirefoxPref(React: ReactLike): FirefoxPrefState {
-  const [firefox, setFirefox] = React.useState<FirefoxPrefSnapshot | null>(cachedFirefoxPref)
+/** Obtain an actionable host status only for the open settings view. */
+export function useFirefoxPref(React: ReactLike, visible: boolean): FirefoxPrefState {
+  const [firefox, setFirefox] = React.useState<FirefoxPrefSnapshot | null>(null)
   const [busy, setBusy] = React.useState(false)
   const [error, setError] = React.useState<string | null>(null)
+  const lifetime = React.useRef<ViewLifetime | null>(null)
 
   React.useEffect(() => {
-    if (!isFirefoxOnWindows()) return undefined
-    let active = true
+    if (!visible || !isFirefoxOnWindows()) return undefined
+    const active: ViewLifetime = { ready: false, pending: false }
+    lifetime.current = active
+    setFirefox(null)
+    setBusy(false)
+    setError(null)
     void readFirefoxPref().then((next) => {
-      if (!active) return
+      if (lifetime.current !== active) return
       if (next === null) {
-        const unavailable: FirefoxPrefSnapshot = {
+        setFirefox({
           available: false,
           writable: false,
-          local: true,
+          local: false,
           profile: null,
           configured: false,
           managed: false,
           value: null,
           reason: null,
-        }
-        cachedFirefoxPref = unavailable
-        setFirefox(unavailable)
+        })
         setError('无法读取 Firefox 配置。')
         return
       }
-      cachedFirefoxPref = next
+      active.ready = next.local && next.writable
       setFirefox(next)
     })
     return () => {
-      active = false
+      lifetime.current = null
     }
-  }, [])
+  }, [visible])
 
   const toggle =
-    firefox === null
+    !visible || firefox === null
       ? () => undefined
-      : firefoxToggleAction({ firefox, setFirefox, setBusy, setError })
+      : firefoxToggleAction({ firefox, setFirefox, setBusy, setError, lifetime })
   return { firefox, busy, error, toggle }
 }

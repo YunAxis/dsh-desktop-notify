@@ -4,6 +4,12 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { ClientContext, SlotRegisterOptions } from '../../src/client/dsh-ctx.ts'
 import { applyKindPatch, type ReactLike, registerSettingsUi } from '../../src/client/settings-ui.ts'
+import { browserStatus } from '../../src/client/settings-ui-copy.ts'
+import {
+  deriveFirefoxCompatibility,
+  deriveSettingsView,
+} from '../../src/client/settings-ui-model.ts'
+import type { FirefoxPrefSnapshot } from '../../src/shared/contract.ts'
 import { normalizeKindSettings } from '../../src/shared/kinds.ts'
 
 function fakeReact(): ReactLike {
@@ -49,6 +55,64 @@ function fakeContext(withSlots: boolean): {
     registered,
   }
 }
+
+const unconfiguredFirefox: FirefoxPrefSnapshot = {
+  available: true,
+  local: true,
+  writable: true,
+  profile: null,
+  configured: false,
+  managed: false,
+  value: null,
+  reason: null,
+}
+
+describe('settings status', () => {
+  it('reports Firefox management separately from browser permission and host configuration', () => {
+    const checking = deriveFirefoxCompatibility(true, null)
+    const pending = deriveFirefoxCompatibility(true, unconfiguredFirefox)
+    const configured = deriveFirefoxCompatibility(true, {
+      ...unconfiguredFirefox,
+      configured: true,
+    })
+    const manual = deriveFirefoxCompatibility(true, {
+      ...unconfiguredFirefox,
+      local: false,
+      writable: false,
+      reason: 'remote',
+    })
+    expect(deriveFirefoxCompatibility(false, unconfiguredFirefox)).toBe('not-applicable')
+    expect([checking, pending, configured, manual]).toEqual([
+      'checking',
+      'needs-setup',
+      'configured',
+      'manual',
+    ])
+    expect(browserStatus('granted', false, pending).label).toContain('宿主浏览器通知已关闭')
+    for (const firefox of [checking, pending, configured, manual]) {
+      expect(browserStatus('granted', true, firefox).label).toContain('Firefox 通知点击尚未验证')
+    }
+    expect(browserStatus('insecure', true, configured).label).toContain('当前连接不安全')
+  })
+
+  it('derives the host switches from host values and write authority only', () => {
+    const snapshot = {
+      status: 'ready' as const,
+      writable: true,
+      value: { browser: false, native: true, apiEnabled: false },
+    }
+    expect(
+      deriveSettingsView({ snapshot, incoming: snapshot, optimistic: { browser: true } }),
+    ).toMatchObject({ browserOn: true, nativeOn: true, writable: true, apiOn: false })
+    expect(
+      deriveSettingsView({
+        snapshot,
+        incoming: { status: 'unavailable', writable: false },
+        optimistic: {},
+      }),
+    ).toMatchObject({ browserOn: false, nativeOn: true, writable: false })
+  })
+})
 
 describe('settings page registration', () => {
   it('registers the bundle configuration seat under the package name', () => {

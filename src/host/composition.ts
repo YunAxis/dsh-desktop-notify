@@ -19,16 +19,19 @@ import {
   type SelfCheckSnapshot,
   type StatusSnapshot,
 } from '../shared/contract.ts'
+import { kindSettingOf } from '../shared/kinds.ts'
 import type { ClickTarget } from '../shared/target.ts'
 import { PLUGIN_VERSION } from '../shared/version.ts'
 import { type Activator, createActivator } from './activator.ts'
 import { resolveBrowserOrigin } from './advertised-origin.ts'
 import { createNotifyApi } from './api.ts'
+import { createChatGptRelogin } from './chatgpt-relogin.ts'
+import { isSupportedDshVersion } from './compat.ts'
 import type { PluginConfig } from './config.ts'
 import { consumedLogPath } from './consumed-store.ts'
 import { currentRuntime, runtimeFromProfile } from './desktop.ts'
-import type { EntryUrl, HostContext, LoggerLike } from './dsh.ts'
-import { EntryUrlCapture } from './entry-url.ts'
+import type { HostContext, LoggerLike } from './dsh.ts'
+import { buildDeepLink, type DeepLink } from './entry-url.ts'
 import { createFirefoxPrefManager } from './firefox-pref.ts'
 import { createLauncher } from './launcher.ts'
 import { ClickLedger, type ClickRecord, targetKindOfDetail } from './ledger.ts'
@@ -45,9 +48,11 @@ import {
   raiseWindowScriptPath,
   serviceWorkerPath,
 } from './paths.ts'
+import { startRalphNotices } from './ralph-notices.ts'
 import { createRateLimiter } from './rate-limit.ts'
 import { createAckHandler } from './routes/ack.ts'
 import { createActivateHandler } from './routes/activate.ts'
+import { createChatGptReloginReportHandler } from './routes/chatgpt-relogin-report.ts'
 import { createClickHandler } from './routes/click.ts'
 import { createEventsHandler } from './routes/events.ts'
 import { createFirefoxPrefHandler } from './routes/firefox-pref.ts'
@@ -59,10 +64,11 @@ import { createStatusHandler } from './routes/status.ts'
 import { createSwHandler } from './routes/sw.ts'
 import { createUninstallWindowsHandler } from './routes/uninstall.ts'
 import { buildSelfCheck } from './self-check.ts'
-import { startSessions } from './sessions.ts'
+import { createSessionNoticeSender, startSessions } from './sessions.ts'
 import { SseHub } from './sse-channel.ts'
 import { createStartupReporter } from './startup.ts'
 import { createSwAssetLoader } from './sw-asset.ts'
+import { startTimelineNotices } from './timeline-notices.ts'
 import { createTokenService, loadOrCreateSecret, type TokenService, tokenKeyPath } from './token.ts'
 import { createWindowRaiser } from './window-raise.ts'
 
@@ -73,7 +79,6 @@ export interface Composition {
   readonly registry: PageRegistry
   readonly hub: SseHub
   readonly metrics: Metrics
-  readonly entry: EntryUrlCapture
   readonly activator: Activator
   readonly notifier: Notifier
   readonly api: NotifyApi
@@ -147,9 +152,14 @@ export async function compose(ctx: HostContext, config: PluginConfig): Promise<C
   const now = Date.now
   const startedAtMs = now()
   const root = packageRootFrom(import.meta.url)
-  const stateDir = join(resolveHome(ctx), 'state', 'dsh-desktop-notify')
   const logger: LoggerLike = createSafeLogger(ctx.logger, { debug: () => config.debug })
-  const ledger = new ClickLedger({ path: join(stateDir, 'clicks.jsonl') })
+  const dshVersion = resolveDshVersion(ctx)
+  if (dshVersion !== 'unknown' && !isSupportedDshVersion(dshVersion)) {
+    logger.error({ failed: ['dsh-version'] }, 'selfcheck.fatal')
+    throw new Error('dsh-desktop-notify: startup self-check failed: dsh-version')
+  }
+  const home = resolveHome(ctx)
+  const stateDir = join(home, 'state', 'dsh-desktop-notify')
   const swLoader = createSwAssetLoader(serviceWorkerPath(root))
   let swAssetAvailable = false
   const swAssetReady = swLoader().then(
@@ -160,14 +170,18 @@ export async function compose(ctx: HostContext, config: PluginConfig): Promise<C
     () => false,
   )
 
-  const secretResult = await loadOrCreateSecret(tokenKeyPath(resolveHome(ctx)))
+  const secretResult = await loadOrCreateSecret(tokenKeyPath(home))
+  const ledger = new ClickLedger({
+    path: join(stateDir, 'clicks.jsonl'),
+    persist: !secretResult.degraded,
+  })
   // A degraded key lives only in memory, so every token from before this
   // process already fails after a restart; a memory-only journal is then
   // equivalent. With a durable key the reservations must be durable too.
   const token = lazyTokenService(
     secretResult.secret,
     () => ctx.webServer.getOrigin(),
-    secretResult.degraded ? undefined : consumedLogPath(resolveHome(ctx)),
+    secretResult.degraded ? undefined : consumedLogPath(home),
   )
   const registry = new PageRegistry({ now })
   const hub = new SseHub({ now })
@@ -177,22 +191,29 @@ export async function compose(ctx: HostContext, config: PluginConfig): Promise<C
       (name) => ctx.get(name),
       () => ctx.webServer.getOrigin(),
     )
-  const entry = new EntryUrlCapture(browserOrigin, () => {
-    // Ask the providers again when the startup announcement was missed (a
-    // plugin reload, for example): the token provider answers with a URL
-    // carrying this process's launch token.
-    const entries: EntryUrl[] = []
-    ctx.emit?.('webserver/entry-url', `${browserOrigin()}/`, entries)
-    return entries
-  })
+  const deepLink: DeepLink = (target) => buildDeepLink(browserOrigin(), target)
   const profileRuntime = runtimeFromProfile(ctx.get('profileContext'))
   const runtime = (): Runtime => profileRuntime ?? currentRuntime(registry)
   const launcher = createLauncher()
-  const activator = createActivator({ registry, hub, entry, launcher, now, log: logger, runtime })
+  const activator = createActivator({
+    registry,
+    hub,
+    deepLink,
+    launcher,
+    now,
+    log: logger,
+    runtime,
+  })
 
+  let ledgerWarnedAt = Number.NEGATIVE_INFINITY
   const recordClick = (row: ClickRecord): void => {
     metrics.increment('clicks')
-    void ledger.record(row)
+    void ledger.record(row).then((written) => {
+      const timestamp = now()
+      if (written || timestamp - ledgerWarnedAt < 60_000) return
+      ledgerWarnedAt = timestamp
+      logger.warn({ dropped: ledger.dropped }, 'click.ledger-dropped')
+    })
   }
   const nativeActivation = createNativeActivation({ token, activator, log: logger, recordClick })
   // Select the backend even when `native` starts false: the setting is live, so
@@ -250,7 +271,7 @@ export async function compose(ctx: HostContext, config: PluginConfig): Promise<C
     registry,
     hub,
     token,
-    entry,
+    deepLink,
     metrics,
     native: { backend, ensureAvailable: ensureNative },
     config,
@@ -261,58 +282,24 @@ export async function compose(ctx: HostContext, config: PluginConfig): Promise<C
     iconPath: notificationIconPath(root),
   })
   const api = createNotifyApi({ config, notifier, now })
+  const chatGptRelogin = createChatGptRelogin({
+    enabled: () => config.activeIntegrations,
+    request: (check) => hub.requestChatGptCheck(check),
+    notifier,
+    logger,
+    now,
+  })
   let disposed = false
   const startupReporter = createStartupReporter({
     ctx,
     notifier,
     logger,
     browserEnabled: () => config.browser,
+    browserPageReady: () => registry.bestPage() !== undefined,
+    marketLinkEnabled: () =>
+      config.activeIntegrations && kindSettingOf(config.kindSettings, 'startup').enabled,
     hasPage: () => registry.deliveryPages().some((page) => page.streams > 0),
   })
-
-  ctx.effect(
-    () =>
-      ctx.on('webserver/entry-url', (baseUrl, entries) => {
-        entry.capture(baseUrl, entries)
-      }),
-    'dsh-desktop-notify: entry-url capture',
-  )
-  ctx.effect(
-    () =>
-      ctx.on('webserver/request', (req, res, next) => {
-        try {
-          // A held credential makes every later request uninteresting. This
-          // listener sits on the host's whole request path, so the cheap check
-          // comes before building an absolute URL.
-          if (!entry.available && typeof req.url === 'string') {
-            // The request alone proves nothing: the token plugin has not run
-            // yet, and a forged `?token=` would otherwise poison every later
-            // deep link. The candidate is promoted only after the host answers
-            // it below 400, which means the exchange was accepted.
-            const candidate = entry.captureRequest(
-              `${browserOrigin()}${req.url}`,
-              typeof req.method === 'string' ? req.method : undefined,
-              req.headers.cookie,
-            )
-            if (candidate !== null) {
-              let finished = false
-              res.once('finish', () => {
-                finished = true
-                entry.confirm(candidate, res.statusCode)
-              })
-              res.once('close', () => {
-                if (!finished) entry.discard(candidate)
-              })
-            }
-          }
-        } catch {
-          // The listener runs before the network reply; a malformed URL is
-          // simply not the credential exchange.
-        }
-        return next()
-      }),
-    'dsh-desktop-notify: entry-url request capture',
-  )
 
   const reportLimiter = createRateLimiter({ windowMs: 60_000, limit: 120 })
   const ackLimiter = createRateLimiter({ windowMs: 60_000, limit: 120 })
@@ -330,7 +317,7 @@ export async function compose(ctx: HostContext, config: PluginConfig): Promise<C
     const pages = registry.snapshot()
     return {
       version: PLUGIN_VERSION,
-      dsh: resolveDshVersion(ctx),
+      dsh: dshVersion,
       runtime: runtime(),
       startedAtMs,
       pages: pages.map((page) => ({
@@ -340,6 +327,9 @@ export async function compose(ctx: HostContext, config: PluginConfig): Promise<C
         streams: page.streams,
         seq: page.seq,
         lastSeenAgeMs: Math.max(0, now() - page.lastSeenMs),
+        permission: page.permission,
+        browserReady: page.browserReady,
+        clickReady: page.clickReady,
       })),
       native: {
         backend: backend?.kind ?? 'none',
@@ -351,12 +341,13 @@ export async function compose(ctx: HostContext, config: PluginConfig): Promise<C
       counters: metrics.snapshot(),
       sseDropped: hub.dropped,
       selfCheck: selfCheckFacts(),
-      entryUrl: entry.available,
+      entryUrl: false,
       recentClicks: ledger.recent(),
+      ledgerDropped: ledger.dropped,
     }
   }
 
-  const handlers: RouteHandlers = {
+  const handlers: Required<RouteHandlers> = {
     status: createStatusHandler(snapshot),
     'firefox-pref': createFirefoxPrefHandler({
       manager: createFirefoxPrefManager(),
@@ -365,6 +356,7 @@ export async function compose(ctx: HostContext, config: PluginConfig): Promise<C
       now,
     }),
     'startup-report': createStartupReportHandler(startupReporter),
+    'chatgpt-relogin-report': createChatGptReloginReportHandler(chatGptRelogin),
     raise: createRaiseHandler({
       raiseWindow: () => windowRaiser.raise(),
       runtime,
@@ -377,13 +369,18 @@ export async function compose(ctx: HostContext, config: PluginConfig): Promise<C
     sw: createSwHandler(swLoader, logger),
     events: createEventsHandler(registry, hub, {
       onAttached: () => startupReporter.pageAttached(),
+      wantsMarketReport: () => startupReporter.wantsMarketReport(),
     }),
-    'pages-report': createPageReportHandler({ registry, limiter: reportLimiter, now, logger }),
+    'pages-report': createPageReportHandler({
+      registry,
+      limiter: reportLimiter,
+      now,
+      logger,
+      onAttachedReport: () => startupReporter.pageReported(),
+    }),
     click: createClickHandler({
       token,
-      registry,
-      hub,
-      entry,
+      deepLink,
       limiter: clickLimiter,
       runtime,
       now,
@@ -402,8 +399,7 @@ export async function compose(ctx: HostContext, config: PluginConfig): Promise<C
       now,
       logger,
       onAck: (ack) => {
-        metrics.increment('clicks')
-        void ledger.record({
+        recordClick({
           clickId: ack.clickId,
           entry: ack.entry,
           result: ack.result,
@@ -416,9 +412,15 @@ export async function compose(ctx: HostContext, config: PluginConfig): Promise<C
   }
 
   function selfCheckFacts(): SelfCheckSnapshot {
+    let entryReady = false
+    try {
+      entryReady = deepLink({ kind: 'none' }).length > 0
+    } catch {
+      // The listener may not have bound yet.
+    }
     return buildSelfCheck({
       version: PLUGIN_VERSION,
-      dshVersion: resolveDshVersion(ctx),
+      dshVersion,
       tokenDegraded: secretResult.degraded,
       routeCount: Object.keys(handlers).length,
       expectedRoutes: ROUTES.length - 1,
@@ -426,7 +428,7 @@ export async function compose(ctx: HostContext, config: PluginConfig): Promise<C
       nativeBackend: backend?.kind ?? 'none',
       nativeAvailable,
       nativeSetting: backend?.describe?.().setting ?? null,
-      entryUrl: entry.available,
+      entryReady,
     })
   }
   registerRoutes(ctx, {
@@ -434,13 +436,16 @@ export async function compose(ctx: HostContext, config: PluginConfig): Promise<C
     logger,
     origin: browserOrigin,
   })
-  startSessions(ctx, notifier, logger)
+  const sendSessionNotice = createSessionNoticeSender(ctx, notifier, logger)
+  const isRalphChild = startRalphNotices(ctx, sendSessionNotice)
+  startTimelineNotices(ctx, sendSessionNotice)
+  startSessions(ctx, notifier, logger, now, isRalphChild)
+  chatGptRelogin.start(ctx)
   startupReporter.start()
 
   ctx.effect(
     () => () => {
       hub.closeAll('shutdown')
-      entry.reset()
     },
     'dsh-desktop-notify: streams',
   )
@@ -451,7 +456,6 @@ export async function compose(ctx: HostContext, config: PluginConfig): Promise<C
     registry,
     hub,
     metrics,
-    entry,
     activator,
     notifier,
     api,
@@ -464,9 +468,9 @@ export async function compose(ctx: HostContext, config: PluginConfig): Promise<C
       if (disposed) return
       disposed = true
       api.close()
+      chatGptRelogin.dispose()
       startupReporter.dispose()
       hub.closeAll('shutdown')
-      entry.reset()
       // A normal shutdown is the only moment this process can remove its
       // notifications from the OS history; the host allows five seconds for
       // the whole disposal and the backend bounds its own call.
@@ -476,8 +480,13 @@ export async function compose(ctx: HostContext, config: PluginConfig): Promise<C
       } catch {
         logger.debug({}, 'native.history-clear-failed')
       }
-      await backend?.dispose()
-      await ledger.flush()
+      try {
+        await backend?.dispose()
+      } catch {
+        logger.warn({}, 'native.dispose-failed')
+      } finally {
+        await ledger.flush()
+      }
     },
   }
 }

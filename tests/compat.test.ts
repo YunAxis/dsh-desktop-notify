@@ -18,6 +18,7 @@ describe('DSH compatibility range', () => {
       '0.3.0-alpha.1',
       '0.3.0-rc.1',
       '0.3.0-rc.2',
+      '0.3.0-rc.3',
       '0.3.0',
       '0.3.1-rc.1',
       '0.3.1',

@@ -11,8 +11,11 @@
  * `null`, and every caller turns that into `target-invalid`.
  */
 
+/** The fixed plugin-detail destination used by the account integration. */
+export const CHATGPT_SUB_PAGE = 'dsh-chatgpt-sub'
+
 /** Pages the plugin may open without a session identity. */
-export const BUILTIN_PAGES = ['settings-plugins', 'plugins'] as const
+export const BUILTIN_PAGES = ['settings-plugins', 'plugins', CHATGPT_SUB_PAGE] as const
 
 /** One of {@link BUILTIN_PAGES}. */
 export type BuiltinPage = (typeof BUILTIN_PAGES)[number]
@@ -137,9 +140,9 @@ export function decodeTarget(wire: string): ClickTarget | null {
   return null
 }
 
-/** Whether `value` is one of the two built-in pages. */
-export function isBuiltinPage(value: string): value is BuiltinPage {
-  return (BUILTIN_PAGES as readonly string[]).includes(value)
+/** Whether `value` is one of the fixed built-in destinations. */
+export function isBuiltinPage(value: unknown): value is BuiltinPage {
+  return typeof value === 'string' && (BUILTIN_PAGES as readonly string[]).includes(value)
 }
 
 /**

@@ -54,7 +54,6 @@ export interface SwClients {
     readonly includeUncontrolled: boolean
   }): Promise<readonly SwWindowClient[]>
   openWindow(url: string): Promise<SwWindowClient | null>
-  claim(): Promise<void>
 }
 
 /** Extendable event surface shared by `install` and `activate`. */
@@ -76,9 +75,10 @@ export interface SwNotificationClickEvent {
  */
 export interface ServiceWorkerScope {
   readonly clients: SwClients
+  readonly location: { readonly origin: string }
+  readonly registration: { readonly scope: string }
   skipWaiting(): Promise<void>
   addEventListener(type: 'install', listener: (event: SwExtendableEvent) => void): void
-  addEventListener(type: 'activate', listener: (event: SwExtendableEvent) => void): void
   addEventListener(
     type: 'notificationclick',
     listener: (event: SwNotificationClickEvent) => void,

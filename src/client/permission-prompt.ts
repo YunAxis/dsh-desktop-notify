@@ -1,355 +1,323 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 苏拾柒 and 沐云Mvyvn
 
-/**
- * Browser notification permission prompt.
- *
- * DSH cannot request notification permission without a user gesture, and a
- * denied permission cannot be re-requested from script. This mirrors v2's
- * behaviour: show one modal while the permission is not `granted`, watch the
- * browser's PermissionStatus for changes, and close it as soon as the user
- * grants the permission. It is deliberately DOM-only; the plugin page owns the
- * settings form, this owns the prompt.
- *
- * The modal is built from the plugin's own classes (`styles.ts`), so it looks
- * the same whether or not a theme plugin such as dsh-claude-style is loaded.
- */
-
 import type { ClientContext } from './dsh-ctx.ts'
+import {
+  type PermissionState,
+  readPermissionState,
+  requestNotificationPermission,
+  watchPermission,
+} from './permission-state.ts'
 import { ensureStyles } from './styles.ts'
 
-/**
- * 浏览器当前的通知许可状态。
- *
- * `insecure` 表示页面不在安全上下文中：通知权限在该环境不开放，申请不会
- * 弹出提示，站点权限中的允许也不会生效。
- */
-export type PermissionState = 'granted' | 'denied' | 'default' | 'insecure' | 'unsupported'
+export {
+  type PermissionState,
+  readPermissionState,
+  requestNotificationPermission,
+  watchPermission,
+} from './permission-state.ts'
 
-/** Options for the prompt; tests may replace the request function. */
 export interface PermissionPromptOptions {
   readonly request?: () => Promise<PermissionState>
 }
 
-const PROMPT_ATTRIBUTE = 'data-ddn-permission-prompt'
+type PromptState = Exclude<PermissionState, 'granted' | 'unsupported'>
 
-/**
- * 页面是否不在安全上下文中。
- *
- * 通知 API 只在安全上下文开放：HTTPS、localhost 与回环地址满足条件，局域网
- * HTTP 地址不满足。浏览器在该环境可能仍暴露 Notification 却把 permission
- * 固定为 `denied`，也可能完全不暴露该接口；这两种表现都要归为 `insecure`，
- * 不能当作普通的用户拒绝或浏览器不支持处理。
- */
-function isInsecureContext(): boolean {
-  return typeof window !== 'undefined' && window.isSecureContext === false
+const DISMISSAL_KEY = 'dsh-desktop-notify:permission-prompt:v1'
+const DISMISSAL_TTL_MS = 24 * 60 * 60 * 1_000
+
+const PROMPT_COPY: Record<PromptState, { readonly title: string; readonly detail: string }> = {
+  default: {
+    title: '允许当前浏览器通知',
+    detail: '授权只影响当前浏览器和此站点。你也可以稍后在桌面通知设置中申请。',
+  },
+  denied: {
+    title: '当前浏览器已拒绝通知',
+    detail: '如需接收通知，请在地址栏的站点权限中允许通知，再回到此页面。',
+  },
+  insecure: {
+    title: '当前页面不是安全上下文',
+    detail:
+      '局域网 HTTP 页面无法申请通知。请改用受信任的 HTTPS，或通过 SSH 隧道从本机 localhost 访问。修改站点权限不会生效。',
+  },
 }
 
-/** 读取浏览器当前的通知许可；不读写页面存储。 */
-export function readPermissionState(): PermissionState {
-  if (isInsecureContext()) return 'insecure'
-  if (typeof Notification === 'undefined') return 'unsupported'
-  switch (Notification.permission) {
-    case 'granted':
-      return 'granted'
-    case 'denied':
-      return 'denied'
-    default:
-      return 'default'
-  }
+function isPromptState(state: PermissionState): state is PromptState {
+  return state === 'default' || state === 'denied' || state === 'insecure'
 }
 
-function normalizePermission(value: string): PermissionState {
-  if (value === 'granted') return 'granted'
-  if (value === 'denied') return 'denied'
-  return 'default'
+function isCurrentDismissal(value: unknown, state: PermissionState, now: number): boolean {
+  if (!isPromptState(state) || typeof value !== 'object' || value === null) return false
+  const { state: saved, expiresAt } = value as { state?: unknown; expiresAt?: unknown }
+  return (
+    saved === state &&
+    typeof expiresAt === 'number' &&
+    Number.isSafeInteger(expiresAt) &&
+    expiresAt > now &&
+    expiresAt - now <= DISMISSAL_TTL_MS
+  )
 }
 
-/** 向浏览器申请通知权限；不安全上下文直接返回该状态，不触发无意义的申请。 */
-export async function requestNotificationPermission(): Promise<PermissionState> {
-  if (isInsecureContext()) return 'insecure'
-  if (typeof Notification === 'undefined') return 'unsupported'
+function parseDismissal(raw: string): unknown {
+  if (raw.length > 128) return null
   try {
-    return normalizePermission(await Notification.requestPermission())
+    return JSON.parse(raw)
   } catch {
-    return readPermissionState()
+    return null
   }
 }
 
-type PermissionListener = (state: PermissionState) => void
-
-const listeners = new Set<PermissionListener>()
-let watching = false
-let watchedStatus: PermissionStatus | null = null
-let lastState: PermissionState | null = null
-
-function publish(state: PermissionState): void {
-  lastState = state
-  for (const listener of [...listeners]) {
-    try {
-      listener(state)
-    } catch {
-      // One consumer's failure must not freeze the shared watcher.
-    }
-  }
-}
-
-function refreshPermission(): void {
-  const state = readPermissionState()
-  if (state !== lastState) publish(state)
-}
-
-function onPermissionFocus(): void {
-  refreshPermission()
-}
-
-function startPermissionWatch(): void {
-  if (watching || typeof window === 'undefined' || typeof document === 'undefined') return
-  watching = true
-  lastState = readPermissionState()
-  window.addEventListener('focus', onPermissionFocus)
-  document.addEventListener('visibilitychange', onPermissionFocus)
-  try {
-    const permissions = navigator.permissions
-    const descriptor = { name: 'notifications' } as unknown as PermissionDescriptor
-    void permissions
-      .query(descriptor)
-      .then((result) => {
-        if (!watching) return
-        watchedStatus = result
-        result.onchange = refreshPermission
-        refreshPermission()
-      })
-      .catch(() => refreshPermission())
-  } catch {
-    refreshPermission()
-  }
-}
-
-function stopPermissionWatch(): void {
-  if (!watching) return
-  watching = false
-  if (typeof window !== 'undefined') window.removeEventListener('focus', onPermissionFocus)
-  if (typeof document !== 'undefined') {
-    document.removeEventListener('visibilitychange', onPermissionFocus)
-  }
-  if (watchedStatus !== null) watchedStatus.onchange = null
-  watchedStatus = null
-  lastState = null
-}
-
-/**
- * Share one PermissionStatus watcher between the indicator and the modal.
- * The listener receives the current state immediately, then every change.
- */
-export function watchPermission(listener: PermissionListener): () => void {
-  listeners.add(listener)
-  startPermissionWatch()
-  listener(readPermissionState())
-  return () => {
-    listeners.delete(listener)
-    if (listeners.size === 0) stopPermissionWatch()
-  }
-}
-
-function copyFor(state: PermissionState): {
-  readonly title: string
-  readonly detail: string
-  readonly accept: string
-  readonly cancel: string
-} {
-  if (state === 'insecure') {
-    return {
-      title: '当前页面不是安全上下文',
-      detail:
-        '浏览器只允许 HTTPS 或 localhost 等本机回环地址的页面申请通知权限。请改用 HTTPS 访问，或通过 SSH 隧道、反向代理把页面映射到本机回环地址；在站点权限中允许通知不会生效。',
-      accept: '知道了',
-      cancel: '关闭',
-    }
-  }
-  if (state === 'denied') {
-    return {
-      title: '通知已被浏览器拒绝',
-      detail: '请在地址栏的站点权限中把通知改为允许，然后刷新 DSH 页面。',
-      accept: '知道了',
-      cancel: '关闭',
-    }
-  }
+function createDismissalCache(win: Window) {
+  let unsaved: { readonly state: PromptState; readonly expiresAt: number } | null = null
   return {
-    title: '开启桌面通知',
-    detail: 'DSH 需要浏览器通知权限才能把提醒送到桌面。现在设置，或稍后在浏览器的站点权限里允许。',
-    accept: '设置',
-    cancel: '取消',
+    // localStorage scopes this UI preference to the browser profile and origin.
+    // A grant or other live transition invalidates the old dismissal.
+    hides(state: PermissionState): boolean {
+      const now = Date.now()
+      if (isCurrentDismissal(unsaved, state, now)) return true
+      unsaved = null
+      try {
+        const storage = win.localStorage
+        const raw = storage.getItem(DISMISSAL_KEY)
+        if (raw === null) return false
+        if (isCurrentDismissal(parseDismissal(raw), state, now)) return true
+        storage.removeItem(DISMISSAL_KEY)
+      } catch {
+        // Unavailable or read-only storage cannot affect the live permission.
+      }
+      return false
+    },
+    remember(state: PromptState): void {
+      const entry = { state, expiresAt: Date.now() + DISMISSAL_TTL_MS }
+      try {
+        win.localStorage.setItem(DISMISSAL_KEY, JSON.stringify(entry))
+      } catch {
+        unsaved = entry
+      }
+    },
   }
 }
 
-/** Keep Tab inside the dialog while it is open. */
-function trapTab(event: KeyboardEvent, dialog: HTMLElement): void {
+function trapTab(doc: Document, event: KeyboardEvent, buttons: readonly HTMLButtonElement[]): void {
   if (event.key !== 'Tab') return
-  const focusable = Array.from(
-    dialog.querySelectorAll<HTMLElement>(
-      'button:not(:disabled), [href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])',
-    ),
-  ).filter((element) => element.offsetParent !== null)
-  if (focusable.length === 0) return
+  const focusable = buttons.filter((button) => button.isConnected && !button.disabled)
   const first = focusable[0]
   const last = focusable[focusable.length - 1]
   if (first === undefined || last === undefined) return
-  if (event.shiftKey && document.activeElement === first) {
-    event.preventDefault()
-    last.focus()
-  } else if (!event.shiftKey && document.activeElement === last) {
-    event.preventDefault()
-    first.focus()
+  const boundary = event.shiftKey ? first : last
+  if (doc.activeElement !== boundary && focusable.some((button) => button === doc.activeElement)) {
+    return
+  }
+  event.preventDefault()
+  const next = event.shiftKey ? last : first
+  next.focus()
+}
+
+type PromptAction = 'accept' | 'dismiss'
+
+function createDialog(doc: Document, onAction: (action: PromptAction) => void) {
+  ensureStyles()
+  const previousFocus = doc.activeElement
+  const root = doc.createElement('div')
+  root.setAttribute('data-ddn-permission-prompt', '1')
+  root.setAttribute('data-ddn-ui', 'permission')
+  root.className = 'ddn-overlay'
+
+  const dialog = doc.createElement('div')
+  dialog.className = 'ddn-modal'
+  dialog.setAttribute('role', 'dialog')
+  dialog.setAttribute('aria-modal', 'true')
+  dialog.setAttribute('aria-labelledby', 'ddn-permission-title')
+  dialog.setAttribute('aria-describedby', 'ddn-permission-detail')
+  const title = doc.createElement('h2')
+  title.id = 'ddn-permission-title'
+  title.className = 'ddn-modal__title'
+  const detail = doc.createElement('p')
+  detail.id = 'ddn-permission-detail'
+  detail.className = 'ddn-modal__body'
+  detail.setAttribute('aria-live', 'polite')
+
+  const actions = doc.createElement('div')
+  actions.className = 'ddn-modal__actions'
+  const cancel = doc.createElement('button')
+  cancel.type = 'button'
+  cancel.className = 'ddn-btn ddn-btn--ghost'
+  cancel.textContent = '稍后设置'
+  cancel.addEventListener('click', () => {
+    if (cancel.isConnected) onAction('dismiss')
+  })
+  const accept = doc.createElement('button')
+  accept.type = 'button'
+  accept.className = 'ddn-btn ddn-btn--primary'
+  accept.addEventListener('click', () => {
+    if (root.isConnected) onAction('accept')
+  })
+  actions.append(accept)
+  dialog.append(title, detail, actions)
+  root.append(dialog)
+
+  const buttons = [cancel, accept]
+  const onKeyDown = (event: KeyboardEvent): void => {
+    if (
+      event.defaultPrevented ||
+      event.isComposing ||
+      event.ctrlKey ||
+      event.metaKey ||
+      event.altKey
+    )
+      return
+    if (event.key === 'Escape') {
+      event.stopPropagation()
+      event.preventDefault()
+      onAction('dismiss')
+    } else if (event.key === 'Tab') {
+      event.stopPropagation()
+      trapTab(doc, event, buttons)
+    }
+  }
+
+  return {
+    open(): void {
+      doc.body.append(root)
+      root.addEventListener('keydown', onKeyDown)
+      if (cancel.isConnected) cancel.focus()
+      else accept.focus()
+    },
+    update(state: PromptState, requesting: boolean): void {
+      const asking = state === 'default' && requesting
+      const focused = doc.activeElement
+      title.textContent = PROMPT_COPY[state].title
+      detail.textContent = PROMPT_COPY[state].detail
+      accept.textContent = asking ? '等待浏览器授权…' : state === 'default' ? '申请授权' : '知道了'
+      accept.disabled = asking
+      if (state !== 'default') cancel.remove()
+      else if (cancel.parentNode !== actions) actions.prepend(cancel)
+      if (focused === accept && asking) cancel.focus()
+      if (focused === cancel && state !== 'default') accept.focus()
+    },
+    close(): void {
+      const hadFocus = root.contains(doc.activeElement)
+      root.removeEventListener('keydown', onKeyDown)
+      root.remove()
+      if (hadFocus && previousFocus instanceof HTMLElement && previousFocus.isConnected) {
+        previousFocus.focus()
+      }
+    },
   }
 }
 
-/**
- * Install the prompt and its permission listener. The disposer removes the
- * modal, the PermissionStatus listener and every window listener.
- */
+function startPrompt(
+  win: Window,
+  doc: Document,
+  request: () => Promise<PermissionState>,
+): () => void {
+  const cache = createDismissalCache(win)
+  let mounted: ReturnType<typeof createDialog> | null = null
+  let currentState: PromptState | null = null
+  let disposed = false
+  let requesting = false
+
+  function close(): void {
+    const prompt = mounted
+    mounted = null
+    currentState = null
+    prompt?.close()
+  }
+
+  function reconcile(state: PermissionState): void {
+    if (disposed) return
+    if (cache.hides(state) || !isPromptState(state)) {
+      close()
+      return
+    }
+    if (mounted === null && doc.visibilityState === 'hidden') return
+    currentState = state
+    if (mounted === null) {
+      mounted = createDialog(doc, act)
+      mounted.update(state, requesting)
+      mounted.open()
+    } else {
+      mounted.update(state, requesting)
+    }
+  }
+
+  function act(action: PromptAction): void {
+    const live = readPermissionState()
+    if (live !== currentState) {
+      reconcile(live)
+      return
+    }
+    if (action === 'dismiss' || live !== 'default') {
+      cache.remember(live)
+      close()
+      return
+    }
+    if (requesting) return
+    requesting = true
+    mounted?.update(live, requesting)
+    const settle = (): void => {
+      requesting = false
+      if (!disposed) reconcile(readPermissionState())
+    }
+    try {
+      void request().then(settle, settle)
+    } catch {
+      settle()
+    }
+  }
+
+  function onStorage(event: StorageEvent): void {
+    if (event.key === DISMISSAL_KEY || event.key === null) reconcile(readPermissionState())
+  }
+
+  const onForeground = (): void => {
+    if (doc.visibilityState !== 'hidden') reconcile(readPermissionState())
+  }
+  win.addEventListener('storage', onStorage)
+  win.addEventListener('focus', onForeground)
+  win.addEventListener('pageshow', onForeground)
+  doc.addEventListener('visibilitychange', onForeground)
+  const stopWatch = watchPermission(reconcile)
+  return () => {
+    disposed = true
+    stopWatch()
+    doc.removeEventListener('visibilitychange', onForeground)
+    win.removeEventListener('pageshow', onForeground)
+    win.removeEventListener('focus', onForeground)
+    win.removeEventListener('storage', onStorage)
+    close()
+  }
+}
+
+const promptOwners = new WeakMap<Document, { users: number; readonly dispose: () => void }>()
+
+function retainPrompt(win: Window, doc: Document, request: () => Promise<PermissionState>) {
+  const owner = promptOwners.get(doc) ?? { users: 0, dispose: startPrompt(win, doc, request) }
+  promptOwners.set(doc, owner)
+  owner.users += 1
+  let released = false
+  return () => {
+    if (released) return
+    released = true
+    owner.users -= 1
+    if (owner.users === 0) {
+      promptOwners.delete(doc)
+      owner.dispose()
+    }
+  }
+}
+
+/** Install one dismissible permission dialog owned by the plugin effect. */
 export function installPermissionPrompt(
   ctx: ClientContext,
   options: PermissionPromptOptions = {},
 ): void {
-  if (typeof document === 'undefined' || typeof window === 'undefined') return
-  if (readPermissionState() === 'unsupported') return
-  ensureStyles()
-
-  const request = options.request ?? requestNotificationPermission
-  let dismissed = false
-  let mounted: {
-    readonly root: HTMLDivElement
-    readonly dialog: HTMLDivElement
-    readonly accept: HTMLButtonElement
-  } | null = null
-  let previousFocus: Element | null = null
-  let offWatch: (() => void) | null = null
-  let disposed = false
-
-  const close = (restoreFocus: boolean = true): void => {
-    if (mounted === null) return
-    mounted.root.remove()
-    mounted = null
-    if (restoreFocus) {
-      if (previousFocus instanceof HTMLElement && previousFocus.isConnected) {
-        previousFocus.focus()
-      }
-      previousFocus = null
-    }
-  }
-
-  const render = (state: PermissionState): void => {
-    if (disposed) return
-    const copy = copyFor(state)
-
-    const root = document.createElement('div')
-    root.setAttribute(PROMPT_ATTRIBUTE, '1')
-    root.setAttribute('data-ddn-ui', 'permission')
-    root.className = 'ddn-overlay'
-
-    const dialog = document.createElement('div')
-    dialog.className = 'ddn-modal'
-    dialog.setAttribute('role', 'dialog')
-    dialog.setAttribute('aria-modal', 'true')
-    dialog.setAttribute('aria-labelledby', 'ddn-permission-title')
-    dialog.setAttribute('aria-describedby', 'ddn-permission-detail')
-
-    const title = document.createElement('h2')
-    title.id = 'ddn-permission-title'
-    title.className = 'ddn-modal__title'
-    title.textContent = copy.title
-
-    const detail = document.createElement('p')
-    detail.id = 'ddn-permission-detail'
-    detail.className = 'ddn-modal__body'
-    detail.textContent = copy.detail
-
-    const actions = document.createElement('div')
-    actions.className = 'ddn-modal__actions'
-
-    const cancel = document.createElement('button')
-    cancel.type = 'button'
-    cancel.className = 'ddn-btn ddn-btn--ghost'
-    cancel.textContent = copy.cancel
-    cancel.addEventListener('click', () => {
-      dismissed = state !== 'granted'
-      close()
-    })
-
-    const accept = document.createElement('button')
-    accept.type = 'button'
-    accept.className = 'ddn-btn ddn-btn--primary'
-    accept.textContent = copy.accept
-    accept.addEventListener('click', () => {
-      if (state === 'denied' || state === 'insecure') {
-        dismissed = true
-        close()
-        return
-      }
-      close(false)
-      void request().then((next) => {
-        if (disposed) return
-        if (next === 'granted') {
-          dismissed = false
-          close()
-          return
-        }
-        dismissed = false
-        render(next)
-      })
-    })
-
-    actions.append(cancel, accept)
-    dialog.append(title, detail, actions)
-    root.append(dialog)
-    document.body.append(root)
-    mounted = { root, dialog, accept }
-    if (previousFocus === null) previousFocus = document.activeElement
-    accept.focus()
-  }
-
-  const show = (state: PermissionState): void => {
-    if (disposed || state === 'granted' || state === 'unsupported') return
-    if (mounted === null) render(state)
-  }
-
-  const applyState = (state: PermissionState): void => {
-    if (disposed) return
-    if (state === 'granted') {
-      dismissed = false
-      close()
-      return
-    }
-    if (state === 'unsupported') {
-      close()
-      return
-    }
-    if (!dismissed) show(state)
-  }
-
-  const onKeyDown = (event: KeyboardEvent): void => {
-    if (mounted === null) return
-    if (event.key === 'Escape') {
-      event.preventDefault()
-      dismissed = true
-      close()
-      return
-    }
-    trapTab(event, mounted.dialog)
-  }
-
-  document.addEventListener('keydown', onKeyDown)
-  offWatch = watchPermission(applyState)
-
+  if (typeof document === 'undefined' || typeof window === 'undefined' || document.body === null)
+    return
+  const doc = document
+  const win = window
   ctx.effect(
-    () => () => {
-      disposed = true
-      close(false)
-      document.removeEventListener('keydown', onKeyDown)
-      offWatch?.()
-      offWatch = null
-    },
+    () => retainPrompt(win, doc, options.request ?? requestNotificationPermission),
     'dsh-desktop-notify: permission prompt',
   )
 }

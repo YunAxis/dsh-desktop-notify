@@ -14,7 +14,14 @@ import type { LoggerLike, PeerScope, WebRouteLike } from '../dsh.ts'
 import { type PageRegistry, parsePageId } from '../page-registry.ts'
 import type { RateLimiter } from '../rate-limit.ts'
 import { parsePageReport } from '../validation.ts'
-import { isJsonContentType, parseJson, readBoundedBody, sendJson, sendProblem } from './http.ts'
+import {
+  isJsonContentType,
+  isLoopbackRequest,
+  parseJson,
+  readBoundedBody,
+  sendJson,
+  sendProblem,
+} from './http.ts'
 
 /** Dependencies of the report route. */
 export interface PageReportDeps {
@@ -23,6 +30,7 @@ export interface PageReportDeps {
   readonly now: () => number
   readonly logger: LoggerLike
   readonly maxBodyBytes?: number
+  readonly onAttachedReport?: () => void
 }
 
 /** Build the page-report handler. */
@@ -49,7 +57,7 @@ export function createPageReportHandler(deps: PageReportDeps): WebRouteLike['han
     }
     const parsed = parsePageReport(json.value)
     if (!parsed.ok) {
-      deps.logger.debug({ route: 'pages-report', issue: parsed.message }, 'report.invalid')
+      deps.logger.debug({ route: 'pages-report', reason: 'schema-invalid' }, 'report.invalid')
       sendProblem(res, 'body-invalid', '请求体不符合 pages/report 契约。', '/dnotify/pages/report')
       return
     }
@@ -67,7 +75,7 @@ export function createPageReportHandler(deps: PageReportDeps): WebRouteLike['han
       return
     }
 
-    const result = deps.registry.report(pageId, report)
+    const result = deps.registry.report(pageId, report, isLoopbackRequest(req))
     // A page that lost a stream it once held — or that says it had one before
     // this host process started — cannot receive deliveries; the client's own
     // retries are spent, so the answer asks for a rebuild. A page that never
@@ -84,5 +92,6 @@ export function createPageReportHandler(deps: PageReportDeps): WebRouteLike['han
     }
     if (result.inconsistent) deps.logger.warn({ pageId }, 'report.inconsistent')
     sendJson(res, 200, { accepted: true, ...reconnect })
+    if (page !== undefined && page.streams > 0) deps.onAttachedReport?.()
   }
 }

@@ -39,7 +39,6 @@ function setup() {
   const recordClick = vi.fn()
   const activator: Activator = {
     activate: activate as unknown as Activator['activate'],
-    plan: vi.fn() as unknown as Activator['plan'],
   }
   const handler = createNativeActivation({
     token,

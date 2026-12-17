@@ -9,6 +9,7 @@
  * connection is the hub's job.
  */
 
+import { CHATGPT_CHECK_QUERY } from '../../shared/contract.ts'
 import type { WebRouteLike } from '../dsh.ts'
 import { type PageRegistry, parsePageId } from '../page-registry.ts'
 import type { SseHub } from '../sse-channel.ts'
@@ -20,6 +21,8 @@ const SEQ_PATTERN = /^(0|[1-9][0-9]{0,15})$/
 interface EventsRouteOptions {
   /** Called after a page's stream is attached, so the host can stop waiting. */
   readonly onAttached?: () => void
+  /** Only request data while the host permits and needs this integration. */
+  readonly wantsMarketReport?: () => boolean
 }
 
 /** Build the SSE handler. */
@@ -28,7 +31,7 @@ export function createEventsHandler(
   hub: SseHub,
   options: EventsRouteOptions = {},
 ): WebRouteLike['handler'] {
-  return (req, res) => {
+  return (req, res, peer) => {
     const url = requestUrl(req)
     const pageId = parsePageId(url.searchParams.get('pageId') ?? '')
     if (pageId === null) {
@@ -44,9 +47,28 @@ export function createEventsHandler(
       sendProblem(res, 'server-busy', '页面数量已达上限，请关闭闲置标签后重试。', '/dnotify/events')
       return
     }
-    hub.open(pageId, res, () => {
-      registry.detach(pageId)
-    })
-    options.onAttached?.()
+    // The default browser Peer is shared; a derived signal avoids adding one
+    // listener per tab directly to it. Revocation must stop existing streams too.
+    const signal = peer?.signal === undefined ? undefined : AbortSignal.any([peer.signal])
+    const revoke = (): void => {
+      res.destroy()
+    }
+    signal?.addEventListener('abort', revoke, { once: true })
+    if (signal?.aborted === true) revoke()
+    hub.open(
+      pageId,
+      res,
+      () => {
+        signal?.removeEventListener('abort', revoke)
+        registry.detach(pageId)
+      },
+      {
+        startupMarket: options.wantsMarketReport?.() === true,
+        ...(url.searchParams.get(CHATGPT_CHECK_QUERY) === '1' && peer?.principal.kind === 'owner'
+          ? { chatGptPeerId: peer.id }
+          : {}),
+      },
+    )
+    if (!res.destroyed && !res.writableEnded) options.onAttached?.()
   }
 }

@@ -92,6 +92,22 @@ describe('createNavigationQueue', () => {
     expect(test.listeners()).toBe(0)
   })
 
+  it('retains the ChatGPT detail target while plugin navigation boots', () => {
+    const test = harness(false)
+    const outcome = vi.fn()
+    const openBundle = vi.fn()
+    const openList = vi.fn()
+    const queue = createNavigationQueue(test.ctx)
+    queue.dispatch({ kind: 'page', page: 'dsh-chatgpt-sub' }, outcome)
+    expect(outcome).not.toHaveBeenCalled()
+    test.services.set('pluginNavigation', { openList, openBundle })
+    test.emit('pluginNavigation')
+    expect(outcome).toHaveBeenCalledExactlyOnceWith({ ok: true })
+    expect(openBundle).toHaveBeenCalledExactlyOnceWith('dsh-chatgpt-sub')
+    expect(openList).not.toHaveBeenCalled()
+    expect(test.listeners()).toBe(0)
+  })
+
   it('keeps at most one parked target: the newest replaces the older', () => {
     const test = harness(false)
     const outcomes: NavigateOutcome[] = []

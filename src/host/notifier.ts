@@ -20,12 +20,17 @@ import { decideLane, type NativeReason } from '../domain/lane.ts'
 import type { NotificationIntent } from '../domain/notification.ts'
 import type { Delivery, Runtime } from '../shared/contract.ts'
 import { type DeliveryId, makeDeliveryId } from '../shared/ids.ts'
-import { EXTERNAL_KIND, kindSettingOf, type SilenceMode } from '../shared/kinds.ts'
+import {
+  CHATGPT_RELOGIN_KIND,
+  EXTERNAL_KIND,
+  kindSettingOf,
+  type SilenceMode,
+} from '../shared/kinds.ts'
 import type { ClickTarget } from '../shared/target.ts'
 import type { PluginConfig } from './config.ts'
 import { DESKTOP_OPEN_URL } from './desktop.ts'
 import type { LoggerLike } from './dsh.ts'
-import type { EntryUrlCapture } from './entry-url.ts'
+import type { DeepLink } from './entry-url.ts'
 import type { Metrics } from './metrics.ts'
 import type { NotificationBackend, NotificationItem } from './native/backend.ts'
 import type { PageRegistry } from './page-registry.ts'
@@ -44,7 +49,7 @@ export interface NotifierDeps {
   readonly registry: PageRegistry
   readonly hub: SseHub
   readonly token: TokenService
-  readonly entry: EntryUrlCapture
+  readonly deepLink: DeepLink
   readonly metrics: Metrics
   readonly native: NativePort
   readonly config: PluginConfig
@@ -120,6 +125,9 @@ function settingFor(
   intent: NotificationIntent,
   options: NotifyOptions | undefined,
 ): EffectiveSetting {
+  if (intent.kind === CHATGPT_RELOGIN_KIND) {
+    return { enabled: config.activeIntegrations, silence: 'never' }
+  }
   if (intent.kind === EXTERNAL_KIND) {
     // External pushes arrive only through the service, which always skips the
     // kind gate; the user's API switch still governs. A stray external intent
@@ -251,7 +259,7 @@ function sendBrowser(
     // The page that receives this delivery already holds a session; putting
     // the process entry credential into its history or service-worker data
     // would only widen the exposure window.
-    deepLink = deps.entry.pageDeepLink(intent.target)
+    deepLink = deps.deepLink(intent.target)
   } catch {
     deps.metrics.increment('dropped')
     deps.log.warn({ reason: 'origin-unavailable' }, 'delivery.browser-dropped')

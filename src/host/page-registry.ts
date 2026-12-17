@@ -35,6 +35,9 @@ export interface PageState {
   readonly runtime: Runtime
   readonly permission: PagePermission
   readonly browserReady: boolean
+  readonly clickReady: boolean
+  readonly receiverId: string | undefined
+  readonly hostDesktop: boolean
   readonly lastSeenMs: number
   /** Last user-driven report; `null` until one arrives. A beat never moves it. */
   readonly attentionMs: number | null
@@ -53,6 +56,9 @@ interface MutablePage {
   runtime: Runtime
   permission: PagePermission
   browserReady: boolean
+  clickReady: boolean
+  receiverId: string | undefined
+  hostDesktop: boolean
   lastSeenMs: number
   attentionMs: number | null
   streams: number
@@ -92,9 +98,10 @@ export class PageRegistry {
     return this.pages.size
   }
 
-  /** Record one report. */
-  report(pageId: PageId, update: Omit<PageReport, 'pageId'>): ReportResult {
+  /** `loopback` comes from the socket, not from the page's JSON. */
+  report(pageId: PageId, update: Omit<PageReport, 'pageId'>, loopback = false): ReportResult {
     const timestamp = this.now()
+    const hostDesktop = loopback && update.runtime === 'desktop'
     const existing = this.pages.get(pageId)
     if (existing === undefined) {
       if (!this.makeRoom()) return { accepted: false, reason: 'capacity' }
@@ -109,6 +116,9 @@ export class PageRegistry {
         runtime: update.runtime,
         permission: update.permission ?? 'granted',
         browserReady: update.browserReady ?? true,
+        clickReady: update.clickReady ?? true,
+        receiverId: update.receiverId,
+        hostDesktop,
         lastSeenMs: timestamp,
         // A first report that is only a liveness beat proves the page is
         // alive, not that someone looked at it.
@@ -129,6 +139,9 @@ export class PageRegistry {
     existing.runtime = update.runtime
     existing.permission = update.permission ?? 'granted'
     existing.browserReady = update.browserReady ?? true
+    existing.clickReady = update.clickReady ?? true
+    existing.receiverId = update.receiverId
+    existing.hostDesktop = hostDesktop
     existing.lastSeenMs = timestamp
     // A beat proves the page is alive, not that someone is looking at it.
     if (update.beat !== true) existing.attentionMs = timestamp
@@ -155,6 +168,9 @@ export class PageRegistry {
       runtime: 'web',
       permission: 'unsupported',
       browserReady: false,
+      clickReady: false,
+      receiverId: undefined,
+      hostDesktop: false,
       lastSeenMs: timestamp,
       // A stream alone says nothing about user attention; the first real
       // report fills this in.
@@ -189,6 +205,8 @@ export class PageRegistry {
   deliveryPages(): readonly DeliveryPage[] {
     return [...this.pages.values()].map((page) => ({
       pageId: page.pageId,
+      receiverId: page.receiverId,
+      hostDesktop: page.hostDesktop,
       focused: page.focused,
       sessionId: page.sessionId,
       lastSeenMs: page.lastSeenMs,
@@ -196,10 +214,16 @@ export class PageRegistry {
       streams: page.streams,
       permission: page.permission,
       browserReady: page.browserReady,
+      clickReady: page.clickReady,
     }))
   }
 
-  /** Focused-first delivery page, or `undefined` when none is attached. */
+  /** Only the local Desktop renderer is available to a native click. */
+  nativeDesktopPages(): readonly DeliveryPage[] {
+    return this.deliveryPages().filter((page) => page.hostDesktop === true)
+  }
+
+  /** Delivery candidate without applying silence. */
   bestPage(): DeliveryPage | undefined {
     return pickDeliveryPage(this.deliveryPages(), this.now())
   }

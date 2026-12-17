@@ -11,7 +11,7 @@
  */
 
 import type { SilenceMode } from '../shared/kinds.ts'
-import { type DeliveryPage, isFresh } from './page-selection.ts'
+import { type DeliveryPage, isFresh, receiverKey } from './page-selection.ts'
 
 export type { SilenceMode } from '../shared/kinds.ts'
 
@@ -29,22 +29,24 @@ export interface SilenceInput {
   readonly now: number
 }
 
-/** Fresh, focused pages only: a stale report is not evidence of attention. */
-function focusedPages(input: SilenceInput): DeliveryPage[] {
-  return input.pages.filter((page) => page.focused && isFresh(page, input.now))
+function watchingPages(input: SilenceInput): readonly DeliveryPage[] {
+  if (input.mode === 'never') return []
+  const ids = input.sessionIds ?? (input.sessionId === null ? [] : [input.sessionId])
+  return input.pages.filter(
+    (page) =>
+      page.focused &&
+      isFresh(page, input.now) &&
+      (input.mode === 'tab' || (page.sessionId !== null && ids.includes(page.sessionId))),
+  )
 }
 
-/**
- * The reason to withhold this notification, or `null` to send it.
- */
+/** The reason to withhold a notification for these pages, or `null` to send it. */
 export function silenceReason(input: SilenceInput): SilenceReason | null {
-  if (input.mode === 'never') return null
-  const focused = focusedPages(input)
-  if (focused.length === 0) return null
-  if (input.mode === 'tab') return 'watching-tab'
-  const ids = input.sessionIds ?? (input.sessionId === null ? [] : [input.sessionId])
-  if (ids.length === 0) return null
-  return focused.some((page) => page.sessionId !== null && ids.includes(page.sessionId))
-    ? 'watching-session'
-    : null
+  if (watchingPages(input).length === 0) return null
+  return input.mode === 'tab' ? 'watching-tab' : 'watching-session'
+}
+
+/** Only pages sharing a receiver can speak for one another's attention. */
+export function silencedReceivers(input: SilenceInput): ReadonlySet<string> {
+  return new Set(watchingPages(input).map(receiverKey))
 }

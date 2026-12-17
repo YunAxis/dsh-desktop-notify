@@ -86,8 +86,10 @@ export interface PresenceOptions {
   readonly window: PresenceWindow
   readonly location: PresenceLocation
   readonly getSessionId: () => string | null
+  readonly getReceiverId?: () => string | undefined
   readonly getPermission?: () => PagePermission
   readonly getBrowserReady?: () => boolean
+  readonly getClickReady?: () => boolean
   /** True once this page has held a stream; lets a restarted host ask for one. */
   readonly getResume?: () => boolean
   /** Minimum gap between transport-driven beats; `0` disables them. */
@@ -100,7 +102,9 @@ export interface PresenceOptions {
 /** The running reporter. */
 export interface Presence {
   dispose(): void
-  reportNow(keepalive?: boolean): void
+  reportNow(): void
+  /** Refresh state without treating permission, setup, or reconnect as focus. */
+  refresh(): void
   /** One transport keepalive tick: beat when the last report is old enough. */
   pulse(): void
   readonly seq: number
@@ -108,8 +112,8 @@ export interface Presence {
 
 const PATH_MAX = 2048
 
-/** Read the browser's notification permission for the presence report. */
-export function readPagePermission(): PagePermission {
+/** Read the Electron permission when no secure-context reader is supplied. */
+function readNotificationPermission(): PagePermission {
   if (typeof Notification === 'undefined') return 'unsupported'
   switch (Notification.permission) {
     case 'granted':
@@ -177,15 +181,18 @@ export function createPresence(options: PresenceOptions): Presence {
   /** Input arrived since the last report; cleared when one is sent. */
   let activityPending = false
 
-  const report = (keepalive: boolean, forcedHidden: boolean, beat: boolean): void => {
+  const report = (keepalive: boolean, forcedHidden: boolean, focusEvent: boolean): void => {
     if (disposed) return
     const visibility: PageVisibility =
       forcedHidden || document.visibilityState !== 'visible' ? 'hidden' : 'visible'
     const focused = visibility === 'visible' && document.hasFocus()
+    const attention = focused && (focusEvent || activityPending)
+    activityPending = false
     seq += 1
     lastReportMs = now()
-    if (!beat) activityPending = false
-    const path = `${location.pathname}${location.search}${location.hash}`.slice(0, PATH_MAX)
+    const receiverId = options.getReceiverId?.()
+    // Query parameters and fragments may carry credentials or private routing state.
+    const path = location.pathname.slice(0, PATH_MAX)
     options.send(
       {
         pageId: options.pageId,
@@ -195,10 +202,12 @@ export function createPresence(options: PresenceOptions): Presence {
         sessionId: options.getSessionId(),
         path,
         runtime: options.runtime,
-        permission: options.getPermission?.() ?? readPagePermission(),
+        permission: options.getPermission?.() ?? readNotificationPermission(),
         browserReady: options.getBrowserReady?.() ?? true,
+        ...(receiverId === undefined ? {} : { receiverId }),
+        ...(options.getClickReady?.() === false ? { clickReady: false } : {}),
         ...(options.getResume?.() === true ? { resume: true } : {}),
-        ...(beat ? { beat: true } : {}),
+        ...(!attention ? { beat: true } : {}),
       },
       keepalive,
     )
@@ -208,7 +217,7 @@ export function createPresence(options: PresenceOptions): Presence {
     { document, window },
     {
       reportState: () => {
-        report(false, false, false)
+        report(false, false, true)
       },
       onPageHide: () => {
         report(true, true, false)
@@ -226,17 +235,16 @@ export function createPresence(options: PresenceOptions): Presence {
       disposed = true
       unwire()
     },
-    reportNow(keepalive = false) {
-      report(keepalive, false, false)
+    reportNow() {
+      report(false, false, true)
+    },
+    refresh() {
+      report(false, false, false)
     },
     pulse() {
       if (disposed || !Number.isFinite(beatAfterMs) || beatAfterMs <= 0) return
       if (lastReportMs === 0 || now() - lastReportMs < beatAfterMs) return
-      // Input since the last report means the user is still here; carrying it
-      // as an event report refreshes attention, a plain beat would not.
-      const active = activityPending
-      activityPending = false
-      report(false, false, !active)
+      report(false, false, false)
     },
     get seq() {
       return seq

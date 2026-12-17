@@ -12,13 +12,12 @@
  * window with `WM_CLOSE`, waits for all Firefox processes to exit, and only
  * then relaunches the target profile with `-new-instance` and `-profile`.
  *
- * A window class is only a candidate. Every owning process must prove its
- * executable is an existing absolute `firefox.exe` path before any window is
- * closed; otherwise the helper fails closed with `close-unknown`. It never
- * force-kills a process. If a window refuses to close (a save prompt, a
- * modal), a Firefox process stays alive, or an owner's executable cannot be
- * verified, the caller gets a failure and must ask the user to close Firefox
- * manually.
+ * A window class is only a candidate. Every Firefox process must report the
+ * same existing absolute `firefox.exe` path before any window closes. The
+ * helper rechecks the window's owning thread and process before posting and
+ * never force-kills. If a window refuses to close, a Firefox process stays
+ * alive, or the executable cannot be proven, the caller gets a failure and
+ * must ask the user to restart Firefox manually.
  *
  * The close step runs in PowerShell because only Win32 exposes the window
  * state. The relaunch is a Node `spawn` with an argument array: a profile path
@@ -31,8 +30,8 @@
  */
 
 import { execFile, spawn } from 'node:child_process'
-import { existsSync } from 'node:fs'
-import { basename, isAbsolute } from 'node:path'
+import { statSync } from 'node:fs'
+import { win32 } from 'node:path'
 import { promisify } from 'node:util'
 import { windowsPowerShellPath } from './native/system-paths.ts'
 
@@ -98,24 +97,18 @@ public static class DdnFirefoxWindows
     public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
 
     [DllImport("user32.dll")]
-    public static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+    private static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+
+    // A handle can disappear or be reused between enumeration and dispatch.
+    public static bool RequestClose(IntPtr hWnd, uint processId, uint threadId)
+    {
+        uint owner;
+        uint thread = GetWindowThreadProcessId(hWnd, out owner);
+        return thread != 0 && thread == threadId && owner == processId
+            && PostMessage(hWnd, 0x0010, IntPtr.Zero, IntPtr.Zero);
+    }
 }
 '@
-$windows = New-Object System.Collections.Generic.List[object]
-$callback = [DdnFirefoxWindows+EnumWindowsProc] {
-  param($hWnd, $lParam)
-  if ([DdnFirefoxWindows]::IsWindowVisible($hWnd)) {
-    $name = New-Object System.Text.StringBuilder 256
-    [void][DdnFirefoxWindows]::GetClassName($hWnd, $name, $name.Capacity)
-    if ($name.ToString() -eq 'MozillaWindowClass') {
-      [uint32]$owner = 0
-      [void][DdnFirefoxWindows]::GetWindowThreadProcessId($hWnd, [ref]$owner)
-      [void]$windows.Add([pscustomobject]@{ Handle = $hWnd; Owner = [int]$owner })
-    }
-  }
-  return $true
-}
-[void][DdnFirefoxWindows]::EnumWindows($callback, [IntPtr]::Zero)
 try {
   $processes = @(Get-CimInstance Win32_Process -Filter "Name = 'firefox.exe'" -ErrorAction Stop)
 } catch {
@@ -135,7 +128,7 @@ foreach ($process in $processes) {
     Write-Output 'DDN {"status":"close-unknown"}'
     exit 5
   }
-  if (-not [System.IO.Path]::IsPathRooted($path)) {
+  if (-not [System.IO.Path]::IsPathRooted($path) -or [System.IO.Path]::GetPathRoot($path).Length -lt 3) {
     Write-Output 'DDN {"status":"close-unknown"}'
     exit 5
   }
@@ -148,8 +141,28 @@ foreach ($process in $processes) {
     exit 5
   }
   if ($null -eq $exe) { $exe = $path }
+  elseif ($exe -ne $path) {
+    # Different installs make the relaunch executable ambiguous.
+    Write-Output 'DDN {"status":"close-unknown"}'
+    exit 5
+  }
   [void]$firefoxPids.Add([int]$process.ProcessId)
 }
+$windows = New-Object System.Collections.Generic.List[object]
+$callback = [DdnFirefoxWindows+EnumWindowsProc] {
+  param($hWnd, $lParam)
+  if ([DdnFirefoxWindows]::IsWindowVisible($hWnd)) {
+    $name = New-Object System.Text.StringBuilder 256
+    [void][DdnFirefoxWindows]::GetClassName($hWnd, $name, $name.Capacity)
+    if ($name.ToString() -eq 'MozillaWindowClass') {
+      [uint32]$owner = 0
+      $thread = [DdnFirefoxWindows]::GetWindowThreadProcessId($hWnd, [ref]$owner)
+      [void]$windows.Add([pscustomobject]@{ Handle = $hWnd; Owner = [int]$owner; Thread = $thread })
+    }
+  }
+  return $true
+}
+[void][DdnFirefoxWindows]::EnumWindows($callback, [IntPtr]::Zero)
 $firefoxWindows = @($windows | Where-Object { $firefoxPids -contains $_.Owner })
 if ($firefoxWindows.Count -eq 0) {
   # Background processes hold the profile lock; WM_CLOSE cannot reach them.
@@ -158,23 +171,29 @@ if ($firefoxWindows.Count -eq 0) {
 }
 $posted = 0
 foreach ($window in $firefoxWindows) {
-  if ([DdnFirefoxWindows]::PostMessage($window.Handle, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)) {
+  if ([DdnFirefoxWindows]::RequestClose($window.Handle, $window.Owner, $window.Thread)) {
     $posted += 1
   }
 }
 if ($posted -eq 0) { Write-Output 'DDN {"status":"close-failed"}'; exit 3 }
-# Normal launches do not carry -profile/-P; every Firefox process must exit
-# before the new process is guaranteed to read user.js.
-$deadline = (Get-Date).AddSeconds(15)
-while ((Get-Date) -lt $deadline) {
-  Start-Sleep -Milliseconds 250
-  $alive = @(Get-Process -Name 'firefox' -ErrorAction SilentlyContinue)
-  if ($alive.Count -eq 0) { break }
-}
-$alive = @(Get-Process -Name 'firefox' -ErrorAction SilentlyContinue)
-if ($alive.Count -gt 0) {
-  Write-Output 'DDN {"status":"still-running"}'
-  exit 4
+# Wait for process exits with one deadline. The final snapshot also catches
+# any Firefox process that appeared after the wait set was captured.
+try {
+  $elapsed = [System.Diagnostics.Stopwatch]::StartNew()
+  foreach ($running in [System.Diagnostics.Process]::GetProcessesByName('firefox')) {
+    $remainingMs = [Math]::Max(0, 15000 - [int]$elapsed.ElapsedMilliseconds)
+    if (-not $running.WaitForExit($remainingMs)) {
+      Write-Output 'DDN {"status":"still-running"}'
+      exit 4
+    }
+  }
+  if ([System.Diagnostics.Process]::GetProcessesByName('firefox').Length -gt 0) {
+    Write-Output 'DDN {"status":"still-running"}'
+    exit 4
+  }
+} catch {
+  Write-Output 'DDN {"status":"close-unknown"}'
+  exit 5
 }
 if ($null -eq $exe) { Write-Output 'DDN {"status":"no-exe"}'; exit 6 }
 $payload = @{ status = 'closed'; exe = $exe } | ConvertTo-Json -Compress
@@ -233,11 +252,10 @@ async function closeAndGetExecutable(): Promise<ScriptResult> {
     )
     return parseRestartOutput(stdout) ?? { status: 'close-failed' }
   } catch (error) {
-    // execFile rejects for a non-zero exit; the helper still printed the
-    // reason on stdout, so parse it before falling back to spawn-failed.
+    // A trailer can explain a failed exit, but cannot make it successful.
     const stdout = (error as { stdout?: unknown }).stdout
     const parsed = typeof stdout === 'string' ? parseRestartOutput(stdout) : null
-    return parsed ?? { status: 'close-failed' }
+    return parsed !== null && parsed.status !== 'closed' ? parsed : { status: 'close-failed' }
   }
 }
 
@@ -246,26 +264,22 @@ async function launchFirefox(
   profilePath: string,
   reopenUrl?: string,
 ): Promise<boolean> {
-  // The PowerShell step already proved this is a running firefox.exe; the
-  // check is repeated here because the path crosses a process boundary.
-  if (!isAbsolute(exe)) return false
-  if (basename(exe).toLowerCase() !== 'firefox.exe') return false
-  if (!existsSync(exe)) return false
+  // The path crosses a process boundary and can disappear after close.
+  const { root, base } = win32.parse(exe)
+  if (root.length < 3 || base.toLowerCase() !== 'firefox.exe') return false
   try {
+    if (!statSync(exe).isFile()) return false
     await new Promise<void>((resolve, reject) => {
       const child = spawn(exe, firefoxLaunchArgs(profilePath, reopenUrl), {
         detached: true,
         stdio: 'ignore',
         windowsHide: false,
       })
-      const timer = setTimeout(() => {
-        child.kill()
-        reject(new Error('spawn timeout'))
-      }, 5_000)
+      child.unref()
+      const timer = setTimeout(() => reject(new Error('spawn timeout')), 5_000)
       timer.unref?.()
       child.once('spawn', () => {
         clearTimeout(timer)
-        child.unref()
         resolve()
       })
       child.once('error', (error) => {

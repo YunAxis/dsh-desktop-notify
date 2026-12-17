@@ -800,6 +800,13 @@ const POWERSHELL =
     : join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
 
 const FORWARDER_SCRIPT = fileURLToPath(new URL('../../assets/notify-click.ps1', import.meta.url))
+
+it('configures the compatibility forwarder for one HTTP hop and a 2xx response', async () => {
+  const script = await readFile(FORWARDER_SCRIPT, 'utf8')
+  expect(script).toMatch(/\$request\.AllowAutoRedirect = \$false[\s\S]*\$request\.GetResponse\(\)/)
+  expect(script).toContain("if ($status -lt 200 -or $status -ge 300) { Fail 'request-failed' }")
+})
+
 /** Isolate the forwarder from a usable profile in the test environment. */
 const FORWARDER_PROFILE = mkdtempSync(join(tmpdir(), 'ddn-forwarder-'))
 

@@ -15,31 +15,31 @@ describe('planActivation', () => {
   const attached = [page({ pageId: 'p_0000000000000001' })]
 
   it('ignores an empty target instead of opening a window', () => {
-    expect(planActivation({ kind: 'none' }, attached)).toEqual({ kind: 'ignore' })
+    expect(planActivation({ kind: 'none' }, attached, NOW)).toEqual({ kind: 'ignore' })
   })
 
   it('delivers a session target to the attached page', () => {
-    expect(planActivation({ kind: 'session', sessionId: 's-1' }, attached)).toEqual({
+    expect(planActivation({ kind: 'session', sessionId: 's-1' }, attached, NOW)).toEqual({
       kind: 'deliver',
       pageId: 'p_0000000000000001',
     })
   })
 
   it('opens a deep link when no page is attached', () => {
-    expect(planActivation({ kind: 'session', sessionId: 's-1' }, [])).toEqual({
+    expect(planActivation({ kind: 'session', sessionId: 's-1' }, [], NOW)).toEqual({
       kind: 'open-deep-link',
     })
   })
 
   it('ignores attached pages for a url target and always opens it externally', () => {
-    expect(planActivation({ kind: 'url', url: 'https://example.com/' }, attached)).toEqual({
+    expect(planActivation({ kind: 'url', url: 'https://example.com/' }, attached, NOW)).toEqual({
       kind: 'open-url',
       url: 'https://example.com/',
     })
   })
 
   it('opens the built-in page deep link when no page is attached', () => {
-    expect(planActivation({ kind: 'page', page: 'plugins' }, [])).toEqual({
+    expect(planActivation({ kind: 'page', page: 'plugins' }, [], NOW)).toEqual({
       kind: 'open-deep-link',
     })
   })
@@ -50,7 +50,7 @@ describe('planActivation', () => {
       { kind: 'page', page: 'plugins' },
     ] as const
     for (const target of targets) {
-      expect(planActivation(target, attached).kind).toBe('deliver')
+      expect(planActivation(target, attached, NOW).kind).toBe('deliver')
     }
   })
 })
@@ -66,6 +66,28 @@ describe('pickDeliveryPage', () => {
     const older = page({ pageId: 'p_0000000000000004', lastSeenMs: NOW - 5_000 })
     const newer = page({ pageId: 'p_0000000000000005', lastSeenMs: NOW })
     expect(pickDeliveryPage([older, newer], NOW)?.pageId).toBe('p_0000000000000005')
+  })
+
+  it('prefers confirmed click compatibility to unverified Firefox focus', () => {
+    const unverified = page({ pageId: 'r-ff', focused: true, clickReady: false })
+    const verified = page({ pageId: 'r-web', clickReady: true })
+    expect(pickDeliveryPage([unverified, verified], NOW)).toBe(verified)
+    expect(pickDeliveryPage([unverified], NOW)).toBe(unverified)
+  })
+
+  it('prefers recent attention to stale focus and a newer heartbeat', () => {
+    const oldFocus = page({
+      pageId: 'r-old',
+      focused: true,
+      lastSeenMs: NOW,
+      attentionMs: NOW - 120_001,
+    })
+    const lastActive = page({
+      pageId: 'r-active',
+      lastSeenMs: NOW - 1_000,
+      attentionMs: NOW - 1_000,
+    })
+    expect(pickDeliveryPage([oldFocus, lastActive], NOW)).toBe(lastActive)
   })
 
   it('breaks ties by page id so the choice is deterministic', () => {

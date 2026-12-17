@@ -10,6 +10,7 @@ import {
   showDelivery,
 } from '../../src/client/notify.ts'
 import { handleNotificationClick, type NotificationClickPort } from '../../src/client/sw-click.ts'
+import { parseNavigateMessage } from '../../src/client/sw-message.ts'
 import type {
   NavigateMessage,
   NotificationClickData,
@@ -18,7 +19,7 @@ import type {
 } from '../../src/client/sw-types.ts'
 import type { AckReport, Delivery } from '../../src/shared/contract.ts'
 
-const ORIGIN = 'http://127.0.0.1:3080'
+const ORIGIN = 'https://dsh.example.test'
 const DELIVERY_ID = 'd_0123456789abcdef'
 const CLICK_ID = 'c_0000000000000001'
 const DEEP_LINK = `${ORIGIN}/#dsh-notify=session%3Aabc-1`
@@ -75,6 +76,7 @@ function makePort(options: {
   const focused: SwWindowClient[] = []
   const posted: { readonly window: SwWindowClient; readonly message: NavigateMessage }[] = []
   const port: NotificationClickPort = {
+    origin: ORIGIN,
     matchAllWindows: async () => options.windows ?? [],
     focusWindow: async (window) => {
       focused.push(window)
@@ -145,6 +147,30 @@ describe('notification click orchestration', () => {
     // The page acks the real `openSession` outcome under this click id; a
     // worker ack here would win the host's idempotency check and hide it.
     expect(harness.acks).toEqual([])
+  })
+
+  it('passes the ChatGPT notification click through the worker to the plugin detail', async () => {
+    const harness = makePort({ windows: [makeWindow(`${ORIGIN}/`)] })
+    const data = {
+      ...clickData('c_00000000c0d3caf3'),
+      target: 'page:dsh-chatgpt-sub',
+      deepLink: `${ORIGIN}/#dsh-notify=page%3Adsh-chatgpt-sub`,
+    }
+    await handleNotificationClick(harness.port, clickEvent(data).event)
+    const parsed = parseNavigateMessage(harness.posted[0]?.message)
+    expect(parsed?.target).toEqual({ kind: 'page', page: 'dsh-chatgpt-sub' })
+    if (parsed === null) throw new Error('missing or invalid worker navigation')
+    const openBundle = vi.fn()
+    const openList = vi.fn()
+    const ctx: ClientContext = {
+      get: (name) => (name === 'pluginNavigation' ? { openList, openBundle } : undefined),
+      effect: () => () => undefined,
+      on: () => () => undefined,
+    }
+    expect(openTarget(ctx, parsed.target)).toEqual({ ok: true })
+    expect(openBundle).toHaveBeenCalledExactlyOnceWith('dsh-chatgpt-sub')
+    expect(openList).not.toHaveBeenCalled()
+    expect(harness.opened).toEqual([])
   })
 
   it('given two same-origin windows when one is focused then it reuses that window', async () => {
@@ -276,6 +302,48 @@ describe('notification click orchestration', () => {
     expect(harness.acks).toHaveLength(1)
   })
 
+  it('ignores an internal click unless the link matches this origin, root, and target', async () => {
+    const harness = makePort({ windows: [makeWindow(`${ORIGIN}/`)] })
+    const data = clickData('c_0000000000000010')
+    for (const deepLink of [
+      'https://other.example.test/#dsh-notify=session%3Aabc-1',
+      `${ORIGIN}/other#dsh-notify=session%3Aabc-1`,
+      `${ORIGIN}/?mode=other#dsh-notify=session%3Aabc-1`,
+      `${ORIGIN}/#dsh-notify=session%3Adifferent`,
+    ]) {
+      const { event, wasClosed } = clickEvent({ ...data, deepLink })
+      await handleNotificationClick(harness.port, event)
+      expect(wasClosed()).toBe(false)
+    }
+    expect(harness.opened).toEqual([])
+    expect(harness.posted).toEqual([])
+    expect(harness.acks).toEqual([])
+  })
+
+  it('selects a DSH root window instead of an unrelated same-origin page', async () => {
+    const unrelated = makeWindow(`${ORIGIN}/other`, true)
+    const app = makeWindow(`${ORIGIN}/#/session/existing`)
+    const harness = makePort({ windows: [unrelated, app] })
+
+    await handleNotificationClick(harness.port, clickEvent(clickData('c_0000000000000011')).event)
+
+    expect(harness.focused).toEqual([app])
+  })
+
+  it('ignores a tag that names a different delivery', async () => {
+    const harness = makePort({})
+    const { event, wasClosed } = clickEvent(
+      clickData('c_0000000000000012'),
+      'ddn:d_0000000000000000',
+    )
+
+    await handleNotificationClick(harness.port, event)
+
+    expect(wasClosed()).toBe(false)
+    expect(harness.opened).toEqual([])
+    expect(harness.acks).toEqual([])
+  })
+
   it('given a notification with another plugin tag then it is ignored', async () => {
     const harness = makePort({ windows: [] })
     const { event, wasClosed } = clickEvent(clickData('c_0000000000000007'), 'other-plugin')
@@ -401,6 +469,33 @@ describe('target execution', () => {
     expect(opened).toBe(1)
   })
 
+  it('opens the ChatGPT plugin detail instead of the list', () => {
+    const openBundle = vi.fn()
+    const openList = vi.fn()
+    const ctx = clientContext({ pluginNavigation: { openList, openBundle } })
+    expect(openTarget(ctx, { kind: 'page', page: 'dsh-chatgpt-sub' })).toEqual({ ok: true })
+    expect(openBundle).toHaveBeenCalledExactlyOnceWith('dsh-chatgpt-sub')
+    expect(openList).not.toHaveBeenCalled()
+    expect(openTarget(ctx, { kind: 'page', page: 'plugins' })).toEqual({ ok: true })
+    expect(openList).toHaveBeenCalledOnce()
+  })
+
+  it.each(['missing', 'throws'] as const)(
+    'falls back to the list if bundle navigation %s',
+    (mode) => {
+      const openList = vi.fn()
+      const openBundle =
+        mode === 'missing'
+          ? undefined
+          : () => {
+              throw new Error('detail unavailable')
+            }
+      const ctx = clientContext({ pluginNavigation: { openList, openBundle } })
+      expect(openTarget(ctx, { kind: 'page', page: 'dsh-chatgpt-sub' })).toEqual({ ok: true })
+      expect(openList).toHaveBeenCalledOnce()
+    },
+  )
+
   it('given the plugins page before the plugin manager mounts then it waits for that service', () => {
     expect(openTarget(clientContext({}), { kind: 'page', page: 'plugins' })).toEqual({
       ok: false,
@@ -477,7 +572,7 @@ describe('notification presentation', () => {
     vi.stubGlobal('Notification', { permission: 'denied' })
     const { registration, calls } = fakeRegistration()
 
-    expect(await showDelivery(registration, DELIVERY)).toEqual({
+    expect(await showDelivery(registration, DELIVERY, ORIGIN)).toEqual({
       shown: false,
       reason: 'permission-denied',
     })
@@ -488,7 +583,7 @@ describe('notification presentation', () => {
     vi.stubGlobal('Notification', { permission: 'default' })
     const { registration, calls } = fakeRegistration()
 
-    expect(await showDelivery(registration, DELIVERY)).toEqual({
+    expect(await showDelivery(registration, DELIVERY, ORIGIN)).toEqual({
       shown: false,
       reason: 'permission-default',
     })
@@ -499,7 +594,7 @@ describe('notification presentation', () => {
     vi.stubGlobal('Notification', undefined)
     const { registration, calls } = fakeRegistration()
 
-    expect(await showDelivery(registration, DELIVERY)).toEqual({
+    expect(await showDelivery(registration, DELIVERY, ORIGIN)).toEqual({
       shown: false,
       reason: 'unsupported',
     })
@@ -510,7 +605,8 @@ describe('notification presentation', () => {
     vi.stubGlobal('Notification', { permission: 'granted' })
     const { registration, calls } = fakeRegistration()
 
-    expect(await showDelivery(registration, DELIVERY)).toEqual({ shown: true })
+    const delivery = { ...DELIVERY, deepLink: 'https://other.example.test/' }
+    expect(await showDelivery(registration, delivery, ORIGIN)).toEqual({ shown: true })
 
     const [call] = calls
     expect(call?.title).toBe('Build finished')
@@ -529,8 +625,8 @@ describe('notification presentation', () => {
     vi.stubGlobal('Notification', { permission: 'granted' })
     const { registration, calls } = fakeRegistration()
 
-    await showDelivery(registration, DELIVERY)
-    await showDelivery(registration, { ...DELIVERY, title: 'Build finished again' })
+    await showDelivery(registration, DELIVERY, ORIGIN)
+    await showDelivery(registration, { ...DELIVERY, title: 'Build finished again' }, ORIGIN)
 
     expect(calls.map((call) => call.options.tag)).toEqual([DELIVERY.tag, DELIVERY.tag])
   })
@@ -543,7 +639,7 @@ describe('notification presentation', () => {
       },
     }
 
-    expect(await showDelivery(registration, DELIVERY)).toEqual({
+    expect(await showDelivery(registration, DELIVERY, ORIGIN)).toEqual({
       shown: false,
       reason: 'show-failed',
     })

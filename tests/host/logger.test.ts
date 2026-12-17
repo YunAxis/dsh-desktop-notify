@@ -14,7 +14,7 @@ describe('redactValue', () => {
     expect(
       redactValue({
         token: 'x',
-        nested: { cookie: 'y', keep: 1, url: 'http://127.0.0.1:3080/?token=z' },
+        nested: { cookie: 'y', keep: 1, url: 'https://example.invalid/?token=z' },
         list: [{ deepLink: 'secret' }],
       }),
     ).toEqual({
@@ -22,6 +22,18 @@ describe('redactValue', () => {
       nested: { cookie: '[redacted]', keep: 1, url: '[redacted]' },
       list: [{ deepLink: '[redacted]' }],
     })
+  })
+
+  it('discards nested overflow instead of forwarding unredacted objects', () => {
+    expect(redactValue({ nested: [{ extra: { cookie: 'placeholder' } }] })).toEqual({
+      nested: [{ extra: '[truncated]' }],
+    })
+  })
+
+  it('redacts embedded URLs and keeps diagnostics on one line', () => {
+    expect(redactValue('see https://example.invalid/private?token=placeholder\r\nnext')).toBe(
+      'see [redacted] next',
+    )
   })
 
   it('leaves ordinary fields intact', () => {

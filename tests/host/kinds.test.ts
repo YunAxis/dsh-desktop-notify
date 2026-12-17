@@ -14,7 +14,6 @@ describe('notification kinds', () => {
   it('offers the question and denied rows the v2 profile used', () => {
     expect(NOTIFICATION_KINDS).toContain('question')
     expect(NOTIFICATION_KINDS).toContain('denied')
-    expect(NOTIFICATION_KINDS).toHaveLength(12)
     expect(new Set(NOTIFICATION_KINDS).size).toBe(NOTIFICATION_KINDS.length)
   })
 
@@ -29,8 +28,19 @@ describe('notification kinds', () => {
     expect(kindSettingOf(settings, 'denied').enabled).toBe(false)
   })
 
-  it('keeps startup silent never and every other kind silent by session', () => {
-    expect(DEFAULT_KIND_SETTINGS).toHaveLength(12)
+  it('exposes Ralph and Timeline as independently configurable kinds', () => {
+    expect(DEFAULT_KIND_SETTINGS).toEqual(
+      expect.arrayContaining([
+        { kind: 'ralph', enabled: true, silence: 'session' },
+        { kind: 'timeline', enabled: true, silence: 'session' },
+      ]),
+    )
+    const settings = normalizeKindSettings([{ kind: 'ralph', enabled: false, silence: 'never' }])
+    expect(kindSettingOf(settings, 'ralph')).toMatchObject({ enabled: false, silence: 'never' })
+    expect(kindSettingOf(settings, 'timeline')).toMatchObject({ enabled: true, silence: 'session' })
+  })
+
+  it('keeps the startup brief fixed to never silence', () => {
     expect(isFixedNeverSilence('startup')).toBe(true)
     expect(isFixedNeverSilence('question')).toBe(false)
     const settings = normalizeKindSettings([{ kind: 'startup', enabled: true, silence: 'tab' }])

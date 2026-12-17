@@ -13,10 +13,15 @@ import { z } from 'zod'
 import {
   ACK_RESULTS,
   type AckReport,
+  CHATGPT_CHECK_ID_PATTERN,
+  CHATGPT_RELOGIN_CODES,
+  type ChatGptReloginReport,
   CLICK_ID_PATTERN,
   DELIVERY_ID_PATTERN,
   PAGE_ID_PATTERN,
+  PAGE_PERMISSIONS,
   type PageReport,
+  RECEIVER_ID_PATTERN,
 } from '../shared/contract.ts'
 import { SESSION_ID_PATTERN, TARGET_KINDS } from '../shared/target.ts'
 
@@ -29,11 +34,10 @@ const PageReportSchema = z
     sessionId: z.string().regex(SESSION_ID_PATTERN).nullable(),
     path: z.string().max(2048),
     runtime: z.enum(['web', 'desktop']).default('web'),
-    permission: z
-      .enum(['granted', 'denied', 'default', 'unsupported'])
-      .optional()
-      .default('granted'),
-    browserReady: z.boolean().optional().default(true),
+    receiverId: z.string().regex(RECEIVER_ID_PATTERN).optional(),
+    permission: z.enum(PAGE_PERMISSIONS).default('granted'),
+    browserReady: z.boolean().default(true),
+    clickReady: z.boolean().optional(),
     resume: z.boolean().optional().default(false),
     beat: z.boolean().optional().default(false),
   })
@@ -47,6 +51,15 @@ const AckSchema = z
     result: z.enum(ACK_RESULTS),
     detail: z.string().max(200).optional(),
     targetKind: z.enum(TARGET_KINDS).optional(),
+  })
+  .strict()
+
+const ChatGptReloginSchema = z
+  .object({
+    checkId: z.string().regex(CHATGPT_CHECK_ID_PATTERN),
+    pageId: z.string().regex(PAGE_ID_PATTERN),
+    code: z.enum(CHATGPT_RELOGIN_CODES),
+    lastSyncAt: z.int().positive(),
   })
   .strict()
 
@@ -65,6 +78,14 @@ function firstIssue(error: z.ZodError): string {
 /** Validate a page report. */
 export function parsePageReport(value: unknown): ParseResult<PageReport> {
   const parsed = PageReportSchema.safeParse(value)
+  return parsed.success
+    ? { ok: true, value: parsed.data }
+    : { ok: false, message: firstIssue(parsed.error) }
+}
+
+/** Validate a one-check relogin report without accepting extra account data. */
+export function parseChatGptReloginReport(value: unknown): ParseResult<ChatGptReloginReport> {
+  const parsed = ChatGptReloginSchema.safeParse(value)
   return parsed.success
     ? { ok: true, value: parsed.data }
     : { ok: false, message: firstIssue(parsed.error) }

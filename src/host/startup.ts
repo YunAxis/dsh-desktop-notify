@@ -28,10 +28,14 @@ export interface StartupSummary {
 /** The startup reporter the route and composition share. */
 export interface StartupReporter {
   start(): void
-  /** NULL means the market check failed; omit the upgrade clause. */
+  /** Whether a newly connected page should read the market. */
+  wantsMarketReport(): boolean
+  /** Null means the market check failed; omit the upgrade clause. */
   reportUpdatable(value: unknown): void
   /** A page opened its delivery stream; the market can now be read. */
   pageAttached(): void
+  /** An attached page reported its notification capabilities. */
+  pageReported(): void
   /** Cancel the pending update wait; a later timer must not notify. */
   dispose(): void
 }
@@ -47,8 +51,12 @@ export interface StartupReporterOptions {
   readonly marketWaitMs?: number
   /** Quiet period after the loader settles. */
   readonly settleMs?: number
-  /** Whether the browser lane is on; with it on, wait for a page to open. */
+  /** Whether the browser lane is on; with it on, allow time for a usable page. */
   readonly browserEnabled?: () => boolean
+  /** A live stream with a report confirming it can receive browser notifications. */
+  readonly browserPageReady?: () => boolean
+  /** Read live: active integrations are allowed and the brief is enabled. */
+  readonly marketLinkEnabled?: () => boolean
   /** Whether at least one page currently holds a stream. */
   readonly hasPage?: () => boolean
   /** Tests set false so one process can create multiple reporters. */
@@ -163,7 +171,7 @@ export function createStartupReporter(options: StartupReporterOptions): StartupR
   const browserEnabled = options.browserEnabled ?? (() => false)
   const hasPage = options.hasPage ?? (() => false)
   let started = false
-  let sent = false
+  let finished = false
   let disposed = false
   let summary: StartupSummary | null = null
   let updatable: number | null = null
@@ -172,20 +180,26 @@ export function createStartupReporter(options: StartupReporterOptions): StartupR
   let pageSeenAt = 0
   let timer: NodeJS.Timeout | null = null
 
+  const mayUseMarket = (): boolean =>
+    (options.marketLinkEnabled?.() ?? true) && summary?.marketEnabled !== false
+
+  const wantsMarketReport = (): boolean =>
+    started && !disposed && !finished && !reported && mayUseMarket()
+
   const clearTimer = (): void => {
     if (timer !== null) clearTimeout(timer)
     timer = null
   }
 
   const send = (): void => {
-    if (disposed || sent || summary === null) return
-    sent = true
+    if (disposed || finished || summary === null) return
+    finished = true
     clearTimer()
     const intent = buildNotification({
       kind: 'startup',
       sessionId: null,
       sessionTitle: null,
-      detail: startupBody(summary, updatable),
+      detail: startupBody(summary, mayUseMarket() ? updatable : null),
       target: { kind: 'page', page: 'plugins' },
     })
     void options.notifier.notify(intent).catch((error: unknown) => {
@@ -204,31 +218,25 @@ export function createStartupReporter(options: StartupReporterOptions): StartupR
   /**
    * When the brief can go out: now, at a deadline, or only on the next event.
    *
-   * The page is both the browser lane's target and the market's only reader,
-   * so with no page attached there are two reasons to wait for one: showing
-   * the brief in the browser instead of the native fallback, and reading the
-   * count. Once a page is attached, the count gets its own window from that
-   * moment. Nothing polls: a page attach and a market report are events, and a
-   * deadline is one cancellable timer.
+   * A market reader only needs a stream; the browser lane also needs the
+   * page's permission and readiness report. Without the market wait the
+   * stream alone must not make a browser-only brief disappear.
    */
   const verdict = ():
     | { readonly kind: 'send' }
     | { readonly kind: 'wait-until'; readonly atMs: number }
     | { readonly kind: 'wait-for-event' } => {
     if (summary === null) return { kind: 'wait-for-event' }
-    const now = Date.now()
-    if (pageSeenAt === 0) {
-      if (!browserEnabled() && (!summary.marketEnabled || reported)) return { kind: 'send' }
-      const atMs = startedAt + updateWaitMs
-      return now >= atMs ? { kind: 'send' } : { kind: 'wait-until', atMs }
-    }
-    if (!summary.marketEnabled || reported) return { kind: 'send' }
-    const atMs = pageSeenAt + marketWaitMs
-    return now >= atMs ? { kind: 'send' } : { kind: 'wait-until', atMs }
+    const needsMarket = wantsMarketReport()
+    const browserReady = options.browserPageReady?.() ?? pageSeenAt !== 0
+    if (!needsMarket && (!browserEnabled() || browserReady)) return { kind: 'send' }
+    const atMs =
+      needsMarket && pageSeenAt !== 0 ? pageSeenAt + marketWaitMs : startedAt + updateWaitMs
+    return Date.now() >= atMs ? { kind: 'send' } : { kind: 'wait-until', atMs }
   }
 
   const maybeSend = (): void => {
-    if (disposed || sent) return
+    if (disposed || finished) return
     observePage()
     const decision = verdict()
     if (decision.kind === 'send') {
@@ -287,7 +295,10 @@ export function createStartupReporter(options: StartupReporterOptions): StartupR
       started = true
       if (once) {
         const g = globalThis as Record<PropertyKey, unknown>
-        if (g[STARTUP_FLAG] === true) return
+        if (g[STARTUP_FLAG] === true) {
+          finished = true
+          return
+        }
         g[STARTUP_FLAG] = true
       }
       void (async () => {
@@ -296,6 +307,7 @@ export function createStartupReporter(options: StartupReporterOptions): StartupR
         summary = await collect()
         if (disposed) return
         if (summary === null) {
+          finished = true
           options.logger.debug({}, 'startup.skipped')
           return
         }
@@ -304,19 +316,20 @@ export function createStartupReporter(options: StartupReporterOptions): StartupR
         maybeSend()
       })()
     },
+    wantsMarketReport,
     pageAttached() {
-      if (disposed || sent) return
+      if (disposed || finished) return
       if (pageSeenAt === 0) pageSeenAt = Date.now()
       maybeSend()
     },
+    pageReported: maybeSend,
     reportUpdatable(value) {
-      // The brief is final once sent; a late page report changes nothing.
-      if (disposed || sent) return
-      // A null answer means the page finished its check and the market could
-      // not answer; waiting longer cannot improve the brief.
-      reported = true
-      updatable =
-        typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null
+      if (wantsMarketReport()) {
+        reported = true
+        updatable =
+          typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null
+      }
+      // A disabled link may still get an answer that was already in flight.
       maybeSend()
     },
     dispose() {

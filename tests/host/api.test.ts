@@ -34,6 +34,7 @@ function setup(apiEnabled = true) {
     native: true,
     debug: false,
     api: apiEnabled,
+    activeIntegrations: false,
     kindSettings: normalizeKindSettings(undefined),
   }
   const api = createNotifyApi({ config, notifier, now: () => now })
@@ -264,6 +265,14 @@ describe('desktopNotify service', () => {
     expect(test.calls[0]?.intent.target).toEqual({ kind: 'page', page: 'plugins' })
   })
 
+  it('keeps the fixed ChatGPT detail target internal to the notification plugin', () => {
+    const test = setup()
+    expect(test.api.push({ title: 'page', click: { type: 'page', page: 'dsh-chatgpt-sub' } })).toBe(
+      true,
+    )
+    expect(test.calls[0]?.intent.target).toEqual({ kind: 'none' })
+  })
+
   it('applies the API switch to pushAlways too', () => {
     const test = setup(false)
     expect(test.api.pushAlways({ title: 'x' })).toBe(false)
@@ -291,8 +300,9 @@ describe('desktopNotify service', () => {
       silence: 'session',
       native: true,
       debug: false,
+      activeIntegrations: true,
       kindSettings: normalizeKindSettings(undefined),
-    } as PluginConfig
+    } satisfies PluginConfig
     const api = createNotifyApi({
       config,
       notifier: {

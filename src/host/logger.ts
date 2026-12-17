@@ -12,22 +12,27 @@
 
 import type { LoggerLike } from './dsh.ts'
 
-const SENSITIVE_KEY = /token|authorization|cookie|secret|password|deeplink|url/i
-const TOKEN_PATTERN = /ddn1\.[A-Za-z0-9._-]+/g
+const SENSITIVE_KEY = /token|authorization|cookie|secret|password|deeplink|url|body|title/i
+const SENSITIVE_TEXT = /(?:\bddn1\.[\w.-]+|\bhttps?:\/\/[^\s<>"']+|\bdsh-auth-[\w-]+=[^\s;]+)/gi
 const MAX_DEPTH = 3
 
 function redactString(value: string): string {
-  return value.replace(TOKEN_PATTERN, '[redacted]')
+  return value.replace(SENSITIVE_TEXT, '[redacted]').replace(/[\r\n]+/g, ' ')
 }
 
 /** Recursively redact one log field value. */
 export function redactValue(value: unknown, depth = 0): unknown {
   if (typeof value === 'string') return redactString(value)
-  if (depth >= MAX_DEPTH || value === null || typeof value !== 'object') return value
+  if (value === null || typeof value !== 'object') {
+    return typeof value === 'function' ? '[redacted]' : value
+  }
+  if (depth >= MAX_DEPTH) return '[truncated]'
   if (Array.isArray(value)) return value.map((item) => redactValue(item, depth + 1))
-  const output: Record<string, unknown> = {}
+  const output: Record<string, unknown> = Object.create(null)
   for (const [key, item] of Object.entries(value)) {
-    output[key] = SENSITIVE_KEY.test(key) ? '[redacted]' : redactValue(item, depth + 1)
+    output[redactString(key)] = SENSITIVE_KEY.test(key)
+      ? '[redacted]'
+      : redactValue(item, depth + 1)
   }
   return output
 }
