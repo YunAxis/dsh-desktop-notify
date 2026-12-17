@@ -75,6 +75,25 @@ describe('live plugin config', () => {
     })
   })
 
+  it('defaults active integrations on and keeps this setting independent of the API', () => {
+    expect(throughLoader({ api: false }).activeIntegrations).toBe(true)
+    const disabled = throughLoader({ activeIntegrations: false })
+    expect(disabled.activeIntegrations).toBe(false)
+    expect(disabled.api).toBe(true)
+    expect(() => parseConfig({ activeIntegrations: 'false' })).toThrow(/activeIntegrations/)
+  })
+
+  it('reads a live active integrations toggle without changing the API', () => {
+    let active = true
+    const config = parseConfig({ activeIntegrations: volatile(() => active), api: false })
+    expect(config.activeIntegrations).toBe(true)
+    active = false
+    expect(config.activeIntegrations).toBe(false)
+    expect(config.api).toBe(false)
+    active = true
+    expect(config.activeIntegrations).toBe(true)
+  })
+
   it('accepts the legacy master switch without gating delivery', () => {
     const config = parseConfig({ enabled: false })
     expect(config.browser).toBe(true)

@@ -10,6 +10,7 @@ import {
   showDelivery,
 } from '../../src/client/notify.ts'
 import { handleNotificationClick, type NotificationClickPort } from '../../src/client/sw-click.ts'
+import { parseNavigateMessage } from '../../src/client/sw-message.ts'
 import type {
   NavigateMessage,
   NotificationClickData,
@@ -146,6 +147,30 @@ describe('notification click orchestration', () => {
     // The page acks the real `openSession` outcome under this click id; a
     // worker ack here would win the host's idempotency check and hide it.
     expect(harness.acks).toEqual([])
+  })
+
+  it('passes the ChatGPT notification click through the worker to the plugin detail', async () => {
+    const harness = makePort({ windows: [makeWindow(`${ORIGIN}/`)] })
+    const data = {
+      ...clickData('c_00000000c0d3caf3'),
+      target: 'page:dsh-chatgpt-sub',
+      deepLink: `${ORIGIN}/#dsh-notify=page%3Adsh-chatgpt-sub`,
+    }
+    await handleNotificationClick(harness.port, clickEvent(data).event)
+    const parsed = parseNavigateMessage(harness.posted[0]?.message)
+    expect(parsed?.target).toEqual({ kind: 'page', page: 'dsh-chatgpt-sub' })
+    if (parsed === null) throw new Error('missing or invalid worker navigation')
+    const openBundle = vi.fn()
+    const openList = vi.fn()
+    const ctx: ClientContext = {
+      get: (name) => (name === 'pluginNavigation' ? { openList, openBundle } : undefined),
+      effect: () => () => undefined,
+      on: () => () => undefined,
+    }
+    expect(openTarget(ctx, parsed.target)).toEqual({ ok: true })
+    expect(openBundle).toHaveBeenCalledExactlyOnceWith('dsh-chatgpt-sub')
+    expect(openList).not.toHaveBeenCalled()
+    expect(harness.opened).toEqual([])
   })
 
   it('given two same-origin windows when one is focused then it reuses that window', async () => {
@@ -443,6 +468,33 @@ describe('target execution', () => {
     expect(openTarget(ctx, { kind: 'page', page: 'plugins' })).toEqual({ ok: true })
     expect(opened).toBe(1)
   })
+
+  it('opens the ChatGPT plugin detail instead of the list', () => {
+    const openBundle = vi.fn()
+    const openList = vi.fn()
+    const ctx = clientContext({ pluginNavigation: { openList, openBundle } })
+    expect(openTarget(ctx, { kind: 'page', page: 'dsh-chatgpt-sub' })).toEqual({ ok: true })
+    expect(openBundle).toHaveBeenCalledExactlyOnceWith('dsh-chatgpt-sub')
+    expect(openList).not.toHaveBeenCalled()
+    expect(openTarget(ctx, { kind: 'page', page: 'plugins' })).toEqual({ ok: true })
+    expect(openList).toHaveBeenCalledOnce()
+  })
+
+  it.each(['missing', 'throws'] as const)(
+    'falls back to the list if bundle navigation %s',
+    (mode) => {
+      const openList = vi.fn()
+      const openBundle =
+        mode === 'missing'
+          ? undefined
+          : () => {
+              throw new Error('detail unavailable')
+            }
+      const ctx = clientContext({ pluginNavigation: { openList, openBundle } })
+      expect(openTarget(ctx, { kind: 'page', page: 'dsh-chatgpt-sub' })).toEqual({ ok: true })
+      expect(openList).toHaveBeenCalledOnce()
+    },
+  )
 
   it('given the plugins page before the plugin manager mounts then it waits for that service', () => {
     expect(openTarget(clientContext({}), { kind: 'page', page: 'plugins' })).toEqual({

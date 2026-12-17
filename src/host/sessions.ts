@@ -23,6 +23,7 @@ import {
   truncateCodePoints,
 } from '../domain/notification.ts'
 import { LIMITS } from '../shared/contract.ts'
+import { SESSION_ID_PATTERN } from '../shared/target.ts'
 import type { LoggerLike } from './dsh.ts'
 import type { Notifier } from './notifier.ts'
 
@@ -227,6 +228,37 @@ function failureText(reason: Record<string, unknown>): string {
     stringOf(reason.message) ??
     '未知原因'
   )
+}
+
+type SessionNotice = Pick<NotificationEvent, 'kind' | 'variant'> & { readonly detail: string }
+
+/** Publish a bounded notice in the session it belongs to. */
+export type SessionNoticeSender = (session: unknown, notice: SessionNotice) => void
+
+function deliverNotification(
+  notifier: Notifier,
+  logger: LoggerLike,
+  event: NotificationEvent | null,
+): void {
+  if (event === null) return
+  void notifier.notify(buildNotification(event)).catch((error: unknown) => {
+    logger.error(
+      { kind: event.kind, error: error instanceof Error ? error.name : 'unknown' },
+      'notification.failed',
+    )
+  })
+}
+
+export function createSessionNoticeSender(
+  source: SessionFacts,
+  notifier: Notifier,
+  logger: LoggerLike,
+): SessionNoticeSender {
+  return (session, notice) => {
+    const facts = factsOf(source, session)
+    if (facts.sessionId === null || !SESSION_ID_PATTERN.test(facts.sessionId)) return
+    deliverNotification(notifier, logger, { ...facts, ...notice })
+  }
 }
 
 /** A rejection this close to its ask was decided without a human. */
@@ -731,6 +763,7 @@ export function startSessions(
   notifier: Notifier,
   logger: LoggerLike,
   now: () => number = Date.now,
+  isRalphChild: (childId: unknown) => boolean = () => false,
 ): void {
   const outputs = new Map<string, string>()
   const facts: SessionFacts = {
@@ -755,14 +788,8 @@ export function startSessions(
     }
     outputs.set(id, text)
   }
-  const deliver = (intent: NotificationEvent | null): void => {
-    if (intent === null) return
-    void notifier.notify(buildNotification(intent)).catch((error: unknown) => {
-      logger.error(
-        { kind: intent.kind, error: error instanceof Error ? error.name : 'unknown' },
-        'notification.failed',
-      )
-    })
+  const deliver = (event: NotificationEvent | null): void => {
+    deliverNotification(notifier, logger, event)
   }
 
   interface TerminalCall {
@@ -914,6 +941,7 @@ export function startSessions(
       deliver(intentFromSessionEvent(session, event, facts))
     })
     const offSubagent = ctx.on('subagent/end', (info) => {
+      if (isRecord(info) && isRalphChild(info.id)) return
       deliver(intentFromSubagentEnd(info, facts))
     })
     // The waterfall must keep running: this listener announces the prompt and

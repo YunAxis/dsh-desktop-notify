@@ -15,9 +15,12 @@ import {
   type NotificationKind,
   type SilenceMode,
 } from '../shared/kinds.ts'
+import type { LocalizedText } from './dsh-ctx.ts'
 import type { PermissionState } from './permission-state.ts'
 import { Row, SelectMenu, Switch } from './settings-ui-controls.ts'
 import {
+  ACTIVE_INTEGRATIONS_HINT,
+  ACTIVE_INTEGRATIONS_LABEL,
   browserStatus,
   FIREFOX_MANAGED_HELP,
   FIREFOX_MANUAL_HELP,
@@ -33,6 +36,7 @@ export interface SettingsRenderInput {
   readonly permission: PermissionState
   readonly permissionBusy: boolean
   readonly host: SettingsViewState | null
+  readonly resolveText: (text: LocalizedText) => string
   readonly hostMessage: string | null
   readonly busy: string | null
   readonly hostError: string | null
@@ -50,6 +54,7 @@ interface SwitchRowOptions {
   readonly react: ReactLike
   readonly field: string
   readonly label: string
+  readonly hint?: string
   readonly checked: boolean
   readonly writable: boolean
   readonly disabled: boolean
@@ -58,15 +63,20 @@ interface SwitchRowOptions {
 }
 
 function renderSwitchRow(options: SwitchRowOptions): unknown {
-  const { react } = options
+  const { react, field, hint } = options
+  const hintId = hint === undefined ? undefined : `ddn-hint-${field}`
   return react.createElement(Row, {
+    key: field,
     react,
     label: options.label,
+    hint,
+    hintId,
     disabled: options.disabled,
     control: react.createElement(Switch, {
       react,
-      field: options.field,
+      field,
       label: options.label,
+      descriptionId: hintId,
       checked: options.checked,
       writable: options.writable,
       busy: options.busy,
@@ -175,7 +185,7 @@ function renderBrowserCard(input: SettingsRenderInput): unknown {
 }
 
 function renderHostCard(input: SettingsRenderInput): unknown {
-  const { react, host } = input
+  const { react, host, resolveText } = input
   const switches =
     host === null
       ? []
@@ -185,12 +195,19 @@ function renderHostCard(input: SettingsRenderInput): unknown {
             ['native', '宿主原生通知', host.nativeOn],
             ['debug', '调试日志', host.debugOn],
             ['api', '对外 API', host.apiOn],
+            [
+              'activeIntegrations',
+              resolveText(ACTIVE_INTEGRATIONS_LABEL),
+              host.activeIntegrationsOn,
+              resolveText(ACTIVE_INTEGRATIONS_HINT),
+            ],
           ] as const
-        ).map(([field, label, checked]) =>
+        ).map(([field, label, checked, hint]) =>
           renderSwitchRow({
             react,
             field,
             label,
+            ...(hint === undefined ? {} : { hint }),
             checked,
             writable: host.writable,
             disabled: !host.writable,
@@ -219,9 +236,13 @@ function renderKindRow(
   host: SettingsViewState,
   kind: NotificationKind,
 ): unknown {
-  const { react } = input
+  const { react, resolveText } = input
   const { writable, types } = host
   const fixedNever = kind === 'startup'
+  const kindLabel = KIND_LABELS[kind]
+  const kindHint = KIND_HINTS[kind]
+  const label = typeof kindLabel === 'string' ? kindLabel : resolveText(kindLabel)
+  const hint = typeof kindHint === 'string' ? kindHint : resolveText(kindHint)
   const row = types.find((item) => item.kind === kind)
   return react.createElement(
     'div',
@@ -230,18 +251,14 @@ function renderKindRow(
       key: kind,
       'data-ddn-disabled': writable ? 'false' : 'true',
     },
-    react.createElement(
-      'span',
-      { className: 'ddn-kind__label', title: KIND_HINTS[kind] },
-      KIND_LABELS[kind],
-    ),
+    react.createElement('span', { className: 'ddn-kind__label', title: hint }, label),
     react.createElement(
       'div',
       { className: 'ddn-kind__controls' },
       react.createElement(Switch, {
         react,
         field: `types.${kind}.enabled`,
-        label: `${KIND_LABELS[kind]}通知`,
+        label: `${label}${typeof kindLabel === 'string' ? '通知' : resolveText({ zh: '通知', en: ' notifications' })}`,
         checked: row?.enabled !== false,
         busyKey: `types:${kind}`,
         writable,
@@ -251,7 +268,7 @@ function renderKindRow(
       react.createElement(SelectMenu, {
         react,
         field: `types.${kind}.silence`,
-        label: `${KIND_LABELS[kind]}的静默档`,
+        label: `${label}${typeof kindLabel === 'string' ? '的静默档' : resolveText({ zh: '的静默档', en: ' silence mode' })}`,
         value: fixedNever ? 'never' : (row?.silence ?? 'session'),
         busyKey: `types:${kind}`,
         writable: writable && !fixedNever,

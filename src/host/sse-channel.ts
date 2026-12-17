@@ -14,7 +14,13 @@
  */
 
 import type { ServerResponse } from 'node:http'
-import { type Delivery, LIMITS, type NavigateCommand } from '../shared/contract.ts'
+import {
+  type ChatGptCheck,
+  type Delivery,
+  type HelloData,
+  LIMITS,
+  type NavigateCommand,
+} from '../shared/contract.ts'
 
 /** Frame ceiling for one SSE event, from the protocol. */
 const MAX_FRAME_BYTES = 32 * 1024
@@ -28,6 +34,7 @@ interface Connection {
   readonly res: ServerResponse
   readonly onClose: (() => void) | undefined
   readonly unlisten: () => void
+  readonly chatGptPeerId: string | undefined
   pingTimer: NodeJS.Timeout | undefined
   blockTimer: NodeJS.Timeout | undefined
   readonly queue: string[]
@@ -44,6 +51,11 @@ export interface SseHubOptions {
   readonly pingMs?: number
   readonly queueDepth?: number
   readonly blockTimeoutMs?: number
+}
+
+interface OpenOptions {
+  readonly startupMarket?: boolean
+  readonly chatGptPeerId?: string
 }
 
 /** Why one browser frame was or was not accepted. */
@@ -71,7 +83,7 @@ export class SseHub {
   }
 
   /** Open (or replace) the stream for one page. */
-  open(pageId: string, res: ServerResponse, onClose?: () => void): void {
+  open(pageId: string, res: ServerResponse, onClose?: () => void, options: OpenOptions = {}): void {
     const ended = (): void => this.finish(connection, 'transport-closed')
     const failed = (): void => this.finish(connection, 'transport-failed')
     const drained = (): void => {
@@ -82,6 +94,7 @@ export class SseHub {
       pageId,
       res,
       onClose,
+      chatGptPeerId: options.chatGptPeerId,
       unlisten: () => {
         res.off('close', ended)
         res.off('finish', ended)
@@ -116,12 +129,13 @@ export class SseHub {
     res.once('finish', ended)
     res.on('error', failed)
 
-    const hello = frame('hello', {
+    const hello: HelloData = {
       pageId,
       serverTimeMs: this.now(),
       deliverySeq: this.deliveryCounter,
-    })
-    if (this.write(connection, hello)) {
+      ...(options.startupMarket === true ? { startupMarket: true } : {}),
+    }
+    if (this.write(connection, frame('hello', hello))) {
       res.on('drain', drained)
       this.schedulePing(connection)
     }
@@ -140,6 +154,25 @@ export class SseHub {
   /** Ask an open page to select a target without showing a notification. */
   sendNavigate(pageId: string, command: NavigateCommand): boolean {
     return this.sendFrame(pageId, 'navigate', command, false) === 'sent'
+  }
+
+  /** Request verification from just one capable, authenticated connection. */
+  requestChatGptCheck(check: ChatGptCheck) {
+    for (const connection of this.connections.values()) {
+      const { pageId, chatGptPeerId: peerId } = connection
+      // Expiring checks never wait behind a backpressured delivery queue.
+      if (peerId === undefined || connection.blockTimer !== undefined) continue
+      if (this.sendFrame(pageId, 'chatgpt-check', check, false) !== 'sent') continue
+      return {
+        pageId,
+        peerId,
+        isCurrent: () =>
+          !connection.closed &&
+          !responseEnded(connection.res) &&
+          this.connections.get(pageId) === connection,
+      }
+    }
+    return null
   }
 
   private sendFrame(

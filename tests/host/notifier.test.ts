@@ -2,7 +2,10 @@
 // Copyright (C) 2026 苏拾柒 and 沐云Mvyvn
 
 import { describe, expect, it, vi } from 'vitest'
-import type { NotificationIntent } from '../../src/domain/notification.ts'
+import {
+  buildChatGptReloginNotice,
+  type NotificationIntent,
+} from '../../src/domain/notification.ts'
 import type { PluginConfig } from '../../src/host/config.ts'
 import type { LoggerLike } from '../../src/host/dsh.ts'
 import { buildDeepLink, type DeepLink } from '../../src/host/entry-url.ts'
@@ -34,6 +37,7 @@ const config: PluginConfig = {
   native: true,
   debug: false,
   api: true,
+  activeIntegrations: true,
   kindSettings: normalizeKindSettings(undefined),
 }
 const intent: NotificationIntent = {
@@ -119,6 +123,29 @@ function attach(registry: PageRegistry, sessionId: string | null, focused = true
 }
 
 describe('createNotifier', () => {
+  it('delivers the relogin integration regardless of focus and external API settings', async () => {
+    const test = setup('web', { api: false, silence: 'tab' })
+    attach(test.registry, 'session-a')
+    expect(await test.notifier.notify(buildChatGptReloginNotice(), { silence: 'tab' })).toEqual({
+      lane: 'browser',
+      delivered: true,
+    })
+    expect(test.hub.send).toHaveBeenCalledOnce()
+  })
+
+  it('keeps the relogin integration off even when the external API is on', async () => {
+    const test = setup('web', { api: true, activeIntegrations: false })
+    attach(test.registry, 'session-a')
+    expect(
+      await test.notifier.notify(buildChatGptReloginNotice(), { skipKindSetting: true }),
+    ).toMatchObject({
+      lane: 'silent',
+      delivered: false,
+      reason: 'kind-disabled',
+    })
+    expect(test.hub.send).not.toHaveBeenCalled()
+  })
+
   it('uses the native lane when no page is attached', async () => {
     const test = setup()
     const outcome = await test.notifier.notify(intent)

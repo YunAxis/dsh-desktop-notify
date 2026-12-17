@@ -84,6 +84,66 @@ describe('SseHub', () => {
     hub.closeAll('shutdown')
   })
 
+  it('adds the optional startup request only when the host asks for a market report', () => {
+    const hub = new SseHub({ now: () => 1234 })
+    const res = response()
+    hub.open(pageId, res, undefined, { startupMarket: true })
+    try {
+      expect(dataOf(res.chunks[0] as string)).toEqual({
+        pageId,
+        serverTimeMs: 1234,
+        deliverySeq: 0,
+        startupMarket: true,
+      })
+    } finally {
+      hub.closeAll('shutdown')
+    }
+  })
+
+  it('leases one opted-in stream for a ChatGPT check and invalidates it on replacement', () => {
+    const hub = new SseHub()
+    const old = response()
+    const first = response()
+    const second = response()
+    const check = { checkId: 'a'.repeat(32) }
+    hub.open('older-page', old)
+    expect(hub.requestChatGptCheck(check)).toBeNull()
+    hub.open(pageId, first, undefined, { chatGptPeerId: 'owner-a' })
+    hub.open('other-page', second, undefined, { chatGptPeerId: 'owner-b' })
+    try {
+      const lease = hub.requestChatGptCheck(check)
+      expect(lease).toMatchObject({ pageId, peerId: 'owner-a' })
+      expect(lease?.isCurrent()).toBe(true)
+      expect(first.chunks[1]).toContain('event: chatgpt-check')
+      expect(dataOf(first.chunks[1] as string)).toEqual(check)
+      expect(old.chunks).toHaveLength(1)
+      expect(second.chunks).toHaveLength(1)
+      expect(hub.deliverySeq).toBe(0)
+      hub.open(pageId, response(), undefined, { chatGptPeerId: 'owner-a' })
+      expect(lease?.isCurrent()).toBe(false)
+    } finally {
+      hub.closeAll('shutdown')
+    }
+  })
+
+  it('does not queue a short-lived relogin check behind backpressure', () => {
+    const hub = new SseHub()
+    const blocked = response()
+    const available = response()
+    blocked.shouldBlock = true
+    hub.open(pageId, blocked, undefined, { chatGptPeerId: 'owner' })
+    hub.open('available-page', available, undefined, { chatGptPeerId: 'owner' })
+    try {
+      expect(hub.requestChatGptCheck({ checkId: 'a'.repeat(32) })?.pageId).toBe('available-page')
+      blocked.shouldBlock = false
+      blocked.emit('drain')
+      expect(blocked.chunks).toHaveLength(1)
+      expect(available.chunks[1]).toContain('event: chatgpt-check')
+    } finally {
+      hub.closeAll('shutdown')
+    }
+  })
+
   it('writes deliveries in order and advances the sequence', () => {
     const hub = new SseHub({ pingMs: 60_000 })
     const res = response()

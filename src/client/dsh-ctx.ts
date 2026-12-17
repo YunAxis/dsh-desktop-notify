@@ -76,6 +76,14 @@ export interface ConfigFormsLike {
   get(id: string): ConfigFormLike
 }
 
+/** Package text resolved through the current DSH locale. */
+export type LocalizedText = { readonly en: string; readonly zh: string }
+
+export interface LocaleLike {
+  resolveText(text: LocalizedText): string
+  subscribe(listener: () => void): () => void
+}
+
 /** Client context surface. */
 export interface ClientContext {
   effect(execute: () => unknown, label?: string): () => void

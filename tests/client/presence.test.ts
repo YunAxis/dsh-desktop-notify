@@ -243,6 +243,10 @@ describe('runtime and deep links', () => {
     expect(withoutDeepLink('#other=1')).toBe('#other=1')
     expect(withoutDeepLink('#dsh-notify=none')).toBe('')
     expect(readDeepLink('')).toBeNull()
+    expect(readDeepLink('#dsh-notify=page%3Adsh-chatgpt-sub')).toEqual({
+      kind: 'page',
+      page: 'dsh-chatgpt-sub',
+    })
     expect(readDeepLink('#dsh-notify=page%3Aunknown')).toBeNull()
   })
 })

@@ -10,6 +10,13 @@ afterEach(() => {
 })
 
 describe('startup report', () => {
+  it('does not query or report to the market without an explicit host request', async () => {
+    const fetchMock = vi.fn()
+    vi.stubGlobal('fetch', fetchMock)
+    await reportStartup({})
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+
   it('reads dsh-market and posts the upgrade count', async () => {
     const fetchMock = vi.fn(async (url: string) => {
       if (url === '/dsh-market/api/v1/updates/summary') {
@@ -18,7 +25,7 @@ describe('startup report', () => {
       return { ok: true, json: async () => ({ ok: true }) }
     })
     vi.stubGlobal('fetch', fetchMock)
-    await reportStartup()
+    await reportStartup({ startupMarket: true })
     expect(fetchMock).toHaveBeenNthCalledWith(
       1,
       '/dsh-market/api/v1/updates/summary',
@@ -52,7 +59,7 @@ describe('startup report', () => {
       return { ok: true, json: async () => ({ ok: true }) }
     })
     vi.stubGlobal('fetch', fetchMock)
-    await reportStartup()
+    await reportStartup({ startupMarket: true })
     const report = fetchMock.mock.calls.find(([url]) => url === '/dnotify/startup-report')
     expect(report?.[1]).toEqual(expect.objectContaining({ body: JSON.stringify({ updatable: 2 }) }))
   })
@@ -74,7 +81,7 @@ describe('startup report', () => {
       return { ok: true, json: async () => ({ ok: true }) }
     })
     vi.stubGlobal('fetch', fetchMock)
-    await reportStartup()
+    await reportStartup({ startupMarket: true })
     const report = fetchMock.mock.calls.find(([url]) => url === '/dnotify/startup-report')
     expect(report?.[1]).toEqual(expect.objectContaining({ body: JSON.stringify({ updatable: 2 }) }))
   })
@@ -96,7 +103,7 @@ describe('startup report', () => {
       return { ok: true, json: async () => ({ ok: true }) }
     })
     vi.stubGlobal('fetch', fetchMock)
-    await reportStartup()
+    await reportStartup({ startupMarket: true })
     const report = fetchMock.mock.calls.find(([url]) => url === '/dnotify/startup-report')
     expect(report?.[1]).toEqual(expect.objectContaining({ body: JSON.stringify({ updatable: 2 }) }))
   })
@@ -107,7 +114,7 @@ describe('startup report', () => {
       return { ok: true, json: async () => ({ ok: true }) }
     })
     vi.stubGlobal('fetch', fetchMock)
-    await reportStartup()
+    await reportStartup({ startupMarket: true })
     expect(fetchMock).toHaveBeenCalledTimes(3)
     expect(fetchMock).toHaveBeenNthCalledWith(
       3,
@@ -124,8 +131,8 @@ describe('startup report', () => {
       return { ok: true, json: async () => ({ ok: true }) }
     })
     vi.stubGlobal('fetch', fetchMock)
-    const first = reportStartup()
-    const second = reportStartup()
+    const first = reportStartup({ startupMarket: true })
+    const second = reportStartup({ startupMarket: true })
     expect(second).toBe(first)
     await Promise.all([first, second])
     const marketReads = fetchMock.mock.calls.filter(

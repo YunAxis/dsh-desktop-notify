@@ -243,6 +243,11 @@ body[data-ds-dark-theme] [data-ddn-ui] {
   opacity: 0.5;
 }
 
+[data-ddn-ui] .ddn-switch[aria-busy="true"]:not(:disabled) {
+  cursor: progress;
+  opacity: 0.7;
+}
+
 [data-ddn-ui] .ddn-switch:focus-visible {
   outline: 2px solid var(--dsw-focus-ring-color, var(--ddn-brand));
   outline-offset: 2px;

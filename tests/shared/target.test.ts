@@ -108,11 +108,14 @@ describe('click target wire format', () => {
     expect(isValidUrlTarget('https://example.com/\r\n')).toBe(false)
   })
 
-  it('keeps the two built-in pages as the only page targets', () => {
-    expect([...BUILTIN_PAGES]).toEqual(['settings-plugins', 'plugins'])
+  it('keeps built-in pages and the fixed account detail as the only page targets', () => {
+    expect([...BUILTIN_PAGES]).toEqual(['settings-plugins', 'plugins', 'dsh-chatgpt-sub'])
     expect(isBuiltinPage('plugins')).toBe(true)
     expect(isBuiltinPage('settings')).toBe(false)
+    expect(isBuiltinPage({ page: 'dsh-chatgpt-sub' })).toBe(false)
     expect(decodeTarget('page:plugins')).toEqual({ kind: 'page', page: 'plugins' })
+    expect(decodeTarget('page:dsh-chatgpt-sub')).toEqual({ kind: 'page', page: 'dsh-chatgpt-sub' })
+    expect(decodeTarget('page:dsh-chatgpt-sub/another')).toBeNull()
   })
 
   it('accepts only credential-free http and https URLs', () => {

@@ -8,6 +8,7 @@ import type { HostContext, LoggerLike, PeerScope, WebRouteLike } from '../../src
 import { PageRegistry } from '../../src/host/page-registry.ts'
 import { createRateLimiter } from '../../src/host/rate-limit.ts'
 import { createAckHandler } from '../../src/host/routes/ack.ts'
+import { createChatGptReloginReportHandler } from '../../src/host/routes/chatgpt-relogin-report.ts'
 import { createEventsHandler } from '../../src/host/routes/events.ts'
 import { type RouteHandlers, registerRoutes } from '../../src/host/routes/index.ts'
 import { createPageReportHandler } from '../../src/host/routes/pages.ts'
@@ -34,6 +35,7 @@ interface World {
   readonly registry: PageRegistry
   readonly hub: SseHub
   readonly onAck: ReturnType<typeof vi.fn>
+  readonly onChatGptReport: ReturnType<typeof vi.fn>
   close(): Promise<void>
 }
 
@@ -86,6 +88,7 @@ async function createWorld(): Promise<World> {
   const registry = new PageRegistry({ now: () => now })
   const hub = new SseHub({ now: () => now, pingMs: 60_000 })
   const onAck = vi.fn()
+  const onChatGptReport = vi.fn()
   const disposers: (() => void)[] = []
 
   const snapshot: StatusSnapshot = {
@@ -112,6 +115,7 @@ async function createWorld(): Promise<World> {
       silentLogger,
     ),
     events: createEventsHandler(registry, hub),
+    'chatgpt-relogin-report': createChatGptReloginReportHandler({ report: onChatGptReport }),
     'pages-report': createPageReportHandler({
       registry,
       limiter: createRateLimiter({ windowMs: 60_000, limit: 120 }),
@@ -188,6 +192,7 @@ async function createWorld(): Promise<World> {
     registry,
     hub,
     onAck,
+    onChatGptReport,
     close: async () => {
       hub.closeAll('shutdown')
       for (const dispose of disposers) dispose()
@@ -289,6 +294,35 @@ describe('route admission', () => {
     expect(response.status).toBe(403)
     const body = (await response.json()) as { type: string }
     expect(body.type).toContain('/origin-mismatch')
+  })
+
+  it('accepts only the bounded owner, same-origin relogin report contract', async () => {
+    const w = await world()
+    const verdict = {
+      checkId: 'a'.repeat(32),
+      pageId: 'p_0123456789abcdef',
+      code: 'token.refresh-terminal',
+      lastSyncAt: 1_767_225_600_000,
+    }
+    const post = (headers: Record<string, string>, value: unknown = verdict) =>
+      fetch(`${w.base}/dnotify/chatgpt-relogin-report`, {
+        method: 'POST',
+        headers: { ...headers, 'content-type': 'application/json' },
+        body: JSON.stringify(value),
+      })
+    const valid = { ...ownerClient, origin: w.base }
+    expect((await post({ origin: w.base })).status).toBe(401)
+    expect((await post({ ...valid, cookie: 'dsh-test=1; role=remote' })).status).toBe(403)
+    expect((await post({ ...owner, origin: w.base })).status).toBe(403)
+    expect((await post(ownerClient)).status).toBe(403)
+    expect((await post({ ...valid, origin: 'https://example.com' })).status).toBe(403)
+    expect((await post({ ...valid, 'sec-fetch-site': 'same-site' })).status).toBe(403)
+    expect((await post(valid, { ...verdict, code: 'unbind.done' })).status).toBe(400)
+    expect((await post(valid, { ...verdict, extra: 'not allowed' })).status).toBe(400)
+    expect((await post(valid, { ...verdict, extra: 'x'.repeat(512) })).status).toBe(413)
+    expect(w.onChatGptReport).not.toHaveBeenCalled()
+    expect((await post(valid)).status).toBe(204)
+    expect(w.onChatGptReport).toHaveBeenCalledExactlyOnceWith(verdict, 'peer-1')
   })
 
   it('requires an owner and the client header to raise the window', async () => {
@@ -414,6 +448,7 @@ describe('route table admission policy', () => {
       'status',
       'firefox-pref',
       'startup-report',
+      'chatgpt-relogin-report',
       'raise',
       'uninstall-windows',
     ])

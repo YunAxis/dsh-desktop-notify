@@ -16,7 +16,7 @@ export const SILENCE_MODES = ['session', 'tab', 'never'] as const
 /** One configured silence policy. */
 export type SilenceMode = (typeof SILENCE_MODES)[number]
 
-/** Every event that can produce a notification. */
+/** DSH event kinds visible in the per-kind settings. */
 export const NOTIFICATION_KINDS = [
   'startup',
   'turn-end',
@@ -30,6 +30,8 @@ export const NOTIFICATION_KINDS = [
   'subagent-end',
   'goal-changed',
   'schedule',
+  'ralph',
+  'timeline',
 ] as const
 
 /** One kind of notifying event. */
@@ -44,8 +46,11 @@ export type NotificationKind = (typeof NOTIFICATION_KINDS)[number]
  */
 export const EXTERNAL_KIND = 'external' as const
 
-/** The intent kind: a DSH event or one external push. */
-export type IntentKind = NotificationKind | typeof EXTERNAL_KIND
+/** The optional account integration is not a per-kind setting or an API push. */
+export const CHATGPT_RELOGIN_KIND = 'chatgpt-relogin' as const
+
+/** The kind of a DSH event, active integration, or external push. */
+export type IntentKind = NotificationKind | typeof CHATGPT_RELOGIN_KIND | typeof EXTERNAL_KIND
 
 /** One row of the per-kind configuration. */
 export interface KindSetting {
@@ -72,6 +77,8 @@ const KIND_DEFAULTS: Readonly<
   'subagent-end': { enabled: true, silence: 'session' },
   'goal-changed': { enabled: true, silence: 'session' },
   schedule: { enabled: true, silence: 'session' },
+  ralph: { enabled: true, silence: 'session' },
+  timeline: { enabled: true, silence: 'session' },
 }
 
 /**

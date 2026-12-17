@@ -17,8 +17,8 @@
  */
 
 import { LIMITS } from '../shared/contract.ts'
-import type { IntentKind, NotificationKind } from '../shared/kinds.ts'
-import type { ClickTarget } from '../shared/target.ts'
+import { CHATGPT_RELOGIN_KIND, type IntentKind, type NotificationKind } from '../shared/kinds.ts'
+import { CHATGPT_SUB_PAGE, type ClickTarget } from '../shared/target.ts'
 
 export { NOTIFICATION_KINDS, type NotificationKind } from '../shared/kinds.ts'
 
@@ -120,6 +120,14 @@ const TEMPLATES: Record<NotificationKind, Template> = {
     defaultTitle: '⏰ DSH 定时任务已启动',
     fallback: '定时任务已触发',
   },
+  ralph: {
+    defaultTitle: '🔁 DSH Ralph 循环',
+    fallback: 'Ralph 循环状态已变化',
+  },
+  timeline: {
+    defaultTitle: '📋 DSH 时间线',
+    fallback: '时间线任务状态已变化',
+  },
 }
 
 /** Collapse every whitespace/control run to one space and trim the ends. */
@@ -162,6 +170,16 @@ export function locationPrefix(workspace: string | null, sessionTitle: string | 
   const title = sessionTitle === null ? '' : normalizeText(sessionTitle)
   if (root.length > 0 && title.length > 0) return `${root}/${title}`
   return root.length > 0 ? root : title
+}
+
+/** A fixed, account-free notice; the source status never becomes notification copy. */
+export function buildChatGptReloginNotice(): NotificationIntent {
+  return {
+    kind: CHATGPT_RELOGIN_KIND,
+    title: '🔑 DSH ChatGPT 需要重新登录',
+    body: '请在插件页重新登录 ChatGPT 账号。',
+    target: { kind: 'page', page: CHATGPT_SUB_PAGE },
+  }
 }
 
 /** Build the bounded intent for one event. */

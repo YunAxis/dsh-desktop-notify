@@ -18,6 +18,7 @@ import {
   type Runtime,
 } from '../shared/contract.ts'
 import { makePageId } from '../shared/ids.ts'
+import { confirmChatGptRelogin } from './chatgpt-relogin.ts'
 import { readDeepLink, withoutDeepLink } from './deeplink.ts'
 import { asClientContext, type SessionsLike, serviceOf } from './dsh-ctx.ts'
 import { createEventStream } from './event-stream.ts'
@@ -196,7 +197,6 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
   if (ui !== undefined) {
     registerSettingsUi(ctx, { react: ui.react as ReactLike })
   }
-  void reportStartup()
   if (runtime === 'web') {
     installPermissionPrompt(ctx)
   }
@@ -229,17 +229,16 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
     pageId,
     document,
     window,
-    onHello: () => {
+    onChatGptCheck: (check, signal) => {
+      void confirmChatGptRelogin(check, pageId, signal)
+    },
+    onHello: (hello) => {
       // Re-announce after a reconnect: a delivery decision must not depend on
       // a report that only happened before the connection dropped.
       if (helloCount === 0) presence.reportNow()
       else presence.refresh()
-      // The first hello closes over the connection the load-time report
-      // covers. A later one is a reconnect, which is how a host restart
-      // reaches this page, and the new host's brief is still waiting for the
-      // market count.
       helloCount += 1
-      if (helloCount > 1) void reportStartup()
+      void reportStartup(hello)
     },
     onPing: () => {
       // The host's keepalive is the only clock this page needs: it answers

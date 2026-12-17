@@ -59,18 +59,42 @@ export interface LoggerLike {
   error(fields: Record<string, unknown>, message: string): void
 }
 
+type ListenOptions = boolean | { readonly prepend?: boolean; readonly global?: boolean }
+
+type WorkflowNoticeEvent =
+  | 'workflow/start'
+  | 'workflow/agent-start'
+  | 'workflow/agent-end'
+  | 'workflow/end'
+  | 'tools/result'
+
 /** The host context surface this plugin needs. */
 export interface HostContext {
   readonly webServer: WebServerLike
   readonly logger: LoggerLike
   effect(execute: () => unknown, label?: string): () => void
-  on(event: 'session/event', listener: (session: unknown, event: unknown) => void): () => void
-  on(event: 'subagent/end', listener: (info: unknown) => void): () => void
-  /** Human question waterfall; a listener must return the next answerer's result. */
   on(
-    event: 'user-questions/request',
+    event: 'session/event',
+    listener: (session: unknown, event: unknown) => void,
+    options?: ListenOptions,
+  ): () => void
+  on(event: 'subagent/end', listener: (info: unknown) => void, options?: ListenOptions): () => void
+  on(event: 'loader/volatile-update', listener: () => void): () => void
+  on(
+    event: 'credentials/record-updated' | 'credentials/reference-updated',
+    listener: (key: unknown) => void,
+    options?: ListenOptions,
+  ): () => void
+  on(
+    event: WorkflowNoticeEvent,
+    listener: (first: unknown, second: unknown) => void,
+    options?: ListenOptions,
+  ): () => void
+  /** Waterfall observers must return the next handler's result unchanged. */
+  on(
+    event: 'user-questions/request' | 'tools/execute',
     listener: (request: unknown, next: () => Promise<unknown>) => unknown,
-    options?: boolean | { readonly prepend?: boolean; readonly global?: boolean },
+    options?: ListenOptions,
   ): () => void
   /** Register a Cordis service; the returned disposer withdraws it. */
   provide?(name: string, value: unknown): (() => void) | undefined

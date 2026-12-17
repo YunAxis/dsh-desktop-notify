@@ -19,11 +19,13 @@ import {
   type SelfCheckSnapshot,
   type StatusSnapshot,
 } from '../shared/contract.ts'
+import { kindSettingOf } from '../shared/kinds.ts'
 import type { ClickTarget } from '../shared/target.ts'
 import { PLUGIN_VERSION } from '../shared/version.ts'
 import { type Activator, createActivator } from './activator.ts'
 import { resolveBrowserOrigin } from './advertised-origin.ts'
 import { createNotifyApi } from './api.ts'
+import { createChatGptRelogin } from './chatgpt-relogin.ts'
 import { isSupportedDshVersion } from './compat.ts'
 import type { PluginConfig } from './config.ts'
 import { consumedLogPath } from './consumed-store.ts'
@@ -46,9 +48,11 @@ import {
   raiseWindowScriptPath,
   serviceWorkerPath,
 } from './paths.ts'
+import { startRalphNotices } from './ralph-notices.ts'
 import { createRateLimiter } from './rate-limit.ts'
 import { createAckHandler } from './routes/ack.ts'
 import { createActivateHandler } from './routes/activate.ts'
+import { createChatGptReloginReportHandler } from './routes/chatgpt-relogin-report.ts'
 import { createClickHandler } from './routes/click.ts'
 import { createEventsHandler } from './routes/events.ts'
 import { createFirefoxPrefHandler } from './routes/firefox-pref.ts'
@@ -60,10 +64,11 @@ import { createStatusHandler } from './routes/status.ts'
 import { createSwHandler } from './routes/sw.ts'
 import { createUninstallWindowsHandler } from './routes/uninstall.ts'
 import { buildSelfCheck } from './self-check.ts'
-import { startSessions } from './sessions.ts'
+import { createSessionNoticeSender, startSessions } from './sessions.ts'
 import { SseHub } from './sse-channel.ts'
 import { createStartupReporter } from './startup.ts'
 import { createSwAssetLoader } from './sw-asset.ts'
+import { startTimelineNotices } from './timeline-notices.ts'
 import { createTokenService, loadOrCreateSecret, type TokenService, tokenKeyPath } from './token.ts'
 import { createWindowRaiser } from './window-raise.ts'
 
@@ -277,12 +282,22 @@ export async function compose(ctx: HostContext, config: PluginConfig): Promise<C
     iconPath: notificationIconPath(root),
   })
   const api = createNotifyApi({ config, notifier, now })
+  const chatGptRelogin = createChatGptRelogin({
+    enabled: () => config.activeIntegrations,
+    request: (check) => hub.requestChatGptCheck(check),
+    notifier,
+    logger,
+    now,
+  })
   let disposed = false
   const startupReporter = createStartupReporter({
     ctx,
     notifier,
     logger,
     browserEnabled: () => config.browser,
+    browserPageReady: () => registry.bestPage() !== undefined,
+    marketLinkEnabled: () =>
+      config.activeIntegrations && kindSettingOf(config.kindSettings, 'startup').enabled,
     hasPage: () => registry.deliveryPages().some((page) => page.streams > 0),
   })
 
@@ -341,6 +356,7 @@ export async function compose(ctx: HostContext, config: PluginConfig): Promise<C
       now,
     }),
     'startup-report': createStartupReportHandler(startupReporter),
+    'chatgpt-relogin-report': createChatGptReloginReportHandler(chatGptRelogin),
     raise: createRaiseHandler({
       raiseWindow: () => windowRaiser.raise(),
       runtime,
@@ -353,8 +369,15 @@ export async function compose(ctx: HostContext, config: PluginConfig): Promise<C
     sw: createSwHandler(swLoader, logger),
     events: createEventsHandler(registry, hub, {
       onAttached: () => startupReporter.pageAttached(),
+      wantsMarketReport: () => startupReporter.wantsMarketReport(),
     }),
-    'pages-report': createPageReportHandler({ registry, limiter: reportLimiter, now, logger }),
+    'pages-report': createPageReportHandler({
+      registry,
+      limiter: reportLimiter,
+      now,
+      logger,
+      onAttachedReport: () => startupReporter.pageReported(),
+    }),
     click: createClickHandler({
       token,
       deepLink,
@@ -413,7 +436,11 @@ export async function compose(ctx: HostContext, config: PluginConfig): Promise<C
     logger,
     origin: browserOrigin,
   })
-  startSessions(ctx, notifier, logger)
+  const sendSessionNotice = createSessionNoticeSender(ctx, notifier, logger)
+  const isRalphChild = startRalphNotices(ctx, sendSessionNotice)
+  startTimelineNotices(ctx, sendSessionNotice)
+  startSessions(ctx, notifier, logger, now, isRalphChild)
+  chatGptRelogin.start(ctx)
   startupReporter.start()
 
   ctx.effect(
@@ -441,6 +468,7 @@ export async function compose(ctx: HostContext, config: PluginConfig): Promise<C
       if (disposed) return
       disposed = true
       api.close()
+      chatGptRelogin.dispose()
       startupReporter.dispose()
       hub.closeAll('shutdown')
       // A normal shutdown is the only moment this process can remove its

@@ -45,6 +45,8 @@ export function hostValueOf(field: string, value: Readonly<Record<string, unknow
       return value.native !== false
     case 'debug':
       return value.debug === true
+    case 'activeIntegrations':
+      return value.activeIntegrations !== false
     case 'api':
       if (typeof value.api === 'boolean') return value.api
       // v2 profiles may still carry only `apiEnabled`; the host treats it as
@@ -105,6 +107,7 @@ export interface SettingsViewState {
   readonly nativeOn: boolean
   readonly debugOn: boolean
   readonly apiOn: boolean
+  readonly activeIntegrationsOn: boolean
 }
 
 export interface SettingsViewInput {
@@ -128,6 +131,7 @@ export function deriveSettingsView(input: SettingsViewInput): SettingsViewState 
     nativeOn: flag('native'),
     debugOn: flag('debug'),
     apiOn: flag('api'),
+    activeIntegrationsOn: flag('activeIntegrations'),
   }
 }
 

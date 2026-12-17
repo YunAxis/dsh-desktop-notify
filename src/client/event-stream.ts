@@ -7,6 +7,9 @@
  */
 
 import {
+  CHATGPT_CHECK_ID_PATTERN,
+  CHATGPT_CHECK_QUERY,
+  type ChatGptCheck,
   CLIENT_HEADER,
   CLIENT_HEADER_VALUE,
   type Delivery,
@@ -14,7 +17,12 @@ import {
   type NavigateCommand,
 } from '../shared/contract.ts'
 import { isClickId, isDeliveryId } from '../shared/ids.ts'
-import { type ClickTarget, isValidUrlTarget, SESSION_ID_PATTERN } from '../shared/target.ts'
+import {
+  type ClickTarget,
+  isBuiltinPage,
+  isValidUrlTarget,
+  SESSION_ID_PATTERN,
+} from '../shared/target.ts'
 import { createSseParser, type SseMessage } from './sse-parser.ts'
 
 export { createSseParser, type SseMessage } from './sse-parser.ts'
@@ -42,9 +50,7 @@ function parseTarget(value: unknown): ClickTarget | null {
         ? { kind: 'session', sessionId: value.sessionId }
         : null
     case 'page':
-      return value.page === 'plugins' || value.page === 'settings-plugins'
-        ? { kind: 'page', page: value.page }
-        : null
+      return isBuiltinPage(value.page) ? { kind: 'page', page: value.page } : null
     case 'url':
       return typeof value.url === 'string' && isValidUrlTarget(value.url)
         ? { kind: 'url', url: value.url }
@@ -114,7 +120,12 @@ function parseHello(value: unknown, expectedPageId: string): HelloData | null {
   if (typeof deliverySeq !== 'number' || !Number.isSafeInteger(deliverySeq) || deliverySeq < 0) {
     return null
   }
-  return { pageId, serverTimeMs, deliverySeq }
+  return {
+    pageId,
+    serverTimeMs,
+    deliverySeq,
+    ...(value.startupMarket === true ? { startupMarket: true } : {}),
+  }
 }
 
 /** Options for one page's stream. */
@@ -126,6 +137,7 @@ export interface EventStreamOptions {
   readonly window: Window
   readonly onDelivery: (delivery: Delivery) => void
   readonly onNavigate?: (command: NavigateCommand) => void
+  readonly onChatGptCheck?: (check: ChatGptCheck, signal: AbortSignal) => void
   readonly onHello?: (hello: HelloData) => void
   readonly onBye?: (reason: 'replaced' | 'shutdown') => void
   readonly onState?: (state: 'open' | 'closed') => void
@@ -175,6 +187,7 @@ function connectionParser(run: Connection, options: EventStreamOptions, onTraffi
   const signal = run.controller.signal
   let ended = false
   let greeted = false
+  let lastChatGptCheck: string | undefined
   const parser = createSseParser(
     (message) => {
       if (ended || signal.aborted) return
@@ -200,6 +213,20 @@ function connectionParser(run: Connection, options: EventStreamOptions, onTraffi
           if (delivery === null) return
           onTraffic()
           options.onDelivery(delivery)
+          return
+        }
+        case 'chatgpt-check': {
+          if (!greeted || options.onChatGptCheck === undefined) return
+          const value = eventPayload(message)
+          if (
+            !isRecord(value) ||
+            typeof value.checkId !== 'string' ||
+            !CHATGPT_CHECK_ID_PATTERN.test(value.checkId) ||
+            lastChatGptCheck === value.checkId
+          )
+            return
+          lastChatGptCheck = value.checkId
+          options.onChatGptCheck({ checkId: value.checkId }, signal)
           return
         }
         case 'navigate': {
@@ -296,7 +323,8 @@ export function createEventStream(options: EventStreamOptions): EventStream {
     }
     active = run
     connectSeq += 1
-    const url = `${endpoint}?pageId=${encodeURIComponent(options.pageId)}&seq=${String(connectSeq)}`
+    const optIn = options.onChatGptCheck === undefined ? '' : `&${CHATGPT_CHECK_QUERY}=1`
+    const url = `${endpoint}?pageId=${encodeURIComponent(options.pageId)}&seq=${String(connectSeq)}${optIn}`
     resetTimeout(run, STREAM_START_TIMEOUT_MS)
     try {
       const response = await fetchImpl(url, {

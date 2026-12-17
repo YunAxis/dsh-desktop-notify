@@ -9,6 +9,7 @@
  * connection is the hub's job.
  */
 
+import { CHATGPT_CHECK_QUERY } from '../../shared/contract.ts'
 import type { WebRouteLike } from '../dsh.ts'
 import { type PageRegistry, parsePageId } from '../page-registry.ts'
 import type { SseHub } from '../sse-channel.ts'
@@ -20,6 +21,8 @@ const SEQ_PATTERN = /^(0|[1-9][0-9]{0,15})$/
 interface EventsRouteOptions {
   /** Called after a page's stream is attached, so the host can stop waiting. */
   readonly onAttached?: () => void
+  /** Only request data while the host permits and needs this integration. */
+  readonly wantsMarketReport?: () => boolean
 }
 
 /** Build the SSE handler. */
@@ -52,10 +55,20 @@ export function createEventsHandler(
     }
     signal?.addEventListener('abort', revoke, { once: true })
     if (signal?.aborted === true) revoke()
-    hub.open(pageId, res, () => {
-      signal?.removeEventListener('abort', revoke)
-      registry.detach(pageId)
-    })
+    hub.open(
+      pageId,
+      res,
+      () => {
+        signal?.removeEventListener('abort', revoke)
+        registry.detach(pageId)
+      },
+      {
+        startupMarket: options.wantsMarketReport?.() === true,
+        ...(url.searchParams.get(CHATGPT_CHECK_QUERY) === '1' && peer?.principal.kind === 'owner'
+          ? { chatGptPeerId: peer.id }
+          : {}),
+      },
+    )
     if (!res.destroyed && !res.writableEnded) options.onAttached?.()
   }
 }

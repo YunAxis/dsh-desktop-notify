@@ -162,6 +162,102 @@ describe('startup reporter', () => {
     }
   })
 
+  it.each([false, true])(
+    'keeps the base brief without market wait (browser: %s)',
+    async (browser) => {
+      vi.useFakeTimers()
+      try {
+        const notify = makeNotify()
+        const reporter = createStartupReporter({
+          ctx: manager(true),
+          notifier: { notify } as unknown as Notifier,
+          logger,
+          once: false,
+          settleMs: 0,
+          browserEnabled: () => browser,
+          marketLinkEnabled: () => false,
+        })
+        reporter.start()
+        expect(reporter.wantsMarketReport()).toBe(false)
+        reporter.reportUpdatable(3)
+        await vi.advanceTimersByTimeAsync(10)
+        if (browser) {
+          expect(notify).not.toHaveBeenCalled()
+          reporter.pageAttached()
+        }
+        expect(notify).toHaveBeenCalledOnce()
+        expect(notify.mock.calls[0]?.[0].body).toContain('成功加载')
+        expect(notify.mock.calls[0]?.[0].body).not.toContain('可升级')
+        reporter.dispose()
+      } finally {
+        vi.useRealTimers()
+      }
+    },
+  )
+
+  it('waits for browser capabilities, not just the stream, with market integration off', async () => {
+    vi.useFakeTimers()
+    try {
+      let ready = false
+      const notify = makeNotify()
+      const reporter = createStartupReporter({
+        ctx: manager(true),
+        notifier: { notify } as unknown as Notifier,
+        logger,
+        once: false,
+        settleMs: 0,
+        browserEnabled: () => true,
+        browserPageReady: () => ready,
+        marketLinkEnabled: () => false,
+      })
+      reporter.start()
+      await vi.advanceTimersByTimeAsync(10)
+      reporter.pageAttached()
+      expect(notify).not.toHaveBeenCalled()
+      ready = true
+      reporter.pageReported()
+      expect(notify).toHaveBeenCalledOnce()
+      await vi.advanceTimersByTimeAsync(5_000)
+      expect(notify).toHaveBeenCalledOnce()
+      reporter.dispose()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('ignores an in-flight report if integrations were disabled after the stream opened', async () => {
+    vi.useFakeTimers()
+    try {
+      let enabled = true
+      const notify = makeNotify()
+      const reporter = createStartupReporter({
+        ctx: manager(true),
+        notifier: { notify } as unknown as Notifier,
+        logger,
+        once: false,
+        settleMs: 0,
+        marketLinkEnabled: () => enabled,
+      })
+      reporter.start()
+      reporter.pageAttached()
+      await vi.advanceTimersByTimeAsync(10)
+      expect(reporter.wantsMarketReport()).toBe(true)
+      expect(notify).not.toHaveBeenCalled()
+      enabled = false
+      expect(reporter.wantsMarketReport()).toBe(false)
+      reporter.reportUpdatable(3)
+      expect(notify).toHaveBeenCalledOnce()
+      expect(notify.mock.calls[0]?.[0].body).not.toContain('可升级')
+      enabled = true
+      expect(reporter.wantsMarketReport()).toBe(false)
+      await vi.advanceTimersByTimeAsync(8_000)
+      expect(notify).toHaveBeenCalledOnce()
+      reporter.dispose()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('waits for the market on a desktop host too', async () => {
     vi.useFakeTimers()
     try {

@@ -13,6 +13,9 @@ import { z } from 'zod'
 import {
   ACK_RESULTS,
   type AckReport,
+  CHATGPT_CHECK_ID_PATTERN,
+  CHATGPT_RELOGIN_CODES,
+  type ChatGptReloginReport,
   CLICK_ID_PATTERN,
   DELIVERY_ID_PATTERN,
   PAGE_ID_PATTERN,
@@ -51,6 +54,15 @@ const AckSchema = z
   })
   .strict()
 
+const ChatGptReloginSchema = z
+  .object({
+    checkId: z.string().regex(CHATGPT_CHECK_ID_PATTERN),
+    pageId: z.string().regex(PAGE_ID_PATTERN),
+    code: z.enum(CHATGPT_RELOGIN_CODES),
+    lastSyncAt: z.int().positive(),
+  })
+  .strict()
+
 /** A validated value or a message safe to return as `body-invalid`. */
 export type ParseResult<T> =
   | { readonly ok: true; readonly value: T }
@@ -66,6 +78,14 @@ function firstIssue(error: z.ZodError): string {
 /** Validate a page report. */
 export function parsePageReport(value: unknown): ParseResult<PageReport> {
   const parsed = PageReportSchema.safeParse(value)
+  return parsed.success
+    ? { ok: true, value: parsed.data }
+    : { ok: false, message: firstIssue(parsed.error) }
+}
+
+/** Validate a one-check relogin report without accepting extra account data. */
+export function parseChatGptReloginReport(value: unknown): ParseResult<ChatGptReloginReport> {
+  const parsed = ChatGptReloginSchema.safeParse(value)
   return parsed.success
     ? { ok: true, value: parsed.data }
     : { ok: false, message: firstIssue(parsed.error) }

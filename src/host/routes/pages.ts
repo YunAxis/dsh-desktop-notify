@@ -30,6 +30,7 @@ export interface PageReportDeps {
   readonly now: () => number
   readonly logger: LoggerLike
   readonly maxBodyBytes?: number
+  readonly onAttachedReport?: () => void
 }
 
 /** Build the page-report handler. */
@@ -91,5 +92,6 @@ export function createPageReportHandler(deps: PageReportDeps): WebRouteLike['han
     }
     if (result.inconsistent) deps.logger.warn({ pageId }, 'report.inconsistent')
     sendJson(res, 200, { accepted: true, ...reconnect })
+    if (page !== undefined && page.streams > 0) deps.onAttachedReport?.()
   }
 }

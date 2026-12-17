@@ -47,6 +47,7 @@ const targets: readonly ClickTarget[] = [
   { kind: 'none' },
   { kind: 'session', sessionId: 'session-a' },
   { kind: 'page', page: 'plugins' },
+  { kind: 'page', page: 'dsh-chatgpt-sub' },
   { kind: 'url', url: 'https://example.com/a?b=c' },
 ]
 

@@ -312,6 +312,27 @@ describe('intentFromSubagentEnd', () => {
   })
 })
 
+it('leaves a claimed Ralph round to the Ralph notifier without hiding ordinary subagents', () => {
+  let subagentEnd: SessionListener | undefined
+  const ctx: SessionSource = {
+    get: (name) => facts.get?.(name),
+    on: (event: string, listener: SourceListener) => {
+      if (event === 'subagent/end') subagentEnd = listener as SessionListener
+      return () => undefined
+    },
+    effect: (execute) => {
+      execute()
+      return () => undefined
+    },
+  }
+  const notify = vi.fn<Notifier['notify']>(async () => ({ lane: 'browser', delivered: true }))
+  startSessions(ctx, { notify } as unknown as Notifier, logger, Date.now, (id) => id === 'round')
+  subagentEnd?.({ parentSessionId: 'session-1', id: 'round', stopReason: 'completed' })
+  subagentEnd?.({ parentSessionId: 'session-1', id: 'other', stopReason: 'completed' })
+  expect(notify).toHaveBeenCalledOnce()
+  expect(notify.mock.calls[0]?.[0]?.kind).toBe('subagent-end')
+})
+
 describe('persistent terminals', () => {
   it('notifies terminal start and close from tool events', async () => {
     const listeners: SessionListener[] = []

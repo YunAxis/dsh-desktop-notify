@@ -9,7 +9,7 @@
  * preference and optimistic writer into the pure view builders.
  */
 
-import type { ClientContext, ConfigFormLike } from './dsh-ctx.ts'
+import { type ClientContext, type ConfigFormLike, type LocaleLike, serviceOf } from './dsh-ctx.ts'
 import { isFirefoxOnWindows } from './firefox-pref.ts'
 import {
   readPermissionState,
@@ -27,6 +27,15 @@ export interface SettingsPageOptions {
   readonly react: ReactLike
   readonly ctx: ClientContext
   readonly forms: { get(id: string): ConfigFormLike | null }
+}
+
+function useSettingsLocale(React: ReactLike, ctx: ClientContext, visible: boolean) {
+  const locale = serviceOf<LocaleLike>(ctx, 'locale')
+  const [, refresh] = React.useState(0)
+  React.useEffect(() => {
+    return visible ? locale?.subscribe?.(() => refresh((n) => n + 1)) : undefined
+  }, [locale, visible])
+  return locale
 }
 
 function useBrowserPermission(React: ReactLike, visible: boolean) {
@@ -69,8 +78,10 @@ export function createSettingsPage(
 
   function Settings(props: { readonly view?: string; readonly form?: PageFormLike }): unknown {
     const form = useSettingsForm(React, { ctx, form: props.form, forms })
-    const permission = useBrowserPermission(React, props.view !== 'summary')
-    const firefox = useFirefoxPref(React, props.view !== 'summary')
+    const visible = props.view !== 'summary'
+    const locale = useSettingsLocale(React, ctx, visible)
+    const permission = useBrowserPermission(React, visible)
+    const firefox = useFirefoxPref(React, visible)
     const writer = useSettingsWriter(React, {
       form: props.form,
       fullForm: form.fullForm,
@@ -102,6 +113,7 @@ export function createSettingsPage(
       permission: permission.state,
       permissionBusy: permission.busy,
       host,
+      resolveText: (text) => locale?.resolveText?.(text) ?? text.zh,
       hostMessage,
       busy: writer.busy,
       hostError: writer.error,

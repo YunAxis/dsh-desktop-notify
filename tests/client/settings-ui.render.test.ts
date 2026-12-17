@@ -2,7 +2,11 @@
 // Copyright (C) 2026 苏拾柒 and 沐云Mvyvn
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { ClientContext, ConfigFormSnapshotLike } from '../../src/client/dsh-ctx.ts'
+import type {
+  ClientContext,
+  ConfigFormSnapshotLike,
+  LocalizedText,
+} from '../../src/client/dsh-ctx.ts'
 import { type ReactLike, registerSettingsUi } from '../../src/client/settings-ui.ts'
 import { normalizeKindSettings } from '../../src/shared/kinds.ts'
 
@@ -188,14 +192,23 @@ function setupPermissionSettings(options: {
   readonly isSecureContext: boolean
   readonly permission: NotificationPermission | null
   readonly snapshot?: ConfigFormSnapshotLike
+  readonly language?: keyof LocalizedText
 }) {
   const window = Object.assign(new EventTarget(), { isSecureContext: options.isSecureContext })
   vi.stubGlobal('window', window)
   vi.stubGlobal('document', Object.assign(new EventTarget(), { getElementById: () => null }))
   const notification = { permission: options.permission ?? 'default', requestPermission: vi.fn() }
   vi.stubGlobal('Notification', options.permission === null ? undefined : notification)
-  const test = fakeContext(options.snapshot ?? { status: 'ready', revision: 1, writable: true })
-  return { ...renderRegistered(test.ctx, createMiniReact()), window, notification, set: test.set }
+  const test = mutableContext(options.snapshot ?? { status: 'ready', revision: 1, writable: true })
+  const { language } = options
+  const ctx: ClientContext = {
+    ...test.ctx,
+    get: (name) =>
+      name === 'locale' && language !== undefined
+        ? { resolveText: (text: LocalizedText) => text[language] }
+        : test.ctx.get(name),
+  }
+  return { ...test, ...renderRegistered(ctx, createMiniReact()), window, notification }
 }
 
 function permissionStatus(tree: unknown): HostElement | undefined {
@@ -497,6 +510,120 @@ describe('settings form rendering', () => {
     expect(test.set).toHaveBeenCalledWith('browser', false)
     expect(test.notification.requestPermission).not.toHaveBeenCalled()
     expect(hostSwitch(test.rerender())?.props['aria-checked']).toBe('false')
+  })
+
+  it('places active integrations below the API and saves them independently', async () => {
+    const test = setupPermissionSettings({
+      isSecureContext: true,
+      permission: 'denied',
+      snapshot: { status: 'ready', writable: true, value: { api: false } },
+    })
+    const integrationSwitch = (tree: unknown) =>
+      collect(tree, (element) => element.props['data-ddn-setting'] === 'activeIntegrations')[0]
+    const settings = collect(test.tree, (element) => element.props.role === 'switch').map(
+      (element) => element.props['data-ddn-setting'],
+    )
+    expect(settings[settings.indexOf('api') + 1]).toBe('activeIntegrations')
+    expect(integrationSwitch(test.tree)?.props).toMatchObject({
+      'aria-label': '主动联动',
+      'aria-checked': 'true',
+      disabled: false,
+    })
+    const hintId = integrationSwitch(test.tree)?.props['aria-describedby']
+    expect(typeof hintId).toBe('string')
+    const hint = collect(test.tree, (element) => element.props.id === hintId)[0]
+    expect(hint?.children.join('')).toContain('其他插件的可选联动')
+    const click = integrationSwitch(test.tree)?.props.onClick
+    if (typeof click === 'function') click()
+    expect(test.set).toHaveBeenCalledExactlyOnceWith('activeIntegrations', false)
+    expect(integrationSwitch(test.rerender())?.props).toMatchObject({
+      'aria-checked': 'false',
+      'aria-busy': true,
+    })
+    await Promise.resolve()
+    test.update({
+      status: 'ready',
+      writable: false,
+      value: { api: true, activeIntegrations: false },
+    })
+    expect(integrationSwitch(test.rerender())?.props).toMatchObject({
+      'aria-checked': 'false',
+      disabled: true,
+    })
+    expect(test.notification.requestPermission).not.toHaveBeenCalled()
+  })
+
+  it('lists Ralph and Timeline in per-kind settings independently of active integrations', () => {
+    const test = setupPermissionSettings({
+      isSecureContext: true,
+      permission: 'granted',
+      snapshot: { status: 'ready', writable: true, value: { activeIntegrations: false } },
+    })
+    const setting = (field: string) =>
+      collect(test.tree, (element) => element.props['data-ddn-setting'] === field)[0]
+    expect(setting('types.ralph.enabled')?.props).toMatchObject({
+      'aria-label': 'Ralph 循环通知',
+      'aria-checked': 'true',
+      disabled: false,
+    })
+    expect(setting('types.timeline.enabled')?.props).toMatchObject({
+      'aria-label': '时间线通知',
+      'aria-checked': 'true',
+      disabled: false,
+    })
+    expect(setting('types.ralph.silence')?.props).toMatchObject({
+      'aria-label': 'Ralph 循环的静默档',
+      disabled: false,
+    })
+    expect(setting('types.timeline.silence')?.props).toMatchObject({
+      'aria-label': '时间线的静默档',
+      disabled: false,
+    })
+    const toggle = setting('types.timeline.enabled')?.props.onClick
+    if (typeof toggle === 'function') toggle()
+    expect(test.set).toHaveBeenCalledWith(
+      'types',
+      expect.arrayContaining([
+        { kind: 'ralph', enabled: true, silence: 'session' },
+        { kind: 'timeline', enabled: false, silence: 'session' },
+      ]),
+    )
+  })
+
+  it('resolves accessible Ralph and Timeline control names in English', () => {
+    const { tree } = setupPermissionSettings({
+      isSecureContext: true,
+      permission: 'granted',
+      language: 'en',
+    })
+    const labels = collect(
+      tree,
+      (element) => typeof element.props['data-ddn-setting'] === 'string',
+    ).map((element) => element.props['aria-label'])
+    expect(labels).toEqual(
+      expect.arrayContaining([
+        'Ralph loop notifications',
+        'Ralph loop silence mode',
+        'Timeline notifications',
+        'Timeline silence mode',
+      ]),
+    )
+  })
+
+  it('rolls back the active integrations switch and reports a rejected save', async () => {
+    const test = setupPermissionSettings({ isSecureContext: true, permission: 'granted' })
+    test.set.mockResolvedValueOnce(false)
+    const activeSwitch = (tree: unknown) =>
+      collect(tree, (element) => element.props['data-ddn-setting'] === 'activeIntegrations')[0]
+    const click = activeSwitch(test.tree)?.props.onClick
+    if (typeof click === 'function') click()
+    expect(activeSwitch(test.rerender())?.props['aria-checked']).toBe('false')
+    await Promise.resolve()
+    const tree = test.rerender()
+    expect(activeSwitch(tree)?.props['aria-checked']).toBe('true')
+    expect(collect(tree, (element) => element.props.role === 'alert').map(childText)).toContain(
+      '保存被宿主拒绝，请重试。',
+    )
   })
 
   it('still shows browser help with a read-only or unavailable host form', () => {

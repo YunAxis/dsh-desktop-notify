@@ -5,10 +5,23 @@
 
 import { FIREFOX_NOTIFICATION_PREF } from '../shared/contract.ts'
 import type { NotificationKind, SilenceMode } from '../shared/kinds.ts'
+import type { LocalizedText } from './dsh-ctx.ts'
 import type { PermissionState } from './permission-state.ts'
 import type { FirefoxCompatibility } from './settings-ui-model.ts'
 
-export const KIND_LABELS: Record<NotificationKind, string> = {
+export const ACTIVE_INTEGRATIONS_LABEL: LocalizedText = {
+  zh: '主动联动',
+  en: 'Active integrations',
+}
+
+export const ACTIVE_INTEGRATIONS_HINT: LocalizedText = {
+  zh: '控制桌面通知主动接入其他插件的可选联动。关闭后，不影响 DSH 自身事件的通知或对外 API。',
+  en: 'Controls optional integrations that Desktop Notify initiates with other plugins. Turning this off does not affect built-in DSH notifications or the external API.',
+}
+
+type KindText = string | LocalizedText
+
+export const KIND_LABELS: Record<NotificationKind, KindText> = {
   startup: '插件启动简报',
   'turn-end': '会话任务',
   terminal: '持久终端',
@@ -21,9 +34,11 @@ export const KIND_LABELS: Record<NotificationKind, string> = {
   'subagent-end': '子代理',
   'goal-changed': '目标状态',
   schedule: '定时任务',
+  ralph: { zh: 'Ralph 循环', en: 'Ralph loop' },
+  timeline: { zh: '时间线', en: 'Timeline' },
 }
 
-export const KIND_HINTS: Record<NotificationKind, string> = {
+export const KIND_HINTS: Record<NotificationKind, KindText> = {
   startup: '插件加载简报，打开侧边栏插件页',
   'turn-end': '一轮回复结束',
   terminal: '持久终端启动或终止',
@@ -36,6 +51,11 @@ export const KIND_HINTS: Record<NotificationKind, string> = {
   'subagent-end': '子代理运行结束',
   'goal-changed': '目标完成或阻塞',
   schedule: '定时任务被触发',
+  ralph: { zh: '循环开始、每轮结束、循环结束', en: 'Loop start, end of each round, and loop end' },
+  timeline: {
+    zh: '整条时间线完成或受阻，以及任务完成、阻塞、解除阻塞、暂停或继续',
+    en: 'Plan completion or blocking, and task completion, blocking, unblocking, pausing, or resuming',
+  },
 }
 
 export const SILENCE_LABELS: Record<SilenceMode, string> = {

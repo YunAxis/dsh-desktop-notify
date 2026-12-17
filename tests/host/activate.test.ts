@@ -93,6 +93,15 @@ describe('createActivator', () => {
     expect(test.launcher.open).toHaveBeenCalledTimes(1)
   })
 
+  it('preserves the ChatGPT subpage in native Web activation', async () => {
+    const test = setup()
+    const target = { kind: 'page', page: 'dsh-chatgpt-sub' } as const
+    expect(await test.activator.activate(target, entry)).toMatchObject({ kind: 'opened' })
+    expect(test.launcher.open).toHaveBeenCalledExactlyOnceWith(
+      `${ORIGIN}/#dsh-notify=page%3Adsh-chatgpt-sub`,
+    )
+  })
+
   it('never issues a navigate command to an attached web browser', async () => {
     const test = setup()
     attachPage(test.registry)

@@ -9,12 +9,13 @@
  * turns them into a `POST /dnotify/ack` result, never an exception.
  */
 
-import type { BuiltinPage, ClickTarget } from '../shared/target.ts'
+import { type BuiltinPage, CHATGPT_SUB_PAGE, type ClickTarget } from '../shared/target.ts'
 import { type ClientContext, serviceOf, type UiWorkspaceLike } from './dsh-ctx.ts'
 
 /** `ctx.pluginNavigation` face of DSH 0.2.2's plugin manager. */
 export interface PluginNavigationLike {
   openList(): void
+  openBundle?(packageName: string): void
 }
 
 /** Why a target could not be executed. */
@@ -47,7 +48,9 @@ export function navigationServiceFor(
   target: ClickTarget,
 ): typeof WORKSPACE_SERVICE | typeof PLUGIN_NAVIGATION_SERVICE | null {
   if (target.kind === 'session') return WORKSPACE_SERVICE
-  if (target.kind === 'page' && target.page === 'plugins') return PLUGIN_NAVIGATION_SERVICE
+  if (target.kind === 'page' && (target.page === 'plugins' || target.page === CHATGPT_SUB_PAGE)) {
+    return PLUGIN_NAVIGATION_SERVICE
+  }
   return null
 }
 
@@ -81,8 +84,8 @@ function openSession(ctx: ClientContext, sessionId: string): NavigateOutcome {
 /**
  * Open one built-in page.
  *
- * DSH 0.2.2 exposes `ctx.pluginNavigation.openList()` for the Plugins panel.
- * It exposes no way to open the Settings dialog on a section: the dialog's
+ * Plugin navigation selects the list or its fixed account detail destination.
+ * It does not open the Settings dialog on a section: the dialog's
  * open state and active section live in ui-settings-general's private shell
  * store, the only entry is the `settings.open` keyboard command, and
  * `ctx.shortcuts` has no run-by-id. There is no `ctx.uiSettings` service, so
@@ -95,6 +98,14 @@ function openPage(ctx: ClientContext, page: BuiltinPage): NavigateOutcome {
   // startup deep link can precede it. Wait for the service event instead of
   // treating a not-yet-mounted service as a permanently unavailable API.
   if (navigation === undefined) return { ok: false, reason: 'not-ready' }
+  if (page === CHATGPT_SUB_PAGE && typeof navigation.openBundle === 'function') {
+    try {
+      navigation.openBundle(CHATGPT_SUB_PAGE)
+      return { ok: true }
+    } catch {
+      // The list remains a useful destination when the detail cannot open.
+    }
+  }
   try {
     navigation.openList()
     return { ok: true }

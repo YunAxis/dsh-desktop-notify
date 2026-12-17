@@ -10,10 +10,12 @@ import { parseConfig } from '../../src/host/config.ts'
 import { asHostContext, type HostContext, type WebRouteLike } from '../../src/host/dsh.ts'
 import { apply } from '../../src/host/plugin.ts'
 import { NOTIFY_API_VERSION } from '../../src/shared/api.ts'
+import { NOTIFICATION_KINDS } from '../../src/shared/kinds.ts'
 
 interface Harness {
   readonly ctx: HostContext
   readonly routes: WebRouteLike[]
+  readonly events: string[]
   readonly logs: string[]
   readonly provided: Map<string, unknown>
   readonly disposeAll: () => void
@@ -21,6 +23,7 @@ interface Harness {
 
 function harness(home: string, services: Record<string, unknown> = {}): Harness {
   const routes: WebRouteLike[] = []
+  const events: string[] = []
   const logs: string[] = []
   const disposers: (() => void)[] = []
   const provided = new Map<string, unknown>()
@@ -52,7 +55,13 @@ function harness(home: string, services: Record<string, unknown> = {}): Harness 
         if (typeof dispose === 'function') dispose()
       }
     },
-    on: () => () => undefined,
+    on: (event) => {
+      events.push(event)
+      return () => {
+        const index = events.indexOf(event)
+        if (index >= 0) events.splice(index, 1)
+      }
+    },
     provide: (name, value) => {
       provided.set(name, value)
       return () => {
@@ -64,6 +73,7 @@ function harness(home: string, services: Record<string, unknown> = {}): Harness 
   return {
     ctx,
     routes,
+    events,
     logs,
     provided,
     disposeAll: () => {
@@ -121,7 +131,7 @@ describe('parseConfig', () => {
     })
     expect(config).toMatchObject({ browser: true, silence: 'session', native: true, debug: false })
     expect(config.api).toBe(false)
-    expect(config.kindSettings).toHaveLength(12)
+    expect(config.kindSettings.map((item) => item.kind)).toEqual(NOTIFICATION_KINDS)
   })
 })
 
@@ -153,6 +163,7 @@ describe('plugin load', () => {
     expect(exact.map((route) => route.path).sort()).toEqual([
       '/dnotify/ack',
       '/dnotify/activate',
+      '/dnotify/chatgpt-relogin-report',
       '/dnotify/click',
       '/dnotify/events',
       '/dnotify/firefox-pref',
@@ -166,6 +177,25 @@ describe('plugin load', () => {
     expect(test.routes.some((route) => route.kind === 'prefix' && route.auth === 'deny')).toBe(true)
     expect(test.logs).toContain('plugin.started')
     test.disposeAll()
+  })
+
+  it('registers ordinary notification observers independently of active integrations', async () => {
+    const test = harness(await home())
+    await apply(test.ctx, { activeIntegrations: false })
+    expect(test.events).toEqual(
+      expect.arrayContaining([
+        'workflow/start',
+        'workflow/agent-end',
+        'workflow/end',
+        'session/event',
+        'tools/result',
+        'credentials/record-updated',
+        'credentials/reference-updated',
+      ]),
+    )
+    expect(test.events.filter((event) => event === 'tools/execute')).toHaveLength(2)
+    test.disposeAll()
+    expect(test.events).toEqual([])
   })
 
   it('registers the desktopNotify service and withdraws it on dispose', async () => {

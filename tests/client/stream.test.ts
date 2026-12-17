@@ -166,6 +166,16 @@ describe('parseDelivery', () => {
 })
 
 describe('wire navigation', () => {
+  it('retains the fixed ChatGPT detail target in deliveries and navigation commands', () => {
+    const target = { kind: 'page', page: 'dsh-chatgpt-sub' } as const
+    const deepLink = 'https://example.test/#dsh-notify=page%3Adsh-chatgpt-sub'
+    const delivery = { ...validDelivery(), target, deepLink }
+    const command = { clickId: 'c_0123456789abcdef', atMs: 1, target, deepLink }
+    expect(parseDelivery(delivery)).toEqual(delivery)
+    expect(parseNavigate(command)).toEqual(command)
+    expect(parseNavigate({ ...command, target: { kind: 'page', page: 'other-plugin' } })).toBeNull()
+  })
+
   it('accepts only the internal targets the host puts on a navigation stream', () => {
     const command = {
       clickId: 'c_0123456789abcdef',
@@ -183,6 +193,48 @@ describe('wire navigation', () => {
 })
 
 describe('createEventStream', () => {
+  it('negotiates checks, requires a valid hello and cancels a check with its stream', async () => {
+    const pageId = 'p_0123456789abcdef'
+    const check = { checkId: 'b'.repeat(32) }
+    const onChatGptCheck = vi.fn<(payload: { checkId: string }, signal: AbortSignal) => void>()
+    const checkFrame = `event: chatgpt-check\ndata: ${JSON.stringify(check)}\n\n`
+    const frames =
+      checkFrame +
+      `event: hello\ndata: ${JSON.stringify({ pageId, serverTimeMs: 100, deliverySeq: 0 })}\n\n` +
+      'event: chatgpt-check\ndata: {"checkId":"bad"}\n\n' +
+      checkFrame +
+      checkFrame
+    const fetchImpl = vi.fn<typeof fetch>(
+      async () =>
+        new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(encoder.encode(frames))
+            },
+          }),
+          { headers: SSE_HEADERS },
+        ),
+    )
+    const stream = createEventStream({
+      pageId,
+      fetchImpl,
+      document: new FakeDocument() as unknown as Document,
+      window: new FakeWindow() as unknown as Window,
+      onDelivery: vi.fn(),
+      onChatGptCheck,
+    })
+    stream.start()
+    try {
+      await vi.waitFor(() => expect(onChatGptCheck).toHaveBeenCalledTimes(1))
+      expect(String(fetchImpl.mock.calls[0]?.[0])).toContain('chatgptRelogin=1')
+      expect(onChatGptCheck.mock.calls[0]?.[0]).toEqual(check)
+      expect(onChatGptCheck.mock.calls[0]?.[1].aborted).toBe(false)
+    } finally {
+      stream.dispose()
+    }
+    expect(onChatGptCheck.mock.calls[0]?.[1].aborted).toBe(true)
+  })
+
   it('cancels a successful response with the wrong MIME without opening the stream', async () => {
     const cancelled = vi.fn()
     const states = vi.fn()
@@ -325,40 +377,45 @@ describe('createEventStream', () => {
     stream.dispose()
   })
 
-  it('validates and emits a single hello and ignores an unknown bye reason', async () => {
-    const onHello = vi.fn()
-    const onBye = vi.fn()
-    const onDelivery = vi.fn()
-    const hello = { pageId: 'p_0123456789abcdef', serverTimeMs: 1, deliverySeq: 0 }
-    const greeting = `event: hello\ndata: ${JSON.stringify(hello)}\n\n`
-    const stream = createEventStream({
-      pageId: hello.pageId,
-      document: new FakeDocument() as unknown as Document,
-      window: new FakeWindow() as unknown as Window,
-      fetchImpl: async () =>
-        new Response(
-          streamOf(
-            'event: hello\ndata: {"pageId":"unknown"}\n\n',
-            greeting,
-            greeting,
-            'event: bye\ndata: {"reason":"unknown"}\n\n',
-            `event: deliver\ndata: ${JSON.stringify(validDelivery())}\n\n`,
+  it.each([undefined, false, 'true', true])(
+    'validates a single hello with startupMarket %s and ignores an unknown bye reason',
+    async (startupMarket) => {
+      const onHello = vi.fn()
+      const onBye = vi.fn()
+      const onDelivery = vi.fn()
+      const hello = { pageId: 'p_0123456789abcdef', serverTimeMs: 1, deliverySeq: 0 }
+      const greeting = `event: hello\ndata: ${JSON.stringify({ ...hello, startupMarket })}\n\n`
+      const stream = createEventStream({
+        pageId: hello.pageId,
+        document: new FakeDocument() as unknown as Document,
+        window: new FakeWindow() as unknown as Window,
+        fetchImpl: async () =>
+          new Response(
+            streamOf(
+              'event: hello\ndata: {"pageId":"unknown"}\n\n',
+              greeting,
+              greeting,
+              'event: bye\ndata: {"reason":"unknown"}\n\n',
+              `event: deliver\ndata: ${JSON.stringify(validDelivery())}\n\n`,
+            ),
+            { headers: SSE_HEADERS },
           ),
-          { headers: SSE_HEADERS },
-        ),
-      onHello,
-      onBye,
-      onDelivery,
-    })
-    stream.start()
-    try {
-      await vi.waitFor(() => expect(onDelivery).toHaveBeenCalledOnce())
-      expect(onHello).toHaveBeenCalledExactlyOnceWith(hello)
-      expect(onBye).not.toHaveBeenCalled()
-    } finally {
-      stream.dispose()
-    }
-  })
+        onHello,
+        onBye,
+        onDelivery,
+      })
+      stream.start()
+      try {
+        await vi.waitFor(() => expect(onDelivery).toHaveBeenCalledOnce())
+        expect(onHello).toHaveBeenCalledExactlyOnceWith(
+          startupMarket === true ? { ...hello, startupMarket: true } : hello,
+        )
+        expect(onBye).not.toHaveBeenCalled()
+      } finally {
+        stream.dispose()
+      }
+    },
+  )
 
   it('forwards a keepalive frame to the page', async () => {
     const ping = vi.fn()

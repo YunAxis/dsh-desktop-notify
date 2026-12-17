@@ -13,6 +13,10 @@ import type { ClickTarget, TargetKind } from './target.ts'
 
 /** Every endpoint lives under this prefix. */
 export const ROUTE_PREFIX = '/dnotify'
+export const CHATGPT_RELOGIN_REPORT_PATH = `${ROUTE_PREFIX}/chatgpt-relogin-report`
+export const CHATGPT_CHECK_QUERY = 'chatgptRelogin'
+export const CHATGPT_CHECK_ID_PATTERN = /^[0-9a-f]{32}$/
+export const CHATGPT_RELOGIN_CODES = ['token.refresh-terminal', 'state.no-login'] as const
 
 /** Admission policy declared per route; there is no group default. */
 export type RouteAuth = 'anonymous' | 'required' | 'deny'
@@ -44,6 +48,7 @@ export type RouteId =
   | 'status'
   | 'firefox-pref'
   | 'startup-report'
+  | 'chatgpt-relogin-report'
   | 'raise'
   | 'uninstall-windows'
   | 'fallback'
@@ -136,6 +141,15 @@ export const ROUTES = [
     clientHeader: true,
   },
   {
+    id: 'chatgpt-relogin-report',
+    kind: 'exact',
+    path: CHATGPT_RELOGIN_REPORT_PATH,
+    method: 'POST',
+    auth: 'required',
+    token: false,
+    clientHeader: true,
+  },
+  {
     id: 'raise',
     kind: 'exact',
     path: `${ROUTE_PREFIX}/raise`,
@@ -165,8 +179,22 @@ export const ROUTES = [
   },
 ] as const satisfies readonly RouteSpec[]
 
+/** A one-use request to check the account plugin on an authenticated page. */
+export interface ChatGptCheck {
+  readonly checkId: string
+}
+
+export type ChatGptReloginCode = (typeof CHATGPT_RELOGIN_CODES)[number]
+
+/** The only account facts accepted back from the selected page. */
+export interface ChatGptReloginReport extends ChatGptCheck {
+  readonly pageId: string
+  readonly code: ChatGptReloginCode
+  readonly lastSyncAt: number
+}
+
 /** SSE event names the host may send. */
-export const SSE_EVENTS = ['hello', 'deliver', 'navigate', 'bye'] as const
+export const SSE_EVENTS = ['hello', 'deliver', 'navigate', 'chatgpt-check', 'bye'] as const
 
 /** One SSE event name. */
 export type SseEventName = (typeof SSE_EVENTS)[number]
@@ -197,6 +225,8 @@ export interface HelloData {
   readonly pageId: string
   readonly serverTimeMs: number
   readonly deliverySeq: number
+  /** Explicit request to enrich an outstanding startup brief. */
+  readonly startupMarket?: true
 }
 
 /** Last SSE frame before the host closes a replaced or shutting-down stream. */
