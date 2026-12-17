@@ -46,10 +46,10 @@ Release 附件中的 `dsh-desktop-notify-<版本>.tgz` 是预构建包，安装�
 | 项目 | 浏览器管线 | 原生管线 |
 | --- | --- | --- |
 | 投递方式 | 页面级 `Notification`，Web 上由专用 Service Worker 后备呈现 | Windows Toast/Linux D-Bus |
-| 点击行为 | 留在页面内切换会话；桌面端先请求宿主抬窗，再恢复窗口 | Windows web 端打开宿主 origin 的 `/dnotify/click` 后转入 DSH，桌面端原生仅抬窗，Linux 在宿主进程内回调 |
-| 页面关闭后 | 不再可用 | 仍可投递 |
+| 点击行为 | 在接收端切换会话；桌面端先请求宿主恢复隐藏窗口 | Web 运行时在宿主设备的浏览器打开目标，不切换其他设备的页面；Windows Desktop 原生 Toast 仅抬窗 |
+| 所有 DSH 标签页关闭后 | 不接收新提醒；已显示的 Service Worker 通知若仍能收到点击，可以重开一个目标页 | 后端可用时仍在 DSH 宿主设备显示 |
 
-桌面端页面级通知的点击会先请求宿主唤起隐藏的 Electron 窗口，再切换会话；原生 Toast 点击最多抬窗，不能替代页面选择会话。Web 通知点击不会登录 DSH；新标签页没有有效会话时，由 DSH 的正常认证流程处理。
+普通网页不能恢复已关闭的全部标签页、窗口或浏览历史。工作线程的 [`Clients.openWindow()`](https://developer.mozilla.org/en-US/docs/Web/API/Clients/openWindow) 只能在收到相关点击后打开一个目标页，不保证浏览器完全退出后仍能收到点击。此插件没有 Web Push。新标签页没有有效会话时，由 DSH 的正常认证流程处理。
 
 ### 默认配置
 
@@ -59,9 +59,13 @@ Release 附件中的 `dsh-desktop-notify-<版本>.tgz` 是预构建包，安装�
 
 浏览器只在安全上下文中开放通知权限：`https://`、`localhost` 与 `127.0.0.1` 可用，通过局域网 IP 访问的 `http://` 页面不可用。该环境下 Chromium/Edge 仍暴露 `Notification`，但 `Notification.permission` 固定为 `denied`，`requestPermission()` 不会弹出授权框，修改站点权限也不会生效；Firefox 可能直接不暴露该接口。
 
-插件页会把这种状态标为“不安全上下文”，并说明可用的入口：为 DSH 配置 HTTPS、通过 SSH 隧道或反向代理映射到本机回环地址，或直接在宿主本机用 `localhost` 打开。该状态与普通的“用户拒绝”分开处理；普通拒绝仍需在站点权限中允许。
+插件页把这种状态标为“不安全上下文”。可用入口包括受信任的 HTTPS（可由反向代理提供），或通过 SSH 隧道在接收设备上用 `localhost` 访问。仅把代理上游改成回环地址不会改变浏览器看到的 HTTP 入口。普通拒绝仍需在浏览器的站点权限中处理。
 
-页面加载时若通知权限不是 `granted`，会弹出状态弹窗：安全上下文提供“设置”按钮请求浏览器通知权限；不安全上下文只显示原因和 HTTPS/隧道说明。未授权时，浏览器通知被关闭并禁用，授权后自动恢复。
+插件配置页分别显示「当前浏览器」和「宿主通知配置」。权限取自当前浏览器的实时状态；插件只在当前浏览器配置和站点缓存关闭提示的选择（有效期 24 小时，在打开或返回页面时重新检查），不缓存授权。另一个浏览器、配置文件或访问地址有自己的权限；当前浏览器未授权不会修改宿主开关。局域网 HTTP 只显示不安全上下文说明，不请求权限。
+
+### 多浏览器和设备
+
+同一浏览器配置在同一站点的标签页共享随机接收端标识；不同浏览器、配置、设备和站点分别计算聚焦静默。插件不采集 MAC，也不用来源 IP 分组。一个接收端正在查看会话只静默该接收端；还有其他可接收的浏览器时，同一事件最多发一次。没有可用浏览器时，Web 的原生后备在宿主设备显示，访客页面不能把它静默掉。清理站点存储会清除分组，存储不可用时每个标签页独立计算。接收端分组不提供用户或权限隔离。
 
 ### 反向代理
 
@@ -69,9 +73,9 @@ DSH Web 必须挂在根路径；带前缀的反向代理不支持。反向代理
 
 ### Firefox 问题
 
-仅 Firefox on Windows 显示「Firefox 兼容性设置」；只有浏览器与 DSH 宿主在同一台机器时可写入。「设置并重启」在默认 profile 的 `user.js` 写入 `alerts.useSystemBackend.windows.notificationserver.enabled=false` 的标记块，并删除块外同名的 `user_pref` 行。随后关闭所有 Firefox 窗口，等待全部 Firefox 进程退出，再用 `-new-instance` 和该 profile 重启并打开 DSH 页面。任一窗口拒绝关闭或进程未退出时不重启，需手动关闭 Firefox 后重试，插件不强杀。「撤回并重启」把标记块里的值写回 `true`。
+Windows Firefox 的「设置并重启」在宿主默认 Firefox 配置的 `user.js` 中写入 `alerts.useSystemBackend.windows.notificationserver.enabled=false`。自动重启只关闭经验证的 Firefox 窗口，并等 Firefox 进程全部退出；不会关闭 Chrome、Edge 等浏览器，不强杀进程。无法验证进程或同时运行不同路径的 Firefox 时，改由用户手动重启。自动重启最多额外打开一个不带凭据的 DSH 入口，其他 Firefox 标签页由浏览器自己的[会话恢复](https://firefox-source-docs.mozilla.org/browser/components/sessionstore/docs/index.html)处理。插件不修改会话恢复设置。「撤回并重启」把托管偏好写回 `true`。
 
-浏览器与 DSH 不在同一设备时不写入宿主文件，也不重启宿主 Firefox，需要在该浏览器所在机器手动设置。
+从局域网或带转发头的代理访问时，需在接收端的实际 Firefox 配置中手动设置；插件不会改宿主文件或重启宿主 Firefox。根据已验证的 Firefox 行为，`false` 用于修复点击后的会话跳转，不能保证窗口获得 Windows 前台焦点。无法确认 Firefox 兼容性的页面仍可显示通知，但有其他合格接收端时不优先选择它。
 
 ## 给其它插件调用（对外 API）
 
