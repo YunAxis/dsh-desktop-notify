@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 苏拾柒 and 沐云Mvyvn
 
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
+import { realpathSync } from 'node:fs'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -28,7 +29,8 @@ async function fixture(): Promise<{ root: string; user: string; profile: string 
   )
   const user = join(profile, 'user.js')
   await writeFile(user, `user_pref("browser.example", true);\n${sessionRestoreLine}\n`)
-  return { root, user, profile: await realpath(profile) }
+  // Match the manager's sync resolver; the async API can expand Windows short names.
+  return { root, user, profile: realpathSync(profile) }
 }
 
 beforeEach(() => {
