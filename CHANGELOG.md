@@ -6,9 +6,26 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 ## [Unreleased]
 
+## [3.0.0-rc.8] - 2026-12-17
+
+### Added
+
+- Ralph loop and Timeline notifications have independent switches and focus-silence settings. Ralph reports the start, each round's end, and the final result. Timeline reports task and plan status changes without sending periodic reports.
+- The Active Integrations switch controls startup market counts and ChatGPT re-login reminders separately from the external notification API. A change to the corresponding credential triggers a bounded check through an authenticated DSH page. Confirmed re-login reminders are not silenced by focus; compatible clients open the ChatGPT subscription plugin's details when clicked.
+
 ### Changed
 
 - The adapted DSH version is now `0.3.0-rc.3`. The supported range remains `>=0.2.2-rc.2 <=0.3.1`.
+- Focus silence applies per browser profile and site, while a notification still chooses at most one receiver. Native Web notification clicks open the host browser instead of redirecting another receiver's page.
+- Browser permission help reflects the current browser independently of host settings. Dismissing the prompt is remembered temporarily, but the permission itself is always read from the browser.
+- Notification previews read only the content needed within their limits. Release jobs separate artifact building from upload and verify the artifact digest before publication.
+
+### Fixed
+
+- Firefox restart verifies the processes and windows it will close, never force-kills the browser, and only reopens a same-origin DSH entry without credentials.
+- Notification deep links no longer carry DSH login credentials. Data routes require an authenticated owner, and browser notification workers are scoped to the plugin and verify click messages and same-origin targets.
+- SSE connections and partial frames are bounded and cleaned up on write failure, disconnect, or replacement. Native helpers have bounded output and cleanup; Linux D-Bus clicks are accepted only from the current notification service owner.
+- The consumed-token journal recovers from partial trailing writes, signing keys with overly broad file permissions are rotated, and click-ledger writes have bounded queues with dropped-write diagnostics.
 
 ## [3.0.0-rc.7] - 2026-12-16
 
