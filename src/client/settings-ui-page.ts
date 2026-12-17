@@ -10,15 +10,15 @@
  */
 
 import type { ClientContext, ConfigFormLike } from './dsh-ctx.ts'
+import { isFirefoxOnWindows } from './firefox-pref.ts'
 import {
-  type PermissionState,
   readPermissionState,
   requestNotificationPermission,
   watchPermission,
-} from './permission-prompt.ts'
+} from './permission-state.ts'
 import { firefoxStatus, useFirefoxPref } from './settings-ui-firefox.ts'
 import { useSettingsForm } from './settings-ui-form.ts'
-import { deriveSettingsView } from './settings-ui-model.ts'
+import { deriveFirefoxCompatibility, deriveSettingsView } from './settings-ui-model.ts'
 import type { PageFormLike, ReactLike } from './settings-ui-types.ts'
 import { renderSettingsView } from './settings-ui-view.ts'
 import { useSettingsWriter } from './settings-ui-writer.ts'
@@ -29,6 +29,38 @@ export interface SettingsPageOptions {
   readonly forms: { get(id: string): ConfigFormLike | null }
 }
 
+function useBrowserPermission(React: ReactLike, visible: boolean) {
+  const [state, setState] = React.useState(readPermissionState)
+  const [busy, setBusy] = React.useState(false)
+  const lifetime = React.useRef<{ requesting: boolean } | null>(null)
+  React.useEffect(() => {
+    if (!visible) return
+    lifetime.current = { requesting: false }
+    setBusy(false)
+    const off = watchPermission(setState)
+    return () => {
+      lifetime.current = null
+      off()
+    }
+  }, [visible])
+  return {
+    state,
+    busy,
+    request: (): void => {
+      const active = lifetime.current
+      if (active === null || active.requesting) return
+      active.requesting = true
+      setBusy(true)
+      const settle = (): void => {
+        if (lifetime.current !== active) return
+        active.requesting = false
+        setBusy(false)
+      }
+      void requestNotificationPermission().then(settle, settle)
+    },
+  }
+}
+
 /** Build the registered settings component; React is passed through from the shell. */
 export function createSettingsPage(
   options: SettingsPageOptions,
@@ -37,9 +69,8 @@ export function createSettingsPage(
 
   function Settings(props: { readonly view?: string; readonly form?: PageFormLike }): unknown {
     const form = useSettingsForm(React, { ctx, form: props.form, forms })
-    const [permission, setPermission] = React.useState<PermissionState>(readPermissionState)
-    React.useEffect(() => watchPermission(setPermission), [])
-    const firefox = useFirefoxPref(React)
+    const permission = useBrowserPermission(React, props.view !== 'summary')
+    const firefox = useFirefoxPref(React, props.view !== 'summary')
     const writer = useSettingsWriter(React, {
       form: props.form,
       fullForm: form.fullForm,
@@ -49,49 +80,36 @@ export function createSettingsPage(
     if (props.view === 'summary') {
       return React.createElement('span', { className: 'ddn-hint' }, '桌面通知设置')
     }
-    const snapshot = form.snapshot
-    if (snapshot === null || snapshot === undefined) {
-      return React.createElement(
-        'div',
-        { className: 'ddn-hint' },
-        form.fullForm === null ? '配置服务尚未就绪；稍后重新打开插件页。' : '正在读取配置…',
-      )
-    }
-    if (form.incoming?.status === 'unavailable' && form.lastReady === null) {
-      return React.createElement('div', { className: 'ddn-hint' }, '当前配置不可写。')
-    }
-
-    const view = deriveSettingsView({
-      snapshot,
-      incoming: form.incoming,
-      optimistic: writer.optimistic,
-      permission,
-      firefox: firefox.firefox,
-    })
-    const displayError =
-      writer.error ??
-      firefox.error ??
-      (form.incoming?.status === 'unavailable' ? '当前配置暂不可写，请稍后重试。' : null)
+    const host =
+      form.snapshot === null
+        ? null
+        : deriveSettingsView({
+            snapshot: form.snapshot,
+            incoming: form.incoming,
+            optimistic: writer.optimistic,
+          })
+    const hostMessage =
+      form.incoming?.status === 'unavailable'
+        ? '宿主配置暂不可写。'
+        : host === null
+          ? '尚未读到宿主配置；稍后重新打开插件页。'
+          : host.writable
+            ? null
+            : '当前宿主配置只读。'
 
     return renderSettingsView({
       react: React,
-      permission,
-      writable: view.writable,
-      types: view.types,
-      browserOn: view.browserOn,
-      browserBlocked: view.browserBlocked,
-      nativeOn: view.nativeOn,
-      debugOn: view.debugOn,
-      apiOn: view.apiOn,
-      firefoxGate: view.firefoxGate,
+      permission: permission.state,
+      permissionBusy: permission.busy,
+      host,
+      hostMessage,
       busy: writer.busy,
-      error: displayError,
-      firefox: firefox.firefox,
+      hostError: writer.error,
+      firefoxError: firefox.error,
+      firefox: deriveFirefoxCompatibility(isFirefoxOnWindows(), firefox.firefox),
       firefoxBusy: firefox.busy,
       firefoxStatus: firefoxStatus(firefox.firefox),
-      onRequestPermission: () => {
-        void requestNotificationPermission().then(setPermission)
-      },
+      onRequestPermission: permission.request,
       onSwitch: writer.setSwitch,
       onKind: writer.setKind,
       onToggleFirefox: firefox.toggle,

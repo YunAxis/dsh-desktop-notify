@@ -177,8 +177,9 @@ export type Runtime = 'web' | 'desktop'
 /** `document.visibilityState` as the protocol narrows it. */
 export type PageVisibility = 'visible' | 'hidden'
 
-/** Browser notification permission as the page reports it. */
-export type PagePermission = 'granted' | 'denied' | 'default' | 'unsupported'
+/** Browser notification permission or the reason the page cannot ask for it. */
+export const PAGE_PERMISSIONS = ['granted', 'denied', 'default', 'unsupported', 'insecure'] as const
+export type PagePermission = (typeof PAGE_PERMISSIONS)[number]
 
 /** The delivery a browser page receives over SSE. */
 export interface Delivery {
@@ -440,6 +441,10 @@ export interface NotificationContext {
   readonly sessionTitle: string | null
   readonly pageId: string | null
 }
+
+/** Firefox's Windows Notification Server preference, also shown for manual setup. */
+export const FIREFOX_NOTIFICATION_PREF =
+  'alerts.useSystemBackend.windows.notificationserver.enabled'
 
 /** Actions the plugin page may ask the host to perform on the Firefox profile. */
 export type FirefoxPrefAction = 'status' | 'set' | 'revert'
