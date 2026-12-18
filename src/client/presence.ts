@@ -12,8 +12,8 @@
  * A quiet tab is also kept alive by the transport: each SSE keepalive comment
  * asks the page for a beat, and the page answers at most once per interval.
  * Without that refresh the host stops considering an idle page deliverable
- * after its presence window expires and silently falls back to the native
- * channel. A beat is not an interaction: it refreshes presence but never counts
+ * after its presence window expires. Only a local-only host may then choose
+ * native for later events. A beat is not an interaction: it refreshes presence but never counts
  * as attention, so the silence policy still treats a page nobody touched as
  * unattended. Driving the beat from the keepalive rather than a timer keeps the
  * "no polling" rule: a page with no stream beats nothing.
@@ -89,6 +89,8 @@ export interface PresenceOptions {
   readonly getReceiverId?: () => string | undefined
   readonly getPermission?: () => PagePermission
   readonly getBrowserReady?: () => boolean
+  readonly getBrowserEnabled?: () => boolean
+  readonly getFocusGateEnabled?: () => boolean
   readonly getClickReady?: () => boolean
   /** True once this page has held a stream; lets a restarted host ask for one. */
   readonly getResume?: () => boolean
@@ -204,6 +206,8 @@ export function createPresence(options: PresenceOptions): Presence {
         runtime: options.runtime,
         permission: options.getPermission?.() ?? readNotificationPermission(),
         browserReady: options.getBrowserReady?.() ?? true,
+        ...(options.getBrowserEnabled?.() === false ? { browserEnabled: false } : {}),
+        ...(options.getFocusGateEnabled?.() === false ? { focusGateEnabled: false } : {}),
         ...(receiverId === undefined ? {} : { receiverId }),
         ...(options.getClickReady?.() === false ? { clickReady: false } : {}),
         ...(options.getResume?.() === true ? { resume: true } : {}),

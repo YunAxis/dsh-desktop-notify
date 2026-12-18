@@ -35,8 +35,11 @@ export interface DeliveryPage {
   readonly streams: number
   /** Missing means an older page report; treat it as browser-capable. */
   readonly permission?: PagePermission
-  /** False when the page's browser/firefox setup cannot deliver. */
+  /** False when the page's browser setup cannot deliver. */
   readonly browserReady?: boolean
+  /** Independent site/profile opt-out and focus gate. Older pages default to on. */
+  readonly browserEnabled?: boolean
+  readonly focusGateEnabled?: boolean
   /** Unconfirmed click compatibility should not take a delivery from a known-good lane. */
   readonly clickReady?: boolean
 }
@@ -62,7 +65,13 @@ function isPermitted(page: DeliveryPage): boolean {
 
 /** Whether a page is attached, allowed to notify, and fresh enough. */
 export function isDeliverable(page: DeliveryPage, now: number): boolean {
-  return isPermitted(page) && page.browserReady !== false && page.streams > 0 && isLive(page, now)
+  return (
+    page.browserEnabled !== false &&
+    isPermitted(page) &&
+    page.browserReady !== false &&
+    page.streams > 0 &&
+    isLive(page, now)
+  )
 }
 
 function attentionOf(page: DeliveryPage): number | null {
@@ -99,6 +108,7 @@ export type PageRefusal =
   | 'no-page'
   | 'insecure-context'
   | 'permission'
+  | 'browser-opted-out'
   | 'browser-ready'
   | 'page-idle'
 
@@ -106,9 +116,11 @@ export type PageRefusal =
 export function deliveryRefusal(pages: readonly DeliveryPage[]): PageRefusal {
   const attached = pages.filter((page) => page.streams > 0)
   if (attached.length === 0) return 'no-page'
-  const permitted = attached.filter(isPermitted)
+  const enabled = attached.filter((page) => page.browserEnabled !== false)
+  if (enabled.length === 0) return 'browser-opted-out'
+  const permitted = enabled.filter(isPermitted)
   if (permitted.length === 0) {
-    return attached.every((page) => page.permission === 'insecure')
+    return enabled.every((page) => page.permission === 'insecure')
       ? 'insecure-context'
       : 'permission'
   }

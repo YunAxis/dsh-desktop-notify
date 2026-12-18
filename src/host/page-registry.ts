@@ -40,6 +40,8 @@ export interface PageState {
   readonly runtime: Runtime
   readonly permission: PagePermission
   readonly browserReady: boolean
+  readonly browserEnabled: boolean
+  readonly focusGateEnabled: boolean
   readonly clickReady: boolean
   readonly receiverId: string | undefined
   readonly access: PageAccess
@@ -62,6 +64,8 @@ interface MutablePage {
   runtime: Runtime
   permission: PagePermission
   browserReady: boolean
+  browserEnabled: boolean
+  focusGateEnabled: boolean
   clickReady: boolean
   receiverId: string | undefined
   access: PageAccess
@@ -131,6 +135,8 @@ export class PageRegistry {
         runtime: update.runtime,
         permission: update.permission ?? 'granted',
         browserReady: update.browserReady ?? true,
+        browserEnabled: update.browserEnabled ?? true,
+        focusGateEnabled: update.focusGateEnabled ?? true,
         clickReady: update.clickReady ?? true,
         receiverId: update.receiverId,
         access,
@@ -155,6 +161,8 @@ export class PageRegistry {
     existing.runtime = update.runtime
     existing.permission = update.permission ?? 'granted'
     existing.browserReady = update.browserReady ?? true
+    existing.browserEnabled = update.browserEnabled ?? true
+    existing.focusGateEnabled = update.focusGateEnabled ?? true
     existing.clickReady = update.clickReady ?? true
     existing.receiverId = update.receiverId
     existing.access = access
@@ -190,6 +198,8 @@ export class PageRegistry {
       runtime: 'web',
       permission: 'unsupported',
       browserReady: false,
+      browserEnabled: true,
+      focusGateEnabled: true,
       clickReady: false,
       receiverId: undefined,
       access: local ? 'local' : 'remote',
@@ -238,6 +248,8 @@ export class PageRegistry {
       streams: page.streams,
       permission: page.permission,
       browserReady: page.browserReady,
+      browserEnabled: page.browserEnabled,
+      focusGateEnabled: page.focusGateEnabled,
       clickReady: page.clickReady,
     }))
   }

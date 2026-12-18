@@ -15,7 +15,7 @@ type WorkerContainer = Pick<
 >
 
 export interface NotificationWorker {
-  show(delivery: Delivery): Promise<ShowResult>
+  show(delivery: Delivery, enabled?: () => boolean): Promise<ShowResult>
   closeNotifications(): Promise<void>
   dispose(): void
 }
@@ -133,14 +133,15 @@ export function createNotificationWorker(options: WorkerOptions): NotificationWo
   registrar.start()
 
   return {
-    async show(delivery) {
+    async show(delivery, enabled) {
       const before = generation
       let current = usable()
       if (!disposed && current === null) {
         await waitForActive()
         current = usable()
       }
-      if (current === null || before !== generation) return { shown: false, reason: 'show-failed' }
+      if (current === null || before !== generation || enabled?.() === false)
+        return { shown: false, reason: 'show-failed' }
       return showDelivery(current, delivery, origin)
     },
     async closeNotifications() {

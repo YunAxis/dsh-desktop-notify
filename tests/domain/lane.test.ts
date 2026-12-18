@@ -242,6 +242,38 @@ describe('decideLane', () => {
     })
   })
 
+  it('honors the current browser opt-out without overriding other receivers', () => {
+    const optedOut = { ...focused, browserEnabled: false }
+    const other = page({ pageId: 'p_other' })
+    const input = { ...base, runtime: 'web' as const }
+    expect(decideLane({ ...input, pages: [optedOut, other] })).toEqual({
+      kind: 'browser',
+      pageId: other.pageId,
+    })
+    expect(decideLane({ ...input, pages: [optedOut] })).toEqual({
+      kind: 'native',
+      reason: 'browser-opted-out',
+    })
+    expect(decideLane({ ...input, pages: [{ ...optedOut, access: 'remote' }] })).toEqual({
+      kind: 'blocked',
+      reason: 'remote-native-blocked',
+      cause: 'browser-opted-out',
+    })
+  })
+
+  it('ignores focus only for the receiver that disabled its gate', () => {
+    const optOut = { ...focused, focusGateEnabled: false }
+    const other = page({ pageId: 'p_other', focused: true })
+    expect(decideLane({ ...base, runtime: 'web', pages: [optOut, other], mode: 'tab' })).toEqual({
+      kind: 'browser',
+      pageId: optOut.pageId,
+    })
+    expect(decideLane({ ...base, runtime: 'web', pages: [other], mode: 'tab' })).toEqual({
+      kind: 'silent',
+      reason: 'watching-tab',
+    })
+  })
+
   it('never silences in never mode', () => {
     expect(decideLane({ ...base, runtime: 'web', mode: 'never' })).toEqual({
       kind: 'browser',

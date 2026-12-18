@@ -3,11 +3,11 @@
 
 /**
  * The plugin page's own configuration form (the v2 `plugins.bundle.config`
- * seat). The page supplies the plugin switch and title; this form owns the
- * notification settings, the per-kind switches, and the permission status.
+ * seat). The page supplies the plugin switch and title; this component owns
+ * the host and per-kind form, the browser preferences, and permission status.
  *
- * Writes go through `ctx.configForms.get(entryId)` or the page-supplied form.
- * The fields are volatile, so the notifier observes a write without a remount.
+ * Host and per-kind writes go through `ctx.configForms.get(entryId)` or the
+ * page-supplied form. Browser-only writes use the page client's store.
  * All styling lives in `styles.ts`; view builders compose class names so the
  * page stays correct with or without dsh-claude-style installed.
  *
@@ -36,7 +36,7 @@ export function registerSettingsUi(ctx: ClientContext, options: SettingsUiOption
     ctx.configForms ?? serviceOf<{ get(id: string): ConfigFormLike }>(ctx, 'configForms')
   if (slots === undefined || forms === undefined) return false
   ensureStyles()
-  const Settings = createSettingsPage({ react: options.react, ctx, forms })
+  const Settings = createSettingsPage({ ...options, ctx, forms })
   try {
     ctx.effect(
       () =>

@@ -3,6 +3,10 @@
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type {
+  BrowserPreferences,
+  BrowserPreferencesStore,
+} from '../../src/client/browser-preferences.ts'
+import type {
   ClientContext,
   ConfigFormSnapshotLike,
   LocalizedText,
@@ -188,6 +192,56 @@ function hintTexts(tree: unknown): string[] {
   return collect(tree, (element) => element.props.className === 'ddn-row__hint').map(childText)
 }
 
+function setting(tree: unknown, field: string): HostElement | undefined {
+  return collect(tree, (element) => element.props['data-ddn-setting'] === field)[0]
+}
+
+function switchFields(tree: unknown): unknown[] {
+  return collect(tree, (element) => element.props.role === 'switch').map(
+    (element) => element.props['data-ddn-setting'],
+  )
+}
+
+function rowLabels(tree: unknown): string[] {
+  return collect(tree, (element) => element.props.className === 'ddn-row__label').map(childText)
+}
+
+function browserPreferencesFixture() {
+  let value: BrowserPreferences = { browserEnabled: true, focusGateEnabled: true }
+  let pageOnly: BrowserPreferences = { browserEnabled: false, focusGateEnabled: false }
+  let result: ReturnType<BrowserPreferencesStore['set']> = 'saved'
+  const listeners = new Set<(next: BrowserPreferences) => void>()
+  const update = (
+    next: BrowserPreferences,
+    unsaved: BrowserPreferences = { browserEnabled: false, focusGateEnabled: false },
+  ): void => {
+    value = next
+    pageOnly = unsaved
+    for (const listener of listeners) listener(value)
+  }
+  const store = {
+    get: () => value,
+    getPageOnly: () => pageOnly,
+    set: vi.fn<BrowserPreferencesStore['set']>((field, next) => {
+      update({ ...value, [field]: next }, { ...pageOnly, [field]: result === 'page-only' })
+      return result
+    }),
+    subscribe(listener) {
+      listeners.add(listener)
+      return () => listeners.delete(listener)
+    },
+    dispose: vi.fn(),
+  } satisfies BrowserPreferencesStore
+  return {
+    store,
+    update,
+    listeners,
+    setSaveResult(next: typeof result) {
+      result = next
+    },
+  }
+}
+
 function setupPermissionSettings(options: {
   readonly isSecureContext: boolean
   readonly permission: NotificationPermission | null
@@ -208,7 +262,15 @@ function setupPermissionSettings(options: {
         ? { resolveText: (text: LocalizedText) => text[language] }
         : test.ctx.get(name),
   }
-  return { ...test, ...renderRegistered(ctx, createMiniReact()), window, notification }
+  const preferences = browserPreferencesFixture()
+  return {
+    ...test,
+    ...renderRegistered(ctx, createMiniReact(), preferences.store),
+    reopen: () => renderRegistered(ctx, createMiniReact(), preferences.store).tree,
+    preferences,
+    window,
+    notification,
+  }
 }
 
 function permissionStatus(tree: unknown): HostElement | undefined {
@@ -294,6 +356,34 @@ afterEach(() => {
 })
 
 describe('settings form rendering', () => {
+  it('places the prerequisite indicator and each settings group in the requested order', () => {
+    const { tree } = setupPermissionSettings({ isSecureContext: true, permission: 'granted' })
+    if (!isElement(tree)) throw new Error('settings page did not render')
+    const [summary, host, browser, kinds] = tree.children
+    expect(tree.children).toHaveLength(4)
+    expect(collect(summary, (element) => element.props.role === 'status')).toHaveLength(1)
+    expect(
+      collect(summary, (element) => element.props.className === 'ddn-status__dot')[0]?.props,
+    ).toMatchObject({ 'data-tone': 'ok', 'aria-hidden': true })
+    const heading = (section: unknown) => {
+      const head = collect(section, (element) => element.props.className === 'ddn-card__head')[0]
+      return head?.children.filter(isElement).map((element) => [element.type, childText(element)])
+    }
+    expect(heading(host)).toEqual([
+      ['h3', '宿主配置'],
+      ['p', expect.stringContaining('远程浏览器通知失败不会回退到宿主原生通知')],
+    ])
+    expect(heading(browser)).toEqual([
+      ['h3', '当前浏览器配置'],
+      ['p', expect.stringContaining('当前浏览器的此站点')],
+    ])
+    expect(heading(kinds)).toEqual([['h3', '逐项通知配置']])
+    expect(switchFields(host)).toEqual(['browser', 'native', 'debug', 'api', 'activeIntegrations'])
+    expect(rowLabels(browser)).toEqual(['通知权限追踪', '当前浏览器通知开关'])
+    expect(switchFields(browser)).toEqual(['browserEnabled'])
+    expect(switchFields(kinds).slice(0, 2)).toEqual(['focusGateEnabled', 'types.startup.enabled'])
+  })
+
   it('renders one switch per kind and writes the whole types list', async () => {
     vi.stubGlobal('Notification', { permission: 'granted' })
     vi.stubGlobal('window', { addEventListener: vi.fn(), removeEventListener: vi.fn() })
@@ -316,10 +406,11 @@ describe('settings form rendering', () => {
       },
     }
     const test = fakeContext(snapshot)
-    const react = createMiniReact()
-    expect(registerSettingsUi(test.ctx, { react })).toBe(true)
-
-    const rendered = renderRegistered(test.ctx, react)
+    const rendered = renderRegistered(
+      test.ctx,
+      createMiniReact(),
+      browserPreferencesFixture().store,
+    )
     const tree = rendered.tree
     const rerender = rendered.rerender
     const browserSwitch = collect(
@@ -388,9 +479,11 @@ describe('settings form rendering', () => {
       writable: true,
       value: base,
     })
-    const react = createMiniReact()
-    expect(registerSettingsUi(test.ctx, { react })).toBe(true)
-    const rendered = renderRegistered(test.ctx, react)
+    const rendered = renderRegistered(
+      test.ctx,
+      createMiniReact(),
+      browserPreferencesFixture().store,
+    )
     const rerender = rendered.rerender
     const browserSwitch = () =>
       collect(rerender(), (element) => element.props['data-ddn-setting'] === 'browser')[0]
@@ -401,9 +494,10 @@ describe('settings form rendering', () => {
     const onClick = browserSwitch()?.props.onClick
     if (typeof onClick === 'function') onClick()
     expect(browserSwitch()?.props['aria-checked']).toBe('false')
+    expect(statusTexts(rerender())).not.toContain('已授权；宿主浏览器通知已关闭')
     await Promise.resolve()
 
-    // The write lands: the host now says false.
+    // The write lands: the indicator can now report the committed host value.
     test.update({
       status: 'ready',
       revision: 2,
@@ -411,6 +505,7 @@ describe('settings form rendering', () => {
       value: { ...base, browser: false },
     })
     expect(browserSwitch()?.props['aria-checked']).toBe('false')
+    expect(statusTexts(rerender())).toContain('已授权；宿主浏览器通知已关闭')
 
     // Another tab turns it back on. The old override must not hide it.
     test.update({
@@ -493,10 +588,8 @@ describe('settings form rendering', () => {
     const native = collect(tree, (element) => element.props['data-ddn-setting'] === 'native')[0]
     expect(native?.props['aria-checked']).toBe('false')
     expect(statusTexts(tree)).toContain('已授权')
-    expect(statusTexts(tree)).toContain('宿主已开启浏览器通知，当前浏览器已授权')
+    expect(statusTexts(tree)).toContain('宿主与当前浏览器均已开启通知，当前浏览器已授权')
     const words = collect(tree, () => true).map(childText)
-    expect(words).toContain('当前浏览器')
-    expect(words).toContain('宿主通知配置')
     expect(words.some((text) => text.includes('须保留 DSH 页面'))).toBe(true)
     expect(words.some((text) => text.includes('不检测实际弹窗、跳转或窗口置前'))).toBe(true)
   })
@@ -508,8 +601,11 @@ describe('settings form rendering', () => {
     const click = hostSwitch(test.tree)?.props.onClick
     if (typeof click === 'function') click()
     expect(test.set).toHaveBeenCalledWith('browser', false)
+    expect(test.preferences.store.set).not.toHaveBeenCalled()
     expect(test.notification.requestPermission).not.toHaveBeenCalled()
-    expect(hostSwitch(test.rerender())?.props['aria-checked']).toBe('false')
+    const tree = test.rerender()
+    expect(hostSwitch(tree)?.props['aria-checked']).toBe('false')
+    expect(setting(tree, 'browserEnabled')?.props['aria-checked']).toBe('true')
   })
 
   it('places active integrations below the API and saves them independently', async () => {
@@ -529,10 +625,8 @@ describe('settings form rendering', () => {
       'aria-checked': 'true',
       disabled: false,
     })
-    const hintId = integrationSwitch(test.tree)?.props['aria-describedby']
-    expect(typeof hintId).toBe('string')
-    const hint = collect(test.tree, (element) => element.props.id === hintId)[0]
-    expect(hint?.children.join('')).toContain('其他插件的可选联动')
+    expect(integrationSwitch(test.tree)?.props['aria-describedby']).toBeUndefined()
+    expect(hintTexts(test.tree).some((hint) => hint.includes('其他插件的可选联动'))).toBe(false)
     const click = integrationSwitch(test.tree)?.props.onClick
     if (typeof click === 'function') click()
     expect(test.set).toHaveBeenCalledExactlyOnceWith('activeIntegrations', false)
@@ -626,6 +720,23 @@ describe('settings form rendering', () => {
     )
   })
 
+  it('reports a rejected notification preference in the per-notification section', async () => {
+    const test = setupPermissionSettings({ isSecureContext: true, permission: 'granted' })
+    test.set.mockResolvedValueOnce(false)
+    const click = setting(test.tree, 'types.ralph.enabled')?.props.onClick
+    expect(typeof click).toBe('function')
+    if (typeof click === 'function') click()
+    await Promise.resolve()
+    const tree = test.rerender()
+    if (!isElement(tree)) throw new Error('settings page did not render')
+    const [, host, , kinds] = tree.children
+    expect(collect(host, (element) => element.props.role === 'alert')).toHaveLength(0)
+    expect(collect(kinds, (element) => element.props.role === 'alert').map(childText)).toEqual([
+      '保存被宿主拒绝，请重试。',
+    ])
+    expect(setting(tree, 'types.ralph.enabled')?.props['aria-checked']).toBe('true')
+  })
+
   it('still shows browser help with a read-only or unavailable host form', () => {
     const locked = setupPermissionSettings({
       isSecureContext: true,
@@ -638,6 +749,26 @@ describe('settings form rendering', () => {
     )[0]
     expect(browserSwitch?.props).toMatchObject({ 'aria-checked': 'true', disabled: true })
     expect(buttonLabels(locked.tree)).toContain('申请授权')
+    expect(setting(locked.tree, 'types.startup.enabled')?.props.disabled).toBe(true)
+    expect(setting(locked.tree, 'types.ralph.silence')?.props.disabled).toBe(true)
+    const hints = collect(locked.tree, (element) => element.props.className === 'ddn-hint').map(
+      childText,
+    )
+    expect(hints).toContain('当前无法编辑逐项设置。')
+    expect(hints).toContain('下方逐项设置保存在当前 DSH 配置档案，换用浏览器仍然生效。')
+    for (const field of ['browserEnabled', 'focusGateEnabled']) {
+      expect(setting(locked.tree, field)?.props.disabled).toBe(false)
+      const click = setting(locked.tree, field)?.props.onClick
+      if (typeof click === 'function') click()
+      expect(setting(locked.rerender(), field)?.props['aria-checked']).toBe('false')
+    }
+    expect(locked.preferences.store.set.mock.calls).toEqual([
+      ['browserEnabled', false],
+      ['focusGateEnabled', false],
+    ])
+    expect(locked.set).not.toHaveBeenCalled()
+    expect(locked.notification.requestPermission).not.toHaveBeenCalled()
+    expect(statusTexts(locked.rerender())).toContain('当前浏览器通知已关闭')
 
     const unavailable = setupPermissionSettings({
       isSecureContext: true,
@@ -645,7 +776,54 @@ describe('settings form rendering', () => {
       snapshot: { status: 'unavailable', writable: false },
     })
     expect(statusTexts(unavailable.tree)).toContain('已授权；宿主配置尚未读取')
-    expect(collect(unavailable.tree, (element) => element.props.role === 'switch')).toHaveLength(0)
+    expect(switchFields(unavailable.tree)).toEqual(['browserEnabled', 'focusGateEnabled'])
+  })
+
+  it('shows page-only save warnings near failed switches without changing host configuration', () => {
+    const test = setupPermissionSettings({ isSecureContext: true, permission: 'granted' })
+    const warnings = (tree: unknown) =>
+      collect(tree, (element) => element.props.className === 'ddn-warning').map(childText)
+    const toggle = (field: string) => {
+      const click = setting(test.rerender(), field)?.props.onClick
+      if (typeof click === 'function') click()
+    }
+    const warningText = '浏览器未能保存；本次更改仅在当前页面生效。'
+    expect(warnings(test.tree)).toEqual([])
+    test.preferences.setSaveResult('page-only')
+    toggle('browserEnabled')
+    expect(setting(test.rerender(), 'browserEnabled')?.props['aria-checked']).toBe('false')
+    toggle('focusGateEnabled')
+    expect(setting(test.rerender(), 'focusGateEnabled')?.props['aria-checked']).toBe('false')
+    expect(warnings(test.rerender())).toEqual([warningText, warningText])
+    const reopened = test.reopen()
+    expect(setting(reopened, 'browserEnabled')?.props['aria-checked']).toBe('false')
+    expect(warnings(reopened)).toEqual([warningText, warningText])
+
+    test.preferences.setSaveResult('saved')
+    toggle('focusGateEnabled')
+    expect(warnings(test.rerender())).toEqual([warningText])
+    test.preferences.update({ browserEnabled: true, focusGateEnabled: true })
+    expect(warnings(test.rerender())).toEqual([])
+    expect(setting(test.rerender(), 'browserEnabled')?.props['aria-checked']).toBe('true')
+    expect(test.set).not.toHaveBeenCalled()
+  })
+
+  it('reads preference updates and releases only the settings view subscription', () => {
+    const test = setupPermissionSettings({ isSecureContext: true, permission: 'granted' })
+    expect(test.preferences.listeners.size).toBe(1)
+    test.preferences.update({ browserEnabled: false, focusGateEnabled: false })
+    const updated = test.rerender()
+    expect(setting(updated, 'browserEnabled')?.props['aria-checked']).toBe('false')
+    expect(setting(updated, 'focusGateEnabled')?.props['aria-checked']).toBe('false')
+    expect(statusTexts(updated)).toContain('当前浏览器通知已关闭')
+    expect(setting(updated, 'types.ralph.silence')?.props.disabled).toBe(false)
+
+    test.rerender('summary')
+    expect(test.preferences.listeners.size).toBe(0)
+    test.preferences.update({ browserEnabled: true, focusGateEnabled: true })
+    expect(setting(test.rerender(), 'browserEnabled')?.props['aria-checked']).toBe('true')
+    expect(test.preferences.listeners.size).toBe(1)
+    expect(test.preferences.store.dispose).not.toHaveBeenCalled()
   })
 
   it('offers manual Windows Firefox guidance when this connection cannot write the preference', async () => {
@@ -667,12 +845,31 @@ describe('settings form rendering', () => {
     await vi.waitFor(() =>
       expect(hintTexts(test.rerender()).some((hint) => hint.includes('about:config'))).toBe(true),
     )
-    expect(buttonLabels(test.rerender())).not.toContain('设置并重启')
-    expect(statusTexts(test.rerender())).toContain('已授权；Firefox 通知点击尚未验证')
-    expect(hintTexts(test.rerender()).join('\n')).toContain(
+    const tree = test.rerender()
+    expect(buttonLabels(tree)).not.toContain('设置并重启')
+    expect(rowLabels(tree).slice(-4)).toEqual([
+      '通知权限追踪',
+      'Windows Firefox 兼容性',
+      '当前浏览器通知开关',
+      '当前浏览器总聚焦门控开关',
+    ])
+    expect(statusTexts(tree)).toContain('已开启并授权；Firefox 通知点击尚未验证')
+    expect(hintTexts(tree).join('\n')).toContain(
       'alerts.useSystemBackend.windows.notificationserver.enabled',
     )
     expect(fetch).toHaveBeenCalledTimes(1)
+  })
+
+  it.each([
+    'Mozilla/5.0 (X11; Linux x86_64) Firefox/128.0',
+    'Mozilla/5.0 (Windows NT 10.0) Chrome/143.0',
+  ])('does not render or read Firefox compatibility for %s', (userAgent) => {
+    vi.stubGlobal('navigator', { userAgent })
+    const fetch = vi.fn()
+    vi.stubGlobal('fetch', fetch)
+    const { tree } = setupPermissionSettings({ isSecureContext: true, permission: 'granted' })
+    expect(rowLabels(tree)).not.toContain('Windows Firefox 兼容性')
+    expect(fetch).not.toHaveBeenCalled()
   })
 
   it('never replaces the live browser permission with a late request result', async () => {
@@ -702,7 +899,8 @@ describe('settings form rendering', () => {
 function renderRegistered(
   base: ClientContext,
   react: ReturnType<typeof createMiniReact>,
-): { tree: unknown; rerender: () => unknown } {
+  browserPreferences: BrowserPreferencesStore,
+): { tree: unknown; rerender: (view?: string) => unknown } {
   let component: ((props: Record<string, unknown>) => unknown) | undefined
   const ctx: ClientContext = {
     ...base,
@@ -714,9 +912,9 @@ function renderRegistered(
       },
     },
   }
-  registerSettingsUi(ctx, { react })
+  expect(registerSettingsUi(ctx, { react, browserPreferences })).toBe(true)
   if (component === undefined) throw new Error('settings component not registered')
   const registered = component
-  const render = (): unknown => react.render(registered, { view: 'page' })
+  const render = (view = 'page'): unknown => react.render(registered, { view })
   return { tree: render(), rerender: render }
 }

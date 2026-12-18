@@ -249,6 +249,9 @@ export interface PageReport {
   readonly permission?: PagePermission
   /** False when this page cannot present through the browser lane. */
   readonly browserReady?: boolean
+  /** Browser-profile choices, independent of permission and readiness. */
+  readonly browserEnabled?: boolean | undefined
+  readonly focusGateEnabled?: boolean | undefined
   /** False for Windows Firefox where the active profile's click path is unknown. */
   readonly clickReady?: boolean | undefined
   /**
@@ -329,8 +332,11 @@ export interface PageStatus {
   readonly streams: number
   readonly seq: number
   readonly lastSeenAgeMs: number
+  readonly access?: 'local' | 'remote'
   readonly permission?: PagePermission
   readonly browserReady?: boolean
+  readonly browserEnabled?: boolean
+  readonly focusGateEnabled?: boolean
   readonly clickReady?: boolean
 }
 
@@ -395,6 +401,8 @@ export interface StatusSnapshot {
   readonly runtime: Runtime
   readonly startedAtMs: number
   readonly pages: readonly PageStatus[]
+  /** Remote or indeterminate access has been observed during this plugin instance. */
+  readonly nativeFallbackBlocked?: boolean
   readonly native: NativeStatus
   readonly counters: CounterSnapshot
   /** Frames the SSE hub refused because one page stopped reading. */

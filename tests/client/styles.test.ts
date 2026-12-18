@@ -16,6 +16,15 @@ describe('plugin page styles', () => {
     expect(STYLE_TEXT).not.toContain('transition: all')
   })
 
+  it('uses the warning token for decoration and a readable label token for the message', () => {
+    expect(STYLE_TEXT).toContain(
+      'border-inline-start: 2px solid var(--ddn-warning);\n  color: var(--ddn-text-2);',
+    )
+    expect(STYLE_TEXT).toContain(
+      '[data-ddn-ui] .ddn-status__text {\n  overflow: hidden;\n  color: var(--ddn-text-2);',
+    )
+  })
+
   it('animates the switch with transform, not layout offsets', () => {
     expect(STYLE_TEXT).toContain('transform: translateX(1rem)')
     expect(STYLE_TEXT).not.toContain('transition: left')

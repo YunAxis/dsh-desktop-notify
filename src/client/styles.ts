@@ -96,7 +96,7 @@ body[data-ds-dark-theme] [data-ddn-ui] {
   padding: 1.5rem 0 0.25rem;
 }
 
-[data-ddn-ui] .ddn-card:first-child .ddn-card__head {
+[data-ddn-ui] .ddn-card:first-of-type .ddn-card__head {
   padding-block-start: 0;
 }
 
@@ -112,17 +112,19 @@ body[data-ds-dark-theme] [data-ddn-ui] {
 [data-ddn-ui] .ddn-card__hint,
 [data-ddn-ui] .ddn-hint {
   margin: 0;
-  color: var(--ddn-text-3);
+  color: var(--ddn-text-2);
   font-size: 0.75rem;
   line-height: 1.125rem;
 }
 
-[data-ddn-ui] .ddn-card > .ddn-status {
-  padding-block-end: 0.5rem;
+[data-ddn-ui] .ddn-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
 }
 
-[data-ddn-ui] .ddn-summary {
-  padding: 0.5rem 0 0.75rem;
+[data-ddn-ui] .ddn-summary .ddn-status__text {
+  white-space: normal;
 }
 
 [data-ddn-ui] .ddn-row {
@@ -185,10 +187,6 @@ body[data-ds-dark-theme] [data-ddn-ui] {
   min-inline-size: 0;
   padding: 1rem 0;
   border-block-start: 0.5px solid var(--ddn-border-strong);
-}
-
-[data-ddn-ui] .ddn-kind-grid > .ddn-kind:first-child {
-  border-block-start: none;
 }
 
 [data-ddn-ui] .ddn-kind__label {
@@ -507,18 +505,28 @@ body[data-ds-dark-theme] [data-ddn-ui] {
 
 [data-ddn-ui] .ddn-status__text {
   overflow: hidden;
-  color: var(--ddn-text-3);
+  color: var(--ddn-text-2);
   font-size: 0.75rem;
   line-height: 1rem;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-[data-ddn-ui] .ddn-error {
+[data-ddn-ui] .ddn-error,
+[data-ddn-ui] .ddn-warning {
   margin: 0;
-  color: var(--ddn-danger);
   font-size: 0.75rem;
   line-height: 1.5;
+}
+
+[data-ddn-ui] .ddn-error {
+  color: var(--ddn-danger);
+}
+
+[data-ddn-ui] .ddn-warning {
+  padding-inline-start: 0.5rem;
+  border-inline-start: 2px solid var(--ddn-warning);
+  color: var(--ddn-text-2);
 }
 
 [data-ddn-ui] .ddn-note {

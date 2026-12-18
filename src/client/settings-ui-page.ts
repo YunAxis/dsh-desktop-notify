@@ -5,10 +5,11 @@
  * The settings page component.
  *
  * The shell registers this component in the `plugins.bundle.config` seat. It
- * owns the hook order and composes the form state, permission watcher, Firefox
- * preference and optimistic writer into the pure view builders.
+ * owns the hook order and composes the host form, browser preferences,
+ * permission watcher, and Firefox compatibility state into the view.
  */
 
+import type { BrowserPreferences, BrowserPreferencesStore } from './browser-preferences.ts'
 import { type ClientContext, type ConfigFormLike, type LocaleLike, serviceOf } from './dsh-ctx.ts'
 import { isFirefoxOnWindows } from './firefox-pref.ts'
 import {
@@ -18,7 +19,7 @@ import {
 } from './permission-state.ts'
 import { firefoxStatus, useFirefoxPref } from './settings-ui-firefox.ts'
 import { useSettingsForm } from './settings-ui-form.ts'
-import { deriveFirefoxCompatibility, deriveSettingsView } from './settings-ui-model.ts'
+import { deriveFirefoxCompatibility, deriveSettingsView, hostValueOf } from './settings-ui-model.ts'
 import type { PageFormLike, ReactLike } from './settings-ui-types.ts'
 import { renderSettingsView } from './settings-ui-view.ts'
 import { useSettingsWriter } from './settings-ui-writer.ts'
@@ -27,6 +28,7 @@ export interface SettingsPageOptions {
   readonly react: ReactLike
   readonly ctx: ClientContext
   readonly forms: { get(id: string): ConfigFormLike | null }
+  readonly browserPreferences: BrowserPreferencesStore
 }
 
 function useSettingsLocale(React: ReactLike, ctx: ClientContext, visible: boolean) {
@@ -70,17 +72,36 @@ function useBrowserPermission(React: ReactLike, visible: boolean) {
   }
 }
 
+function useBrowserPreferences(React: ReactLike, store: BrowserPreferencesStore, visible: boolean) {
+  const read = () => ({ value: store.get(), pageOnly: store.getPageOnly() })
+  const [local, setLocal] = React.useState(read)
+  React.useEffect(() => {
+    if (!visible) return
+    const sync = (): void => setLocal(read())
+    const off = store.subscribe(sync)
+    sync()
+    return off
+  }, [store, visible])
+  return {
+    ...local,
+    set(field: keyof BrowserPreferences, next: boolean): void {
+      store.set(field, next)
+    },
+  }
+}
+
 /** Build the registered settings component; React is passed through from the shell. */
 export function createSettingsPage(
   options: SettingsPageOptions,
 ): (props: { readonly view?: string; readonly form?: PageFormLike }) => unknown {
-  const { react: React, ctx, forms } = options
+  const { react: React, ctx, forms, browserPreferences } = options
 
   function Settings(props: { readonly view?: string; readonly form?: PageFormLike }): unknown {
     const form = useSettingsForm(React, { ctx, form: props.form, forms })
     const visible = props.view !== 'summary'
     const locale = useSettingsLocale(React, ctx, visible)
     const permission = useBrowserPermission(React, visible)
+    const preferences = useBrowserPreferences(React, browserPreferences, visible)
     const firefox = useFirefoxPref(React, visible)
     const writer = useSettingsWriter(React, {
       form: props.form,
@@ -112,16 +133,24 @@ export function createSettingsPage(
       react: React,
       permission: permission.state,
       permissionBusy: permission.busy,
+      browserPreferences: preferences.value,
+      pageOnly: preferences.pageOnly,
       host,
+      hostBrowser:
+        form.snapshot === null || form.incoming?.status === 'unavailable'
+          ? null
+          : hostValueOf('browser', form.snapshot.value ?? {}) === true,
       resolveText: (text) => locale?.resolveText?.(text) ?? text.zh,
       hostMessage,
       busy: writer.busy,
-      hostError: writer.error,
+      hostError: writer.error?.field === 'types' ? null : (writer.error?.message ?? null),
+      kindError: writer.error?.field === 'types' ? writer.error.message : null,
       firefoxError: firefox.error,
       firefox: deriveFirefoxCompatibility(isFirefoxOnWindows(), firefox.firefox),
       firefoxBusy: firefox.busy,
       firefoxStatus: firefoxStatus(firefox.firefox),
       onRequestPermission: permission.request,
+      onBrowserPreference: preferences.set,
       onSwitch: writer.setSwitch,
       onKind: writer.setKind,
       onToggleFirefox: firefox.toggle,

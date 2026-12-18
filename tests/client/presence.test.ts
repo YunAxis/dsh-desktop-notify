@@ -82,6 +82,37 @@ describe('createPresence', () => {
     expect(sent[1]?.report.focused).toBe(false)
   })
 
+  it('reports browser choices independently of permission, readiness and attention', () => {
+    const sent: PageReport[] = []
+    let enabled = false
+    const presence = createPresence({
+      pageId: 'p_0123456789abcdef',
+      runtime: 'web',
+      document: new FakeDocument(),
+      window: new FakeWindow(),
+      location: { pathname: '/', search: '', hash: '' },
+      getSessionId: () => null,
+      getPermission: () => 'granted',
+      getBrowserReady: () => true,
+      getBrowserEnabled: () => enabled,
+      getFocusGateEnabled: () => enabled,
+      send: (report) => sent.push(report),
+    })
+    presence.refresh()
+    expect(sent[0]).toMatchObject({
+      browserEnabled: false,
+      focusGateEnabled: false,
+      permission: 'granted',
+      browserReady: true,
+      beat: true,
+    })
+    enabled = true
+    presence.refresh()
+    expect(sent[1]).not.toHaveProperty('browserEnabled')
+    expect(sent[1]).not.toHaveProperty('focusGateEnabled')
+    presence.dispose()
+  })
+
   it('never reports focused while the page is hidden', () => {
     const { document, window, sent } = presenceFixture()
     document.visibilityState = 'hidden'

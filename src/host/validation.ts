@@ -37,6 +37,8 @@ const PageReportSchema = z
     receiverId: z.string().regex(RECEIVER_ID_PATTERN).optional(),
     permission: z.enum(PAGE_PERMISSIONS).default('granted'),
     browserReady: z.boolean().default(true),
+    browserEnabled: z.boolean().optional(),
+    focusGateEnabled: z.boolean().optional(),
     clickReady: z.boolean().optional(),
     resume: z.boolean().optional().default(false),
     beat: z.boolean().optional().default(false),

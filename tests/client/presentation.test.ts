@@ -34,6 +34,16 @@ describe('presentDelivery', () => {
     expect(onUnavailable).not.toHaveBeenCalled()
   })
 
+  it('honors a browser opt-out even when a delivery was already queued', async () => {
+    const worker = { show: vi.fn(async () => ({ shown: true as const })) }
+    const page = { ...failedPageNotifier(), show: vi.fn(failedPageNotifier().show) }
+    const onUnavailable = vi.fn()
+    await presentDelivery('web', delivery, page, onUnavailable, worker, () => false)
+    expect(page.show).not.toHaveBeenCalled()
+    expect(worker.show).not.toHaveBeenCalled()
+    expect(onUnavailable).not.toHaveBeenCalled()
+  })
+
   it('reports the lane unavailable when the web worker is also missing', async () => {
     const onUnavailable = vi.fn()
     await presentDelivery('web', delivery, failedPageNotifier(), onUnavailable)

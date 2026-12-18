@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 苏拾柒 and 沐云Mvyvn
 
+import type { BrowserPreferencesStore } from './browser-preferences.ts'
 import type { ClientContext } from './dsh-ctx.ts'
 import {
   type PermissionState,
@@ -19,6 +20,7 @@ export {
 
 export interface PermissionPromptOptions {
   readonly request?: () => Promise<PermissionState>
+  readonly browserPreferences?: Pick<BrowserPreferencesStore, 'get' | 'subscribe'>
 }
 
 type PromptState = Exclude<PermissionState, 'granted' | 'unsupported'>
@@ -210,6 +212,7 @@ function startPrompt(
   win: Window,
   doc: Document,
   request: () => Promise<PermissionState>,
+  browserPreferences: PermissionPromptOptions['browserPreferences'],
 ): () => void {
   const cache = createDismissalCache(win)
   let mounted: ReturnType<typeof createDialog> | null = null
@@ -226,7 +229,11 @@ function startPrompt(
 
   function reconcile(state: PermissionState): void {
     if (disposed) return
-    if (cache.hides(state) || !isPromptState(state)) {
+    if (
+      browserPreferences?.get().browserEnabled === false ||
+      cache.hides(state) ||
+      !isPromptState(state)
+    ) {
       close()
       return
     }
@@ -243,7 +250,7 @@ function startPrompt(
 
   function act(action: PromptAction): void {
     const live = readPermissionState()
-    if (live !== currentState) {
+    if (browserPreferences?.get().browserEnabled === false || live !== currentState) {
       reconcile(live)
       return
     }
@@ -278,9 +285,11 @@ function startPrompt(
   win.addEventListener('pageshow', onForeground)
   doc.addEventListener('visibilitychange', onForeground)
   const stopWatch = watchPermission(reconcile)
+  const stopPreferences = browserPreferences?.subscribe(() => reconcile(readPermissionState()))
   return () => {
     disposed = true
     stopWatch()
+    stopPreferences?.()
     doc.removeEventListener('visibilitychange', onForeground)
     win.removeEventListener('pageshow', onForeground)
     win.removeEventListener('focus', onForeground)
@@ -291,8 +300,16 @@ function startPrompt(
 
 const promptOwners = new WeakMap<Document, { users: number; readonly dispose: () => void }>()
 
-function retainPrompt(win: Window, doc: Document, request: () => Promise<PermissionState>) {
-  const owner = promptOwners.get(doc) ?? { users: 0, dispose: startPrompt(win, doc, request) }
+function retainPrompt(win: Window, doc: Document, options: PermissionPromptOptions) {
+  const owner = promptOwners.get(doc) ?? {
+    users: 0,
+    dispose: startPrompt(
+      win,
+      doc,
+      options.request ?? requestNotificationPermission,
+      options.browserPreferences,
+    ),
+  }
   promptOwners.set(doc, owner)
   owner.users += 1
   let released = false
@@ -316,8 +333,5 @@ export function installPermissionPrompt(
     return
   const doc = document
   const win = window
-  ctx.effect(
-    () => retainPrompt(win, doc, options.request ?? requestNotificationPermission),
-    'dsh-desktop-notify: permission prompt',
-  )
+  ctx.effect(() => retainPrompt(win, doc, options), 'dsh-desktop-notify: permission prompt')
 }

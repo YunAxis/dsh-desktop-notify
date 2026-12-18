@@ -48,6 +48,16 @@ describe('parsePageReport', () => {
     expect(parsePageReport({ ...validReport, clickReady: 'yes' }).ok).toBe(false)
   })
 
+  it('accepts browser switches but never a client locality assertion', () => {
+    const switches = { browserEnabled: false, focusGateEnabled: false }
+    expect(parsePageReport({ ...validReport, ...switches })).toMatchObject({
+      ok: true,
+      value: switches,
+    })
+    expect(parsePageReport({ ...validReport, focusGateEnabled: 'false' }).ok).toBe(false)
+    expect(parsePageReport({ ...validReport, ...switches, access: 'local' }).ok).toBe(false)
+  })
+
   it('takes the liveness beat flag and defaults it to a user event', () => {
     const beat = parsePageReport({ ...validReport, beat: true })
     expect(beat.ok).toBe(true)
