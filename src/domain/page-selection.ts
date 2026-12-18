@@ -13,11 +13,16 @@
 
 import { LIMITS, type PagePermission } from '../shared/contract.ts'
 
+/** Transport locality observed by the host, not a user identity. */
+export type PageAccess = 'local' | 'remote'
+
 /** The page facts delivery and silence decisions need. */
 export interface DeliveryPage {
   readonly pageId: string
   readonly receiverId?: string | undefined
-  /** Only a loopback Desktop report can belong to the host's native surface. */
+  /** Missing locality is not proof of a local receiver. */
+  readonly access?: PageAccess
+  /** Only the local Desktop renderer can share the host's native surface. */
   readonly hostDesktop?: boolean
   readonly focused: boolean
   readonly sessionId: string | null
@@ -38,7 +43,7 @@ export interface DeliveryPage {
 
 /** Unknown receivers stay page-local, rather than being merged by network address. */
 export function receiverKey(page: DeliveryPage): string {
-  return page.receiverId ?? page.pageId
+  return `${page.access === 'local' ? 'local' : 'remote'}:${page.receiverId ?? page.pageId}`
 }
 
 /** Elapsed time clamped at zero, so a clock jump cannot look like the future. */

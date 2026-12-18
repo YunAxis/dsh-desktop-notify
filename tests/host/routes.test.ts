@@ -498,6 +498,29 @@ describe('page reports and acknowledgements', () => {
     expect(await response.json()).toEqual({ accepted: true })
   })
 
+  it('separates a direct local report from a forwarded report with the same owner', async () => {
+    const w = await world()
+    const localId = 'p_0123456789abcdef'
+    const remoteId = 'p_fedcba9876543210'
+    const headers = { ...ownerClient, origin: w.base, 'content-type': 'application/json' }
+    for (const [pageId, forwarded] of [
+      [localId, false],
+      [remoteId, true],
+    ] as const) {
+      const response = await fetch(`${w.base}/dnotify/pages/report`, {
+        method: 'POST',
+        headers: { ...headers, ...(forwarded ? { 'x-forwarded-for': '192.0.2.9' } : {}) },
+        body: reportBody({ pageId, runtime: 'desktop' }),
+      })
+      expect(response.status).toBe(200)
+      expect(w.registry.deliveryPages().find((page) => page.pageId === pageId)).toMatchObject({
+        access: forwarded ? 'remote' : 'local',
+        hostDesktop: !forwarded,
+      })
+      expect(w.registry.remoteObserved).toBe(forwarded)
+    }
+  })
+
   it('does not ask a page that never held a stream', async () => {
     const w = await world()
     const response = await fetch(`${w.base}/dnotify/pages/report`, {

@@ -13,7 +13,7 @@ import { CHATGPT_CHECK_QUERY } from '../../shared/contract.ts'
 import type { WebRouteLike } from '../dsh.ts'
 import { type PageRegistry, parsePageId } from '../page-registry.ts'
 import type { SseHub } from '../sse-channel.ts'
-import { requestUrl, sendProblem } from './http.ts'
+import { isDirectHostRequest, requestUrl, sendProblem } from './http.ts'
 
 const SEQ_PATTERN = /^(0|[1-9][0-9]{0,15})$/
 
@@ -43,7 +43,7 @@ export function createEventsHandler(
       sendProblem(res, 'body-invalid', 'seq 必须是非负整数。', '/dnotify/events')
       return
     }
-    if (!registry.attach(pageId)) {
+    if (!registry.attach(pageId, isDirectHostRequest(req))) {
       sendProblem(res, 'server-busy', '页面数量已达上限，请关闭闲置标签后重试。', '/dnotify/events')
       return
     }

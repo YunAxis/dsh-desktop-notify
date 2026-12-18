@@ -157,6 +157,22 @@ export function isLoopbackRequest(req: IncomingMessage): boolean {
   return address.startsWith('127.') || address.startsWith('::ffff:127.')
 }
 
+/** A page is local only with both loopback transport and a loopback authority. */
+export function isDirectHostRequest(req: IncomingMessage): boolean {
+  if (!isLoopbackRequest(req)) return false
+  const authority = headerValue(req, 'host')
+  if (authority === undefined || /[\s\\/?#@%]/.test(authority)) return false
+  try {
+    const { hostname } = new URL(`http://${authority}`)
+    const privateName = (name: string): boolean =>
+      name === 'localhost' || name === '[::1]' || /^127(?:\.\d{1,3}){3}$/.test(name)
+    const origin = headerValue(req, 'origin')
+    return privateName(hostname) && (origin === undefined || privateName(new URL(origin).hostname))
+  } catch {
+    return false
+  }
+}
+
 /** A body read outcome. */
 export type BodyRead =
   | { readonly ok: true; readonly text: string }

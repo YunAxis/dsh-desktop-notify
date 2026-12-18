@@ -72,7 +72,8 @@ function setup(
     show: vi.fn(async () => ({ ok: true as const })),
     dispose: vi.fn(async () => undefined),
   } as unknown as NotificationBackend & { show: ReturnType<typeof vi.fn> }
-  const native: NativePort = { backend, ensureAvailable: async () => true }
+  const ensureAvailable = vi.fn(async () => true)
+  const native: NativePort = { backend, ensureAvailable }
   const token = createTokenService({
     secret: new Uint8Array(32).fill(9),
     audience: ORIGIN,
@@ -100,6 +101,7 @@ function setup(
     backend,
     token,
     metrics,
+    ensureAvailable,
     notifier,
     setRuntime: (next: Runtime) => {
       current = next
@@ -111,15 +113,12 @@ function setup(
 }
 
 function attach(registry: PageRegistry, sessionId: string | null, focused = true): void {
-  registry.attach(pageId)
-  registry.report(pageId, {
-    seq: 1,
-    focused,
-    visibility: 'visible',
-    sessionId,
-    path: '/',
-    runtime: 'web',
-  })
+  registry.attach(pageId, true)
+  registry.report(
+    pageId,
+    { seq: 1, focused, visibility: 'visible', sessionId, path: '/', runtime: 'web' },
+    true,
+  )
 }
 
 describe('createNotifier', () => {
@@ -164,6 +163,54 @@ describe('createNotifier', () => {
     expect(item.targetKind).toBe('session')
     expect(test.metrics.snapshot()).toMatchObject({ deliveries: 1, native: 1, browser: 0 })
   })
+
+  it.each([false, true])(
+    'never takes a failed remote browser to native (mixed: %s)',
+    async (mixed) => {
+      const test = setup()
+      const issue = vi.spyOn(test.token, 'issue')
+      const remoteId = makePageId(() => 0x34 / 256)
+      if (mixed) {
+        attach(test.registry, 'session-b', false)
+        test.registry.report(
+          pageId,
+          {
+            seq: 2,
+            focused: false,
+            visibility: 'hidden',
+            sessionId: 'session-b',
+            path: '/',
+            runtime: 'web',
+            permission: 'denied',
+          },
+          true,
+        )
+      }
+      const remote = {
+        seq: 1,
+        focused: false,
+        visibility: 'hidden',
+        sessionId: 'session-a',
+        path: '/',
+        runtime: 'web',
+      } as const
+      test.registry.attach(remoteId, false)
+      test.registry.report(remoteId, remote)
+      expect(await test.notifier.notify(intent)).toEqual({ lane: 'browser', delivered: true })
+      expect(test.hub.send).toHaveBeenCalledExactlyOnceWith(remoteId, expect.any(Object))
+      test.registry.report(remoteId, { ...remote, seq: 2, browserReady: false })
+      const blocked = { lane: 'browser', delivered: false, reason: 'remote-native-blocked' }
+      expect(await test.notifier.notify(intent)).toEqual(blocked)
+      test.registry.detach(remoteId)
+      test.advance(LIMITS.pageIdleMs + 1)
+      expect(test.registry.prune()).toBe(1)
+      expect(test.notifier.enqueue(intent)).toEqual({ ...blocked, queued: false })
+      expect(test.ensureAvailable).not.toHaveBeenCalled()
+      expect(issue).not.toHaveBeenCalled()
+      expect(test.backend.show).not.toHaveBeenCalled()
+      expect(test.hub.send).toHaveBeenCalledOnce()
+    },
+  )
 
   it('forwards the logo path to the native backend', async () => {
     const test = setup('web', {}, '/assets/deepseek-whale.png')

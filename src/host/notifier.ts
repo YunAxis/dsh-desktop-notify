@@ -323,12 +323,22 @@ function resolve(
     mode: setting.silence,
     browser: deps.config.browser,
     pages: deps.registry.deliveryPages(),
+    remoteObserved: deps.registry.remoteObserved,
     now: deps.now(),
   })
 
   if (lane.kind === 'silent') {
     deps.log.debug({ lane: 'silent', reason: lane.reason, kind: intent.kind }, 'lane.decided')
     return { kind: 'done', outcome: { lane: 'silent', delivered: false, reason: lane.reason } }
+  }
+
+  if (lane.kind === 'blocked') {
+    deps.metrics.increment('dropped')
+    deps.log.debug(
+      { kind: intent.kind, reason: lane.reason, cause: lane.cause },
+      'delivery.browser-dropped',
+    )
+    return { kind: 'done', outcome: { lane: 'browser', delivered: false, reason: lane.reason } }
   }
 
   const prepared = prepare(deps)

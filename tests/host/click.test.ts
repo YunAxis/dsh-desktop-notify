@@ -217,7 +217,7 @@ describe('createActivateHandler', () => {
 
   it('keeps the token spent when a raised desktop window outlives a failed delivery', async () => {
     const test = activateSetup('desktop')
-    test.registry.attach(pageId)
+    test.registry.attach(pageId, true)
     test.registry.report(
       pageId,
       {
