@@ -209,7 +209,9 @@ describe('decideLane', () => {
   it('does not treat remote expiry, closing tabs, or a remaining local page as native authority', () => {
     const local = page({ pageId: 'p_local', permission: 'denied' })
     for (const pages of [[], [local]]) {
-      expect(decideLane({ ...base, runtime: 'web', pages, remoteObserved: true })).toMatchObject({
+      expect(
+        decideLane({ ...base, runtime: 'web', pages, nativeFallbackBlocked: true }),
+      ).toMatchObject({
         kind: 'blocked',
         reason: 'remote-native-blocked',
       })

@@ -73,7 +73,8 @@ function setup(
     dispose: vi.fn(async () => undefined),
   } as unknown as NotificationBackend & { show: ReturnType<typeof vi.fn> }
   const ensureAvailable = vi.fn(async () => true)
-  const native: NativePort = { backend, ensureAvailable }
+  const allowFallback = vi.fn(() => true)
+  const native: NativePort = { backend, allowFallback, ensureAvailable }
   const token = createTokenService({
     secret: new Uint8Array(32).fill(9),
     audience: ORIGIN,
@@ -101,6 +102,7 @@ function setup(
     backend,
     token,
     metrics,
+    allowFallback,
     ensureAvailable,
     notifier,
     setRuntime: (next: Runtime) => {
@@ -212,6 +214,35 @@ describe('createNotifier', () => {
     },
   )
 
+  it('does not assume a deployment is local just because there are no pages', async () => {
+    const test = setup()
+    const issue = vi.spyOn(test.token, 'issue')
+    test.allowFallback.mockReturnValue(false)
+    expect(await test.notifier.notify(intent)).toEqual({
+      lane: 'browser',
+      delivered: false,
+      reason: 'remote-native-blocked',
+    })
+    expect(test.ensureAvailable).not.toHaveBeenCalled()
+    expect(issue).not.toHaveBeenCalled()
+    expect(test.backend.show).not.toHaveBeenCalled()
+  })
+
+  it('rechecks the boundary after waiting for the native backend probe', async () => {
+    const test = setup()
+    const availability = Promise.withResolvers<boolean>()
+    test.ensureAvailable.mockReturnValue(availability.promise)
+    const pending = test.notifier.notify(intent)
+    test.registry.attach(pageId, false)
+    availability.resolve(true)
+    expect(await pending).toEqual({
+      lane: 'native',
+      delivered: false,
+      reason: 'remote-native-blocked',
+    })
+    expect(test.backend.show).not.toHaveBeenCalled()
+  })
+
   it('forwards the logo path to the native backend', async () => {
     const test = setup('web', {}, '/assets/deepseek-whale.png')
     await test.notifier.notify(intent)
@@ -289,6 +320,7 @@ describe('createNotifier', () => {
       metrics: test.metrics,
       native: {
         backend: test.backend,
+        allowFallback: test.allowFallback,
         ensureAvailable: async () => {
           launch = 'unavailable'
           return true
@@ -400,7 +432,11 @@ describe('createNotifier', () => {
       token: test.token,
       deepLink,
       metrics: test.metrics,
-      native: { backend: null, ensureAvailable: async () => true },
+      native: {
+        backend: null,
+        allowFallback: test.allowFallback,
+        ensureAvailable: async () => true,
+      },
       config,
       now: () => NOW,
       log: logger,
@@ -424,6 +460,7 @@ describe('createNotifier', () => {
       metrics: test.metrics,
       native: {
         backend: { ...test.backend, kind: 'linux-dbus' } as NotificationBackend,
+        allowFallback: test.allowFallback,
         ensureAvailable: async () => false,
       },
       config,
@@ -445,7 +482,11 @@ describe('createNotifier', () => {
       token: test.token,
       deepLink,
       metrics: test.metrics,
-      native: { backend: test.backend, ensureAvailable: async () => false },
+      native: {
+        backend: test.backend,
+        allowFallback: test.allowFallback,
+        ensureAvailable: async () => false,
+      },
       config,
       now: () => NOW,
       log: logger,
@@ -476,7 +517,7 @@ describe('createNotifier', () => {
       token: test.token,
       deepLink,
       metrics: test.metrics,
-      native: { backend, ensureAvailable: async () => false },
+      native: { backend, allowFallback: test.allowFallback, ensureAvailable: async () => false },
       config,
       now: () => NOW,
       log: logger,

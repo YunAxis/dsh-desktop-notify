@@ -40,6 +40,8 @@ import type { TokenService } from './token.ts'
 /** The native channel as the notifier sees it. */
 export interface NativePort {
   readonly backend: NotificationBackend | null
+  /** Both the listener and advertised entry use a loopback authority. */
+  allowFallback(): boolean
   /** Probe once (cached by the caller) and report whether `show` can work. */
   ensureAvailable(): Promise<boolean>
 }
@@ -187,6 +189,10 @@ function activationUrlFor(
   return `${deps.origin().replace(/\/+$/, '')}/dnotify/activate?t=${encodeURIComponent(token)}`
 }
 
+function isNativeFallbackBlocked(deps: NotifierDeps): boolean {
+  return deps.registry.remoteObserved || !deps.native.allowFallback()
+}
+
 async function showNative(
   deps: NotifierDeps,
   intent: NotificationIntent,
@@ -195,6 +201,14 @@ async function showNative(
   laneReason: NativeReason,
 ): Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: string }> {
   const available = await deps.native.ensureAvailable()
+  if (isNativeFallbackBlocked(deps)) {
+    deps.metrics.increment('dropped')
+    deps.log.debug(
+      { kind: intent.kind, reason: 'remote-native-blocked' },
+      'delivery.native-dropped',
+    )
+    return { ok: false, reason: 'remote-native-blocked' }
+  }
   if (!available) {
     // A Windows probe performs an extra PowerShell start and can fail
     // transiently. Dropping on that first answer loses a real event even
@@ -323,7 +337,7 @@ function resolve(
     mode: setting.silence,
     browser: deps.config.browser,
     pages: deps.registry.deliveryPages(),
-    remoteObserved: deps.registry.remoteObserved,
+    nativeFallbackBlocked: isNativeFallbackBlocked(deps),
     now: deps.now(),
   })
 

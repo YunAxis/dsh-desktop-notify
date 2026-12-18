@@ -10,8 +10,8 @@ import { restartFirefox } from '../firefox-restart.ts'
 import type { RateLimiter } from '../rate-limit.ts'
 import { remoteKey } from './admission.ts'
 import {
+  isDirectHostRequest,
   isJsonContentType,
-  isLoopbackRequest,
   parseJson,
   readBoundedBody,
   sendJson,
@@ -98,7 +98,7 @@ export function createFirefoxPrefHandler(deps: FirefoxPrefRouteDeps): WebRouteLi
     }
 
     const { action, restart, reopenUrl } = request
-    const local = isLoopbackRequest(req)
+    const local = isDirectHostRequest(req)
     if (action === 'status' || !local) {
       const snapshot = deps.manager.status({ local })
       sendJson(

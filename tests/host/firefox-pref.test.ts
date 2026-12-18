@@ -286,17 +286,22 @@ describe('Firefox preference manager', () => {
     expect(await readFile(target, 'utf8')).toBe(original)
   })
 
-  it('does not write when the browser is on another device', async () => {
+  it('neither exposes nor changes the local profile to a remote browser', async () => {
     const { root, user } = await fixture(true)
     const before = await readFile(user, 'utf8')
-    const result = manager(root).apply('set', { local: false })
-    expect(result.profilePath).toBeNull()
-    expect(result.snapshot).toMatchObject({
-      available: true,
+    const pref = manager(root)
+    expect(pref.status()).toMatchObject({ available: true, profile: 'default' })
+    const remote = pref.status({ local: false })
+    expect(remote).toMatchObject({
+      available: false,
+      profile: null,
       writable: false,
       local: false,
       reason: 'remote',
     })
+    const result = pref.apply('set', { local: false })
+    expect(result.profilePath).toBeNull()
+    expect(result.snapshot).toEqual(remote)
     expect(await readFile(user, 'utf8')).toBe(before)
   })
 

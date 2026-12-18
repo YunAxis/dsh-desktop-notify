@@ -145,6 +145,29 @@ describe('PageRegistry', () => {
     ])
   })
 
+  it('publishes only the latest browser choices and keeps legacy reports enabled', () => {
+    const registry = new PageRegistry({ now: clock().now })
+    registry.attach(pageA)
+    registry.report(pageA, report(1))
+    expect(registry.bestPage()?.pageId).toBe(pageA)
+    registry.report(
+      pageA,
+      report(3, { browserEnabled: false, focusGateEnabled: false, beat: true }),
+    )
+    expect(registry.report(pageA, report(2)).accepted).toBe(false)
+    expect(registry.bestPage()).toBeUndefined()
+    expect(registry.deliveryPages()[0]).toMatchObject({
+      browserEnabled: false,
+      focusGateEnabled: false,
+    })
+    registry.report(pageA, report(4, { beat: true }))
+    expect(registry.bestPage()).toMatchObject({
+      pageId: pageA,
+      browserEnabled: true,
+      focusGateEnabled: true,
+    })
+  })
+
   it('recognizes a Desktop renderer only with local transport', () => {
     const times = clock()
     const registry = new PageRegistry({ now: times.now })

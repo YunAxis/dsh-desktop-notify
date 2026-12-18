@@ -21,8 +21,8 @@ export const SETTINGS_COPY = {
   },
   hostTitle: { zh: '宿主配置', en: 'Host settings' },
   hostHint: {
-    zh: '管线开关对整个 DSH 宿主生效。原生后备仅用于本机访问；观察到远程访问后，即使本机也有页面，远程浏览器通知失败不会回退到宿主原生通知。',
-    en: 'The pipeline switches apply to the entire DSH host. Native fallback is local only. After remote access is observed, a remote browser failure never falls back to the host, even if a local page is open.',
+    zh: '管线开关对整个 DSH 宿主生效。原生后备仅用于本机部署；远程浏览器通知失败不会回退到宿主原生通知，即使本机也有页面。',
+    en: 'The pipeline switches apply to the entire DSH host. Native fallback is only for local deployments. Remote browser failures never fall back to host notifications, even if a local page is open.',
   },
   hostBrowser: { zh: '浏览器通知管线总开关', en: 'Browser notification pipeline' },
   hostNative: { zh: '原生通知管线总开关', en: 'Native notification pipeline' },

@@ -18,7 +18,7 @@ import type { Runtime } from '../../shared/contract.ts'
 import type { PeerScope, WebRouteLike } from '../dsh.ts'
 import type { RateLimiter } from '../rate-limit.ts'
 import { remoteKey } from './admission.ts'
-import { isLoopbackRequest, sendEmpty, sendProblem } from './http.ts'
+import { isDirectHostRequest, sendEmpty, sendProblem } from './http.ts'
 
 /** Dependencies of the raise route. */
 export interface RaiseRouteDeps {
@@ -37,7 +37,7 @@ export function createRaiseHandler(deps: RaiseRouteDeps): WebRouteLike['handler'
       sendProblem(res, 'forbidden', '仅本机所有者可唤起桌面窗口。', '/dnotify/raise')
       return
     }
-    if (!isLoopbackRequest(req)) {
+    if (!isDirectHostRequest(req)) {
       sendProblem(res, 'forbidden', '仅宿主本机可唤起桌面窗口。', '/dnotify/raise')
       return
     }

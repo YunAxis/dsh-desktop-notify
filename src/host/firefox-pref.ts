@@ -476,18 +476,20 @@ export function createFirefoxPrefManager(options: FirefoxPrefOptions = {}): Fire
   const env = options.env ?? process.env
   const supported = platform === 'win32'
   const root = options.root ?? (supported ? rootFor(home, env) : null)
-  const lookup = (): ProfileLookup =>
-    root === null || !supported ? { profiles: [], rejectedDefault: false } : profilesOf(root)
+  const lookup = (local: boolean): ProfileLookup =>
+    !local || root === null || !supported
+      ? { profiles: [], rejectedDefault: false }
+      : profilesOf(root)
 
   return {
     status(statusOptions = {}) {
       const local = statusOptions.local ?? true
-      const { profiles, rejectedDefault } = lookup()
+      const { profiles, rejectedDefault } = lookup(local)
       return snapshotOf(profiles[0], supported, local, rejectedDefault)
     },
     apply(action, statusOptions = {}) {
       const local = statusOptions.local ?? true
-      const { profiles, rejectedDefault } = lookup()
+      const { profiles, rejectedDefault } = lookup(local)
       const profile = rejectedDefault ? undefined : profiles[0]
       const snapshot = snapshotOf(profile, supported, local, rejectedDefault)
       if (!supported || !local || profile === undefined) {

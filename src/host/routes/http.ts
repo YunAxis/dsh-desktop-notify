@@ -18,6 +18,7 @@ import {
   type Problem,
   type ProblemCode,
 } from '../../shared/contract.ts'
+import { isLoopbackHttpOrigin } from '../advertised-origin.ts'
 
 /** Apply the headers every dynamic response carries. */
 export function applyCommonHeaders(res: ServerResponse): void {
@@ -162,15 +163,11 @@ export function isDirectHostRequest(req: IncomingMessage): boolean {
   if (!isLoopbackRequest(req)) return false
   const authority = headerValue(req, 'host')
   if (authority === undefined || /[\s\\/?#@%]/.test(authority)) return false
-  try {
-    const { hostname } = new URL(`http://${authority}`)
-    const privateName = (name: string): boolean =>
-      name === 'localhost' || name === '[::1]' || /^127(?:\.\d{1,3}){3}$/.test(name)
-    const origin = headerValue(req, 'origin')
-    return privateName(hostname) && (origin === undefined || privateName(new URL(origin).hostname))
-  } catch {
-    return false
-  }
+  const origin = headerValue(req, 'origin')
+  return (
+    isLoopbackHttpOrigin(`http://${authority}`) &&
+    (origin === undefined || isLoopbackHttpOrigin(origin))
+  )
 }
 
 /** A body read outcome. */

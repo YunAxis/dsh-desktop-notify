@@ -13,8 +13,8 @@
 
 import type { PeerScope, WebRouteLike } from '../dsh.ts'
 import {
+  isDirectHostRequest,
   isJsonContentType,
-  isLoopbackRequest,
   parseJson,
   readBoundedBody,
   sendJson,
@@ -45,7 +45,7 @@ export function createUninstallWindowsHandler(deps: UninstallWindowsDeps): WebRo
       )
       return
     }
-    if (!isLoopbackRequest(req)) {
+    if (!isDirectHostRequest(req)) {
       sendProblem(
         res,
         'forbidden',

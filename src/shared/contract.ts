@@ -401,7 +401,7 @@ export interface StatusSnapshot {
   readonly runtime: Runtime
   readonly startedAtMs: number
   readonly pages: readonly PageStatus[]
-  /** Remote or indeterminate access has been observed during this plugin instance. */
+  /** Host-native fallback is blocked by remote use or a nonlocal/unknown deployment. */
   readonly nativeFallbackBlocked?: boolean
   readonly native: NativeStatus
   readonly counters: CounterSnapshot

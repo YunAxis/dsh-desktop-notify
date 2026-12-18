@@ -21,6 +21,31 @@ function originOf(value: unknown): string | null {
   }
 }
 
+/** Whether an HTTP(S) URL names a loopback authority. */
+export function isLoopbackHttpOrigin(value: string): boolean {
+  try {
+    const url = new URL(value)
+    return (
+      (url.protocol === 'http:' || url.protocol === 'https:') &&
+      (url.hostname === 'localhost' ||
+        url.hostname === '[::1]' ||
+        /^127(?:\.\d{1,3}){3}$/.test(url.hostname))
+    )
+  } catch {
+    return false
+  }
+}
+
+/** Native fallback requires a known local listener and local advertised entry. */
+export function isLocalOnlyDeployment(bind: () => string, advertised: () => string): boolean {
+  try {
+    return isLoopbackHttpOrigin(bind()) && isLoopbackHttpOrigin(advertised())
+  } catch {
+    // Before the listener binds, absence of pages establishes nothing.
+    return false
+  }
+}
+
 /** Resolve the browser-facing origin without trusting request headers. */
 export function resolveBrowserOrigin(
   get: (name: string) => unknown,
