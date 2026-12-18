@@ -6,6 +6,22 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 ## [Unreleased]
 
+## [3.0.0-rc.9] - 2026-12-18
+
+### Added
+
+- A browser profile and site can disable its own notifications or master focus gate without changing host or per-kind settings. Per-kind preferences remain in the DSH profile and apply when switching browsers.
+
+### Changed
+
+- The settings page separates host controls, current-browser permission and compatibility, and per-kind preferences. Each browser profile and site can disable its own browser delivery or focus gate without changing the host or per-kind configuration.
+- The adapted DSH version is now `0.3.0-rc.4`. The supported range remains `>=0.2.2-rc.2 <=0.3.1`.
+
+### Fixed
+
+- A remote browser that cannot receive notifications no longer falls back to a native notification on the host, even with a local browser open. Observed remote access survives disconnects and page cleanup for the lifetime of the plugin instance. An externally reachable or unconfirmed entry also blocks fallback before any browser connects.
+- Firefox configuration management and local host actions require a direct loopback connection; remote callers receive manual guidance instead of touching host files or windows. Browser save failures are shown near the affected control and remain visible when the settings page is reopened.
+
 ## [3.0.0-rc.8] - 2026-12-17
 
 ### Added

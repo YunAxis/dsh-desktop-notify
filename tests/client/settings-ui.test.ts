@@ -2,6 +2,7 @@
 // Copyright (C) 2026 苏拾柒 and 沐云Mvyvn
 
 import { describe, expect, it, vi } from 'vitest'
+import type { BrowserPreferencesStore } from '../../src/client/browser-preferences.ts'
 import type { ClientContext, SlotRegisterOptions } from '../../src/client/dsh-ctx.ts'
 import { applyKindPatch, type ReactLike, registerSettingsUi } from '../../src/client/settings-ui.ts'
 import { browserStatus } from '../../src/client/settings-ui-copy.ts'
@@ -19,6 +20,14 @@ function fakeReact(): ReactLike {
     useEffect: vi.fn(),
     useRef: vi.fn(),
   }
+}
+
+const browserPreferences: BrowserPreferencesStore = {
+  get: () => ({ browserEnabled: true, focusGateEnabled: true }),
+  getPageOnly: () => ({ browserEnabled: false, focusGateEnabled: false }),
+  set: () => 'saved',
+  subscribe: () => () => undefined,
+  dispose: () => undefined,
 }
 
 function fakeContext(withSlots: boolean): {
@@ -88,11 +97,18 @@ describe('settings status', () => {
       'configured',
       'manual',
     ])
-    expect(browserStatus('granted', false, pending).label).toContain('宿主浏览器通知已关闭')
+    expect(browserStatus('granted', false, true, pending).label.zh).toContain(
+      '宿主浏览器通知已关闭',
+    )
     for (const firefox of [checking, pending, configured, manual]) {
-      expect(browserStatus('granted', true, firefox).label).toContain('Firefox 通知点击尚未验证')
+      expect(browserStatus('granted', true, true, firefox).label.zh).toContain(
+        'Firefox 通知点击尚未验证',
+      )
     }
-    expect(browserStatus('insecure', true, configured).label).toContain('当前连接不安全')
+    expect(browserStatus('insecure', true, true, configured).label.zh).toContain('当前连接不安全')
+    const disabled = browserStatus('granted', true, false, 'not-applicable')
+    expect(disabled.label.zh).toBe('当前浏览器通知已关闭')
+    expect(disabled.tone).toBe('warn')
   })
 
   it('derives the host switches from host values and write authority only', () => {
@@ -117,7 +133,7 @@ describe('settings status', () => {
 describe('settings page registration', () => {
   it('registers the bundle configuration seat under the package name', () => {
     const test = fakeContext(true)
-    expect(registerSettingsUi(test.ctx, { react: fakeReact() })).toBe(true)
+    expect(registerSettingsUi(test.ctx, { react: fakeReact(), browserPreferences })).toBe(true)
     expect(test.registered).toEqual([
       {
         name: 'plugins.bundle.config',
@@ -129,7 +145,7 @@ describe('settings page registration', () => {
 
   it('stays out of the way when the shell has no slots', () => {
     const test = fakeContext(false)
-    expect(registerSettingsUi(test.ctx, { react: fakeReact() })).toBe(false)
+    expect(registerSettingsUi(test.ctx, { react: fakeReact(), browserPreferences })).toBe(false)
   })
 
   it('patches one kind without mutating or dropping the others', () => {

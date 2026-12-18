@@ -23,7 +23,7 @@ import { kindSettingOf } from '../shared/kinds.ts'
 import type { ClickTarget } from '../shared/target.ts'
 import { PLUGIN_VERSION } from '../shared/version.ts'
 import { type Activator, createActivator } from './activator.ts'
-import { resolveBrowserOrigin } from './advertised-origin.ts'
+import { isLocalOnlyDeployment, resolveBrowserOrigin } from './advertised-origin.ts'
 import { createNotifyApi } from './api.ts'
 import { createChatGptRelogin } from './chatgpt-relogin.ts'
 import { isSupportedDshVersion } from './compat.ts'
@@ -191,6 +191,8 @@ export async function compose(ctx: HostContext, config: PluginConfig): Promise<C
       (name) => ctx.get(name),
       () => ctx.webServer.getOrigin(),
     )
+  const allowNativeFallback = (): boolean =>
+    isLocalOnlyDeployment(() => ctx.webServer.getOrigin(), browserOrigin)
   const deepLink: DeepLink = (target) => buildDeepLink(browserOrigin(), target)
   const profileRuntime = runtimeFromProfile(ctx.get('profileContext'))
   const runtime = (): Runtime => profileRuntime ?? currentRuntime(registry)
@@ -273,7 +275,7 @@ export async function compose(ctx: HostContext, config: PluginConfig): Promise<C
     token,
     deepLink,
     metrics,
-    native: { backend, ensureAvailable: ensureNative },
+    native: { backend, allowFallback: allowNativeFallback, ensureAvailable: ensureNative },
     config,
     now,
     log: logger,
@@ -327,10 +329,14 @@ export async function compose(ctx: HostContext, config: PluginConfig): Promise<C
         streams: page.streams,
         seq: page.seq,
         lastSeenAgeMs: Math.max(0, now() - page.lastSeenMs),
+        access: page.access,
         permission: page.permission,
         browserReady: page.browserReady,
+        browserEnabled: page.browserEnabled,
+        focusGateEnabled: page.focusGateEnabled,
         clickReady: page.clickReady,
       })),
+      nativeFallbackBlocked: registry.remoteObserved || !allowNativeFallback(),
       native: {
         backend: backend?.kind ?? 'none',
         available: nativeAvailable,

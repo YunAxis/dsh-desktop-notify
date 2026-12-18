@@ -72,7 +72,9 @@ function setup(
     show: vi.fn(async () => ({ ok: true as const })),
     dispose: vi.fn(async () => undefined),
   } as unknown as NotificationBackend & { show: ReturnType<typeof vi.fn> }
-  const native: NativePort = { backend, ensureAvailable: async () => true }
+  const ensureAvailable = vi.fn(async () => true)
+  const allowFallback = vi.fn(() => true)
+  const native: NativePort = { backend, allowFallback, ensureAvailable }
   const token = createTokenService({
     secret: new Uint8Array(32).fill(9),
     audience: ORIGIN,
@@ -100,6 +102,8 @@ function setup(
     backend,
     token,
     metrics,
+    allowFallback,
+    ensureAvailable,
     notifier,
     setRuntime: (next: Runtime) => {
       current = next
@@ -111,15 +115,12 @@ function setup(
 }
 
 function attach(registry: PageRegistry, sessionId: string | null, focused = true): void {
-  registry.attach(pageId)
-  registry.report(pageId, {
-    seq: 1,
-    focused,
-    visibility: 'visible',
-    sessionId,
-    path: '/',
-    runtime: 'web',
-  })
+  registry.attach(pageId, true)
+  registry.report(
+    pageId,
+    { seq: 1, focused, visibility: 'visible', sessionId, path: '/', runtime: 'web' },
+    true,
+  )
 }
 
 describe('createNotifier', () => {
@@ -163,6 +164,83 @@ describe('createNotifier', () => {
     expect(item.tag).toMatch(/^ddn:d_[0-9a-f]{16}$/)
     expect(item.targetKind).toBe('session')
     expect(test.metrics.snapshot()).toMatchObject({ deliveries: 1, native: 1, browser: 0 })
+  })
+
+  it.each([false, true])(
+    'never takes a failed remote browser to native (mixed: %s)',
+    async (mixed) => {
+      const test = setup()
+      const issue = vi.spyOn(test.token, 'issue')
+      const remoteId = makePageId(() => 0x34 / 256)
+      if (mixed) {
+        attach(test.registry, 'session-b', false)
+        test.registry.report(
+          pageId,
+          {
+            seq: 2,
+            focused: false,
+            visibility: 'hidden',
+            sessionId: 'session-b',
+            path: '/',
+            runtime: 'web',
+            permission: 'denied',
+          },
+          true,
+        )
+      }
+      const remote = {
+        seq: 1,
+        focused: false,
+        visibility: 'hidden',
+        sessionId: 'session-a',
+        path: '/',
+        runtime: 'web',
+      } as const
+      test.registry.attach(remoteId, false)
+      test.registry.report(remoteId, remote)
+      expect(await test.notifier.notify(intent)).toEqual({ lane: 'browser', delivered: true })
+      expect(test.hub.send).toHaveBeenCalledExactlyOnceWith(remoteId, expect.any(Object))
+      test.registry.report(remoteId, { ...remote, seq: 2, browserReady: false })
+      const blocked = { lane: 'browser', delivered: false, reason: 'remote-native-blocked' }
+      expect(await test.notifier.notify(intent)).toEqual(blocked)
+      test.registry.detach(remoteId)
+      test.advance(LIMITS.pageIdleMs + 1)
+      expect(test.registry.prune()).toBe(1)
+      expect(test.notifier.enqueue(intent)).toEqual({ ...blocked, queued: false })
+      expect(test.ensureAvailable).not.toHaveBeenCalled()
+      expect(issue).not.toHaveBeenCalled()
+      expect(test.backend.show).not.toHaveBeenCalled()
+      expect(test.hub.send).toHaveBeenCalledOnce()
+    },
+  )
+
+  it('does not assume a deployment is local just because there are no pages', async () => {
+    const test = setup()
+    const issue = vi.spyOn(test.token, 'issue')
+    test.allowFallback.mockReturnValue(false)
+    expect(await test.notifier.notify(intent)).toEqual({
+      lane: 'browser',
+      delivered: false,
+      reason: 'remote-native-blocked',
+    })
+    expect(test.ensureAvailable).not.toHaveBeenCalled()
+    expect(issue).not.toHaveBeenCalled()
+    expect(test.backend.show).not.toHaveBeenCalled()
+  })
+
+  it('rechecks the boundary after waiting for the native backend probe', async () => {
+    const test = setup()
+    const availability = Promise.withResolvers<boolean>()
+    test.ensureAvailable.mockReturnValue(availability.promise)
+    const pending = test.notifier.notify(intent)
+    test.registry.attach(pageId, false)
+    availability.resolve(true)
+    expect(await pending).toEqual({
+      lane: 'native',
+      delivered: false,
+      reason: 'remote-native-blocked',
+    })
+    expect(test.backend.show).not.toHaveBeenCalled()
   })
 
   it('forwards the logo path to the native backend', async () => {
@@ -242,6 +320,7 @@ describe('createNotifier', () => {
       metrics: test.metrics,
       native: {
         backend: test.backend,
+        allowFallback: test.allowFallback,
         ensureAvailable: async () => {
           launch = 'unavailable'
           return true
@@ -353,7 +432,11 @@ describe('createNotifier', () => {
       token: test.token,
       deepLink,
       metrics: test.metrics,
-      native: { backend: null, ensureAvailable: async () => true },
+      native: {
+        backend: null,
+        allowFallback: test.allowFallback,
+        ensureAvailable: async () => true,
+      },
       config,
       now: () => NOW,
       log: logger,
@@ -377,6 +460,7 @@ describe('createNotifier', () => {
       metrics: test.metrics,
       native: {
         backend: { ...test.backend, kind: 'linux-dbus' } as NotificationBackend,
+        allowFallback: test.allowFallback,
         ensureAvailable: async () => false,
       },
       config,
@@ -398,7 +482,11 @@ describe('createNotifier', () => {
       token: test.token,
       deepLink,
       metrics: test.metrics,
-      native: { backend: test.backend, ensureAvailable: async () => false },
+      native: {
+        backend: test.backend,
+        allowFallback: test.allowFallback,
+        ensureAvailable: async () => false,
+      },
       config,
       now: () => NOW,
       log: logger,
@@ -429,7 +517,7 @@ describe('createNotifier', () => {
       token: test.token,
       deepLink,
       metrics: test.metrics,
-      native: { backend, ensureAvailable: async () => false },
+      native: { backend, allowFallback: test.allowFallback, ensureAvailable: async () => false },
       config,
       now: () => NOW,
       log: logger,

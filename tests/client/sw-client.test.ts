@@ -111,6 +111,26 @@ describe('notification worker registration', () => {
     t.worker.dispose()
   })
 
+  it('rechecks the local opt-out after waiting for the worker to activate', async () => {
+    vi.useFakeTimers()
+    vi.stubGlobal('Notification', { permission: 'granted' })
+    const installing = new Worker(SCRIPT, 'installing')
+    const own = registration(SCOPE, null)
+    own.installing = installing
+    const t = fixture(undefined, own)
+    let enabled = true
+    const shown = t.worker.show(DELIVERY, () => enabled)
+    await flush()
+    enabled = false
+    own.installing = null
+    own.active = installing
+    installing.state = 'activated'
+    installing.dispatchEvent(new Event('statechange'))
+    expect(await shown).toEqual({ shown: false, reason: 'show-failed' })
+    expect(own.showNotification).not.toHaveBeenCalled()
+    t.worker.dispose()
+  })
+
   it('does not replace a different script at the plugin scope or use its notifications', async () => {
     vi.useFakeTimers()
     const t = fixture(registration(SCOPE, new Worker(`${SCOPE}other.js`)))

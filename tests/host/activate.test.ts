@@ -58,7 +58,7 @@ function setup(runtime: Runtime = 'web') {
 }
 
 function attachPage(registry: PageRegistry, runtime: Runtime = 'web', stale = false): void {
-  registry.attach(pageId)
+  registry.attach(pageId, runtime === 'desktop')
   registry.report(
     pageId,
     { seq: 1, focused: true, visibility: 'visible', sessionId: 'session-a', path: '/', runtime },

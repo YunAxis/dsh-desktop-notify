@@ -57,7 +57,7 @@ describe('Firefox preference route', () => {
       fakeRequest({
         url: '/dnotify/firefox-pref',
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: { host: 'localhost', 'content-type': 'application/json' },
         body: JSON.stringify({
           action: 'set',
           restart: true,
@@ -90,7 +90,7 @@ describe('Firefox preference route', () => {
       fakeRequest({
         url: '/dnotify/firefox-pref',
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: { host: 'localhost', 'content-type': 'application/json' },
         body: JSON.stringify({ action: 'set', restart: true, reopenUrl }),
       }),
       res.asResponse(),
@@ -111,7 +111,7 @@ describe('Firefox preference route', () => {
       fakeRequest({
         url: '/dnotify/firefox-pref',
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: { host: 'localhost', 'content-type': 'application/json' },
         body: JSON.stringify({ action: 'status', restart: false }),
       }),
       res.asResponse(),
@@ -139,7 +139,7 @@ describe('Firefox preference route', () => {
         url: '/dnotify/firefox-pref',
         method: 'POST',
         remoteAddress: '203.0.113.7',
-        headers: { 'content-type': 'application/json' },
+        headers: { host: 'localhost', 'content-type': 'application/json' },
         body: JSON.stringify({ action: 'set', restart: true, reopenUrl: `${origin}/` }),
       }),
       res.asResponse(),
@@ -155,31 +155,40 @@ describe('Firefox preference route', () => {
     expect(restartFirefox).not.toHaveBeenCalled()
   })
 
-  it('treats a forwarded restart request as remote even over a loopback proxy', async () => {
-    const { root, user } = await fixture()
-    const before = await readFile(user, 'utf8')
-    const handler = createFirefoxPrefHandler({
-      manager: createFirefoxPrefManager({ root, platform: 'win32' }),
-      origin: () => 'http://127.0.0.1:3080',
-    })
-    const res = new FakeResponse()
-    await handler(
-      fakeRequest({
-        url: '/dnotify/firefox-pref',
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          'x-forwarded-for': '203.0.113.7',
-        },
-        body: JSON.stringify({ action: 'set', restart: true, reopenUrl: `${origin}/` }),
-      }),
-      res.asResponse(),
-      owner(),
-    )
-    expect(JSON.parse(res.body)).toMatchObject({ local: false, reason: 'remote' })
-    expect(await readFile(user, 'utf8')).toBe(before)
-    expect(restartFirefox).not.toHaveBeenCalled()
-  })
+  it.each([{ 'x-forwarded-for': '203.0.113.7' }, { origin }])(
+    'does not access a local Firefox profile for a proxied browser: %j',
+    async (headers) => {
+      const { root, user } = await fixture()
+      const before = await readFile(user, 'utf8')
+      const handler = createFirefoxPrefHandler({
+        manager: createFirefoxPrefManager({ root, platform: 'win32' }),
+        origin: () => 'http://127.0.0.1:3080',
+      })
+      const res = new FakeResponse()
+      await handler(
+        fakeRequest({
+          url: '/dnotify/firefox-pref',
+          method: 'POST',
+          headers: {
+            host: 'localhost',
+            'content-type': 'application/json',
+            ...headers,
+          },
+          body: JSON.stringify({ action: 'set', restart: true, reopenUrl: `${origin}/` }),
+        }),
+        res.asResponse(),
+        owner(),
+      )
+      expect(JSON.parse(res.body)).toMatchObject({
+        local: false,
+        reason: 'remote',
+        profile: null,
+        available: false,
+      })
+      expect(await readFile(user, 'utf8')).toBe(before)
+      expect(restartFirefox).not.toHaveBeenCalled()
+    },
+  )
 
   it('requires an owner peer and a bounded JSON body', async () => {
     const { root, user } = await fixture()
@@ -193,7 +202,7 @@ describe('Firefox preference route', () => {
       fakeRequest({
         url: '/dnotify/firefox-pref',
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: { host: 'localhost', 'content-type': 'application/json' },
         body: JSON.stringify({ action: 'set', restart: true, reopenUrl: `${origin}/` }),
       }),
       denied.asResponse(),
@@ -208,7 +217,7 @@ describe('Firefox preference route', () => {
       fakeRequest({
         url: '/dnotify/firefox-pref',
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: { host: 'localhost', 'content-type': 'application/json' },
         body: JSON.stringify({ action: 'status', padding: 'x'.repeat(5000) }),
       }),
       oversized.asResponse(),
@@ -230,7 +239,7 @@ describe('Firefox preference route', () => {
       fakeRequest({
         url: '/dnotify/firefox-pref',
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: { host: 'localhost', 'content-type': 'application/json' },
         body: JSON.stringify({ action: 'status' }),
       }),
       first.asResponse(),
@@ -242,7 +251,7 @@ describe('Firefox preference route', () => {
       fakeRequest({
         url: '/dnotify/firefox-pref',
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: { host: 'localhost', 'content-type': 'application/json' },
         body: JSON.stringify({ action: 'status' }),
       }),
       second.asResponse(),

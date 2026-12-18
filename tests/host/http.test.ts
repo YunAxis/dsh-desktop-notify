@@ -4,7 +4,12 @@
 import type { IncomingMessage } from 'node:http'
 import { Readable } from 'node:stream'
 import { describe, expect, it } from 'vitest'
-import { isLoopbackRequest, isSameOrigin, readBoundedBody } from '../../src/host/routes/http.ts'
+import {
+  isDirectHostRequest,
+  isLoopbackRequest,
+  isSameOrigin,
+  readBoundedBody,
+} from '../../src/host/routes/http.ts'
 import { fakeRequest } from './fake-http.ts'
 
 describe('route origin admission', () => {
@@ -44,8 +49,8 @@ describe('loopback detection', () => {
     )
   })
 
-  it('treats LAN and forwarded requests as remote', () => {
-    expect(isLoopbackRequest(fakeRequest({ url: '/', remoteAddress: '10.0.0.5' }))).toBe(false)
+  it('treats non-loopback and forwarded requests as remote', () => {
+    expect(isLoopbackRequest(fakeRequest({ url: '/', remoteAddress: '192.0.2.5' }))).toBe(false)
     for (const headers of [
       { 'x-forwarded-for': '203.0.113.7' },
       { forwarded: 'for=203.0.113.7' },
@@ -56,6 +61,30 @@ describe('loopback detection', () => {
       expect(
         isLoopbackRequest(fakeRequest({ url: '/', remoteAddress: '127.0.0.1', headers })),
       ).toBe(false)
+    }
+  })
+})
+
+describe('host-local page request', () => {
+  it.each(['localhost:3080', '127.0.0.1:3080', '[::1]:3080'])(
+    'accepts %s on a loopback socket',
+    (host) => {
+      expect(isDirectHostRequest(fakeRequest({ url: '/', headers: { host } }))).toBe(true)
+    },
+  )
+
+  it('requires actual locality rather than trusting a loopback Host or the proxy socket alone', () => {
+    const host = 'localhost:3080'
+    for (const request of [
+      fakeRequest({ url: '/' }),
+      fakeRequest({ url: '/', headers: { host }, remoteAddress: '192.0.2.1' }),
+      fakeRequest({ url: '/', headers: { host, origin: 'https://public.example.test' } }),
+      fakeRequest({ url: '/', headers: { host, forwarded: 'for=192.0.2.1' } }),
+      fakeRequest({ url: '/', headers: { host: 'public.example.test' } }),
+      fakeRequest({ url: '/', headers: { host: '127.example.test' } }),
+      fakeRequest({ url: '/', headers: { host: ':' } }),
+    ]) {
+      expect(isDirectHostRequest(request)).toBe(false)
     }
   })
 })

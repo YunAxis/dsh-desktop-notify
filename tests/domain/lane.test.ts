@@ -10,6 +10,7 @@ const NOW = 1_767_225_600_000
 
 function page(overrides: Partial<DeliveryPage> & { pageId: string }): DeliveryPage {
   return {
+    access: 'local',
     focused: false,
     sessionId: 'session-a',
     lastSeenMs: NOW - 1_000,
@@ -165,22 +166,64 @@ describe('decideLane', () => {
     ).toEqual({ kind: 'silent', reason: 'watching-session' })
   })
 
-  it('does not let insecure LAN pages mute browser or host-native deliveries', () => {
-    const lan = { ...focused, receiverId: 'r_lan', permission: 'insecure' as const }
+  it('lets a qualified local browser receive without handing remote failures to native', () => {
+    const lan = {
+      ...focused,
+      access: 'remote' as const,
+      receiverId: 'r_lan',
+      permission: 'insecure' as const,
+    }
     const web = page({ pageId: 'p_web', receiverId: 'r_web', permission: 'granted' })
     expect(decideLane({ ...base, runtime: 'web', mode: 'tab', pages: [lan, web] })).toEqual({
       kind: 'browser',
       pageId: web.pageId,
     })
     expect(decideLane({ ...base, runtime: 'web', mode: 'tab', pages: [lan] })).toEqual({
-      kind: 'native',
-      reason: 'insecure-context',
+      kind: 'blocked',
+      reason: 'remote-native-blocked',
+      cause: 'insecure-context',
     })
     expect(
-      decideLane({ ...base, runtime: 'web', mode: 'tab', browser: false, pages: [lan] }),
+      decideLane({ ...base, runtime: 'web', mode: 'tab', browser: false, pages: [lan, web] }),
     ).toEqual({
-      kind: 'native',
-      reason: 'browser-disabled',
+      kind: 'blocked',
+      reason: 'remote-native-blocked',
+      cause: 'browser-disabled',
+    })
+  })
+
+  it.each(['denied', 'insecure', 'granted'] as const)(
+    'blocks native with an unready remote page (%s), including mixed access',
+    (permission) => {
+      const remote = page({ pageId: 'p_remote', access: 'remote', permission, browserReady: false })
+      const local = page({ pageId: 'p_local', access: 'local', permission: 'denied' })
+      for (const pages of [[remote], [remote, local]]) {
+        expect(decideLane({ ...base, runtime: 'web', pages })).toMatchObject({
+          kind: 'blocked',
+          reason: 'remote-native-blocked',
+        })
+      }
+    },
+  )
+
+  it('does not treat remote expiry, closing tabs, or a remaining local page as native authority', () => {
+    const local = page({ pageId: 'p_local', permission: 'denied' })
+    for (const pages of [[], [local]]) {
+      expect(
+        decideLane({ ...base, runtime: 'web', pages, nativeFallbackBlocked: true }),
+      ).toMatchObject({
+        kind: 'blocked',
+        reason: 'remote-native-blocked',
+      })
+    }
+  })
+
+  it('does not group local and remote pages by a reported receiver id', () => {
+    const local = page({ pageId: 'p_local', receiverId: 'r_shared' })
+    const remote = { ...focused, access: 'remote' as const, receiverId: 'r_shared' }
+    expect(decideLane({ ...base, runtime: 'web', pages: [remote, local], mode: 'tab' })).toEqual({
+      kind: 'browser',
+      pageId: local.pageId,
     })
   })
 
@@ -196,6 +239,38 @@ describe('decideLane', () => {
     const input = { ...base, runtime: 'desktop' as const, mode: 'tab' as const, browser: false }
     expect(decideLane(input)).toEqual({ kind: 'native', reason: 'browser-disabled' })
     expect(decideLane({ ...input, pages: [{ ...focused, hostDesktop: true }] })).toEqual({
+      kind: 'silent',
+      reason: 'watching-tab',
+    })
+  })
+
+  it('honors the current browser opt-out without overriding other receivers', () => {
+    const optedOut = { ...focused, browserEnabled: false }
+    const other = page({ pageId: 'p_other' })
+    const input = { ...base, runtime: 'web' as const }
+    expect(decideLane({ ...input, pages: [optedOut, other] })).toEqual({
+      kind: 'browser',
+      pageId: other.pageId,
+    })
+    expect(decideLane({ ...input, pages: [optedOut] })).toEqual({
+      kind: 'native',
+      reason: 'browser-opted-out',
+    })
+    expect(decideLane({ ...input, pages: [{ ...optedOut, access: 'remote' }] })).toEqual({
+      kind: 'blocked',
+      reason: 'remote-native-blocked',
+      cause: 'browser-opted-out',
+    })
+  })
+
+  it('ignores focus only for the receiver that disabled its gate', () => {
+    const optOut = { ...focused, focusGateEnabled: false }
+    const other = page({ pageId: 'p_other', focused: true })
+    expect(decideLane({ ...base, runtime: 'web', pages: [optOut, other], mode: 'tab' })).toEqual({
+      kind: 'browser',
+      pageId: optOut.pageId,
+    })
+    expect(decideLane({ ...base, runtime: 'web', pages: [other], mode: 'tab' })).toEqual({
       kind: 'silent',
       reason: 'watching-tab',
     })

@@ -3,6 +3,7 @@
 
 /** Construction seams shared by the settings form and its modules. */
 
+import type { BrowserPreferencesStore } from './browser-preferences.ts'
 import type { ConfigFormSnapshotLike } from './dsh-ctx.ts'
 
 /** The subset of React this form drives. */
@@ -33,4 +34,5 @@ export interface PageFormLike {
 /** Construction seam; tests and the shell pass React. */
 export interface SettingsUiOptions {
   readonly react: ReactLike
+  readonly browserPreferences: BrowserPreferencesStore
 }

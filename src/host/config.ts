@@ -34,11 +34,11 @@ export const Config = Schema.object({
   enabled: Schema.boolean().default(true).hidden(),
   browser: Schema.boolean()
     .default(true)
-    .description('有活动页面时使用浏览器通知；关闭后改走原生通道。')
+    .description('允许合格页面接收浏览器通知；关闭时仍遵守原生通道的本地边界。')
     .volatile(),
   native: Schema.boolean()
     .default(true)
-    .description('没有可投递页面时，允许使用 Windows Toast 或 Linux D-Bus。')
+    .description('允许本地通知降级到 Windows Toast 或 Linux D-Bus；不接管远程通知。')
     .volatile(),
   // Deliberately no schema default: parseConfig must still be able to tell
   // "the user did not set this" from "the loader filled in a default".
@@ -79,7 +79,7 @@ export interface PluginConfig {
   readonly browser: boolean
   /** Fallback silence policy for a kind with no explicit row. */
   readonly silence: SilenceMode
-  /** Whether the native backend may be used when no page is attached. */
+  /** Whether native delivery is enabled within the host-local boundary. */
   readonly native: boolean
   /** Extra diagnostic logging; never enables token logging. */
   readonly debug: boolean

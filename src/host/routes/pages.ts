@@ -15,8 +15,8 @@ import { type PageRegistry, parsePageId } from '../page-registry.ts'
 import type { RateLimiter } from '../rate-limit.ts'
 import { parsePageReport } from '../validation.ts'
 import {
+  isDirectHostRequest,
   isJsonContentType,
-  isLoopbackRequest,
   parseJson,
   readBoundedBody,
   sendJson,
@@ -75,7 +75,7 @@ export function createPageReportHandler(deps: PageReportDeps): WebRouteLike['han
       return
     }
 
-    const result = deps.registry.report(pageId, report, isLoopbackRequest(req))
+    const result = deps.registry.report(pageId, report, isDirectHostRequest(req))
     // A page that lost a stream it once held — or that says it had one before
     // this host process started — cannot receive deliveries; the client's own
     // retries are spent, so the answer asks for a rebuild. A page that never

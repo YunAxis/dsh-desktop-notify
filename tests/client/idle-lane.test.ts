@@ -82,10 +82,10 @@ function chain(beatAfterMs: number): Chain {
     send: (report) => {
       sent += 1
       const { pageId: _ignored, ...update } = report
-      registry.report(pageId, update)
+      registry.report(pageId, update, true)
     },
   })
-  registry.attach(pageId)
+  registry.attach(pageId, true)
   return {
     registry,
     presence,

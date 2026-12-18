@@ -15,11 +15,11 @@ import {
   type NotificationKind,
   type SilenceMode,
 } from '../shared/kinds.ts'
+import type { BrowserPreferences } from './browser-preferences.ts'
 import type { LocalizedText } from './dsh-ctx.ts'
 import type { PermissionState } from './permission-state.ts'
 import { Row, SelectMenu, Switch } from './settings-ui-controls.ts'
 import {
-  ACTIVE_INTEGRATIONS_HINT,
   ACTIVE_INTEGRATIONS_LABEL,
   browserStatus,
   FIREFOX_MANAGED_HELP,
@@ -27,6 +27,7 @@ import {
   KIND_HINTS,
   KIND_LABELS,
   PERMISSION_STATUS,
+  SETTINGS_COPY,
 } from './settings-ui-copy.ts'
 import type { FirefoxCompatibility, SettingsViewState } from './settings-ui-model.ts'
 import type { ReactLike } from './settings-ui-types.ts'
@@ -35,16 +36,21 @@ export interface SettingsRenderInput {
   readonly react: ReactLike
   readonly permission: PermissionState
   readonly permissionBusy: boolean
+  readonly browserPreferences: BrowserPreferences
+  readonly pageOnly: Readonly<Record<keyof BrowserPreferences, boolean>>
   readonly host: SettingsViewState | null
+  readonly hostBrowser: boolean | null
   readonly resolveText: (text: LocalizedText) => string
   readonly hostMessage: string | null
   readonly busy: string | null
   readonly hostError: string | null
+  readonly kindError: string | null
   readonly firefoxError: string | null
   readonly firefox: FirefoxCompatibility
   readonly firefoxBusy: boolean
   readonly firefoxStatus: { readonly label: string; readonly tone: 'ok' | 'warn' | 'error' }
   readonly onRequestPermission: () => void
+  readonly onBrowserPreference: (field: keyof BrowserPreferences, next: boolean) => void
   readonly onSwitch: (field: string, next: boolean) => void
   readonly onKind: (kind: NotificationKind, patch: Partial<Omit<KindSetting, 'kind'>>) => void
   readonly onToggleFirefox: () => void
@@ -86,11 +92,11 @@ function renderSwitchRow(options: SwitchRowOptions): unknown {
 }
 
 function renderPermissionRow(input: SettingsRenderInput): unknown {
-  const { react, permission } = input
+  const { react, permission, resolveText } = input
   const status = PERMISSION_STATUS[permission]
   return react.createElement(Row, {
     react,
-    label: '此浏览器的通知权限',
+    label: resolveText(SETTINGS_COPY.permission),
     disabled: false,
     hint: status.hint,
     right: react.createElement(
@@ -109,7 +115,11 @@ function renderPermissionRow(input: SettingsRenderInput): unknown {
           )
         : null,
       react.createElement('span', { className: 'ddn-status__dot', 'data-tone': status.tone }),
-      react.createElement('span', { className: 'ddn-status__text' }, status.label),
+      react.createElement(
+        'span',
+        { className: 'ddn-status__text', 'aria-live': 'polite' },
+        status.label,
+      ),
     ),
   })
 }
@@ -161,26 +171,76 @@ function renderCardHead(react: ReactLike, title: string, hint?: string): unknown
   )
 }
 
+function renderIndicator(input: SettingsRenderInput): unknown {
+  const { react, resolveText } = input
+  const status = browserStatus(
+    input.permission,
+    input.hostBrowser,
+    input.browserPreferences.browserEnabled,
+    input.firefox,
+  )
+  return react.createElement(
+    'div',
+    { className: 'ddn-summary' },
+    react.createElement(
+      'div',
+      { className: 'ddn-status', role: 'status' },
+      react.createElement('span', {
+        className: 'ddn-status__dot',
+        'aria-hidden': true,
+        'data-tone': status.tone,
+      }),
+      react.createElement('span', { className: 'ddn-status__text' }, resolveText(status.label)),
+    ),
+    react.createElement('p', { className: 'ddn-hint' }, resolveText(SETTINGS_COPY.indicatorHint)),
+  )
+}
+
+function renderBrowserPreference(
+  input: SettingsRenderInput,
+  field: keyof BrowserPreferences,
+  hint?: string,
+): unknown {
+  return renderSwitchRow({
+    react: input.react,
+    field,
+    label: input.resolveText(SETTINGS_COPY[field]),
+    ...(hint === undefined ? {} : { hint }),
+    checked: input.browserPreferences[field],
+    writable: true,
+    disabled: false,
+    busy: null,
+    onChange: (next) => input.onBrowserPreference(field, next),
+  })
+}
+
+function renderPageOnlyWarning(
+  input: SettingsRenderInput,
+  field: keyof BrowserPreferences,
+): unknown {
+  if (!input.pageOnly[field]) return null
+  return input.react.createElement(
+    'p',
+    { className: 'ddn-warning', role: 'alert' },
+    input.resolveText(SETTINGS_COPY.pageOnly),
+  )
+}
+
 function renderBrowserCard(input: SettingsRenderInput): unknown {
-  const { react } = input
-  const status = browserStatus(input.permission, input.host?.browserOn ?? null, input.firefox)
+  const { react, resolveText } = input
   return react.createElement(
     'section',
     { className: 'ddn-card' },
     renderCardHead(
       react,
-      '当前浏览器',
-      '浏览器接收新提醒时须保留 DSH 页面。此处显示权限与兼容性，不检测实际弹窗、跳转或窗口置前。',
-    ),
-    react.createElement(
-      'div',
-      { className: 'ddn-status ddn-summary', 'aria-live': 'polite' },
-      react.createElement('span', { className: 'ddn-status__dot', 'data-tone': status.tone }),
-      react.createElement('span', { className: 'ddn-status__text' }, status.label),
+      resolveText(SETTINGS_COPY.browserTitle),
+      resolveText(SETTINGS_COPY.browserHint),
     ),
     renderPermissionRow(input),
     renderFirefoxRow(input),
     renderError(react, input.firefoxError),
+    renderBrowserPreference(input, 'browserEnabled'),
+    renderPageOnlyWarning(input, 'browserEnabled'),
   )
 }
 
@@ -191,23 +251,21 @@ function renderHostCard(input: SettingsRenderInput): unknown {
       ? []
       : (
           [
-            ['browser', '宿主浏览器通知', host.browserOn],
-            ['native', '宿主原生通知', host.nativeOn],
-            ['debug', '调试日志', host.debugOn],
-            ['api', '对外 API', host.apiOn],
+            ['browser', resolveText(SETTINGS_COPY.hostBrowser), host.browserOn],
+            ['native', resolveText(SETTINGS_COPY.hostNative), host.nativeOn],
+            ['debug', resolveText(SETTINGS_COPY.debug), host.debugOn],
+            ['api', resolveText(SETTINGS_COPY.api), host.apiOn],
             [
               'activeIntegrations',
               resolveText(ACTIVE_INTEGRATIONS_LABEL),
               host.activeIntegrationsOn,
-              resolveText(ACTIVE_INTEGRATIONS_HINT),
             ],
           ] as const
-        ).map(([field, label, checked, hint]) =>
+        ).map(([field, label, checked]) =>
           renderSwitchRow({
             react,
             field,
             label,
-            ...(hint === undefined ? {} : { hint }),
             checked,
             writable: host.writable,
             disabled: !host.writable,
@@ -220,8 +278,8 @@ function renderHostCard(input: SettingsRenderInput): unknown {
     { className: 'ddn-card' },
     renderCardHead(
       react,
-      '宿主通知配置',
-      '开关对整个 DSH 宿主生效，不受当前浏览器授权影响。原生通知显示在宿主设备。',
+      resolveText(SETTINGS_COPY.hostTitle),
+      resolveText(SETTINGS_COPY.hostHint),
     ),
     input.hostMessage === null
       ? null
@@ -280,17 +338,25 @@ function renderKindRow(
 }
 
 function renderKindCard(input: SettingsRenderInput): unknown {
-  const { react, host } = input
-  if (host === null) return null
+  const { react, host, resolveText } = input
   return react.createElement(
     'section',
     { className: 'ddn-card' },
-    renderCardHead(react, '通知类型与静默（宿主）'),
-    react.createElement(
-      'div',
-      { className: 'ddn-kind-grid' },
-      NOTIFICATION_KINDS.map((kind) => renderKindRow(input, host, kind)),
-    ),
+    renderCardHead(react, resolveText(SETTINGS_COPY.kindTitle)),
+    renderBrowserPreference(input, 'focusGateEnabled', resolveText(SETTINGS_COPY.focusGateHint)),
+    renderPageOnlyWarning(input, 'focusGateEnabled'),
+    react.createElement('p', { className: 'ddn-hint' }, resolveText(SETTINGS_COPY.kindScope)),
+    host?.writable !== true
+      ? react.createElement('p', { className: 'ddn-hint' }, resolveText(SETTINGS_COPY.kindReadOnly))
+      : null,
+    renderError(react, input.kindError),
+    host === null
+      ? null
+      : react.createElement(
+          'div',
+          { className: 'ddn-kind-grid' },
+          NOTIFICATION_KINDS.map((kind) => renderKindRow(input, host, kind)),
+        ),
   )
 }
 
@@ -310,8 +376,9 @@ export function renderSettingsView(input: SettingsRenderInput): unknown {
       'data-ddn-settings': '1',
       className: 'ddn-settings',
     },
-    renderBrowserCard(input),
+    renderIndicator(input),
     renderHostCard(input),
+    renderBrowserCard(input),
     renderKindCard(input),
   )
 }

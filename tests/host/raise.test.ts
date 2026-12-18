@@ -26,7 +26,7 @@ describe('createRaiseHandler', () => {
     const test = setup()
     const response = new FakeResponse()
     await test.handler(
-      fakeRequest({ url: '/dnotify/raise', method: 'POST' }),
+      fakeRequest({ url: '/dnotify/raise', method: 'POST', headers: { host: 'localhost' } }),
       response.asResponse(),
       owner,
     )
@@ -39,7 +39,7 @@ describe('createRaiseHandler', () => {
     const test = setup('web')
     const response = new FakeResponse()
     await test.handler(
-      fakeRequest({ url: '/dnotify/raise', method: 'POST' }),
+      fakeRequest({ url: '/dnotify/raise', method: 'POST', headers: { host: 'localhost' } }),
       response.asResponse(),
       owner,
     )
@@ -51,7 +51,7 @@ describe('createRaiseHandler', () => {
     const test = setup()
     const response = new FakeResponse()
     await test.handler(
-      fakeRequest({ url: '/dnotify/raise', method: 'POST' }),
+      fakeRequest({ url: '/dnotify/raise', method: 'POST', headers: { host: 'localhost' } }),
       response.asResponse(),
       { id: 'peer-2', principal: { kind: 'remote' } },
     )
@@ -64,7 +64,23 @@ describe('createRaiseHandler', () => {
     const test = setup()
     const response = new FakeResponse()
     await test.handler(
-      fakeRequest({ url: '/dnotify/raise', method: 'POST', remoteAddress: '10.0.0.5' }),
+      fakeRequest({ url: '/dnotify/raise', method: 'POST', remoteAddress: '192.0.2.5' }),
+      response.asResponse(),
+      owner,
+    )
+    expect(response.statusCode).toBe(403)
+    expect(test.raiseWindow).not.toHaveBeenCalled()
+  })
+
+  it('does not treat a public origin forwarded over loopback as the local renderer', async () => {
+    const test = setup()
+    const response = new FakeResponse()
+    await test.handler(
+      fakeRequest({
+        url: '/dnotify/raise',
+        method: 'POST',
+        headers: { host: 'localhost', origin: 'https://dsh.example.test' },
+      }),
       response.asResponse(),
       owner,
     )
@@ -77,7 +93,7 @@ describe('createRaiseHandler', () => {
     vi.mocked(test.raiseWindow).mockResolvedValue({ ok: false })
     const response = new FakeResponse()
     await test.handler(
-      fakeRequest({ url: '/dnotify/raise', method: 'POST' }),
+      fakeRequest({ url: '/dnotify/raise', method: 'POST', headers: { host: 'localhost' } }),
       response.asResponse(),
       owner,
     )
@@ -90,14 +106,14 @@ describe('createRaiseHandler', () => {
     const test = setup('desktop', 1)
     const first = new FakeResponse()
     await test.handler(
-      fakeRequest({ url: '/dnotify/raise', method: 'POST' }),
+      fakeRequest({ url: '/dnotify/raise', method: 'POST', headers: { host: 'localhost' } }),
       first.asResponse(),
       owner,
     )
     expect(first.statusCode).toBe(204)
     const second = new FakeResponse()
     await test.handler(
-      fakeRequest({ url: '/dnotify/raise', method: 'POST' }),
+      fakeRequest({ url: '/dnotify/raise', method: 'POST', headers: { host: 'localhost' } }),
       second.asResponse(),
       owner,
     )

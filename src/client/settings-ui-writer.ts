@@ -21,9 +21,14 @@ import {
 } from './settings-ui-model.ts'
 import type { PageFormLike, ReactLike } from './settings-ui-types.ts'
 
+interface SettingsWriteError {
+  readonly field: string
+  readonly message: string
+}
+
 export interface SettingsWriter {
   readonly busy: string | null
-  readonly error: string | null
+  readonly error: SettingsWriteError | null
   readonly optimistic: Readonly<Record<string, unknown>>
   readonly setSwitch: (field: string, next: boolean) => void
   readonly setKind: (kind: NotificationKind, patch: Partial<Omit<KindSetting, 'kind'>>) => void
@@ -102,7 +107,7 @@ export function useSettingsWriter(
   options: SettingsWriterOptions,
 ): SettingsWriter {
   const [busy, setBusy] = React.useState<string | null>(null)
-  const [error, setError] = React.useState<string | null>(null)
+  const [error, setError] = React.useState<SettingsWriteError | null>(null)
   const [optimistic, setOptimistic] = React.useState<Record<string, unknown>>({})
   const baseline = React.useRef<Record<string, unknown>>({})
   const { form, fullForm, snapshot } = options
@@ -139,7 +144,7 @@ export function useSettingsWriter(
       optimisticKey,
       baseline,
       setBusy,
-      setError,
+      setError: (message) => setError(message === null ? null : { field, message }),
       setOptimistic,
     })
   }

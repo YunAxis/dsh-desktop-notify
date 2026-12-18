@@ -14,7 +14,12 @@
  * while only a user-driven report proves someone is looking at it.
  */
 
-import { ageMs, type DeliveryPage, pickDeliveryPage } from '../domain/page-selection.ts'
+import {
+  ageMs,
+  type DeliveryPage,
+  type PageAccess,
+  pickDeliveryPage,
+} from '../domain/page-selection.ts'
 import {
   LIMITS,
   type PagePermission,
@@ -35,8 +40,11 @@ export interface PageState {
   readonly runtime: Runtime
   readonly permission: PagePermission
   readonly browserReady: boolean
+  readonly browserEnabled: boolean
+  readonly focusGateEnabled: boolean
   readonly clickReady: boolean
   readonly receiverId: string | undefined
+  readonly access: PageAccess
   readonly hostDesktop: boolean
   readonly lastSeenMs: number
   /** Last user-driven report; `null` until one arrives. A beat never moves it. */
@@ -56,8 +64,11 @@ interface MutablePage {
   runtime: Runtime
   permission: PagePermission
   browserReady: boolean
+  browserEnabled: boolean
+  focusGateEnabled: boolean
   clickReady: boolean
   receiverId: string | undefined
+  access: PageAccess
   hostDesktop: boolean
   lastSeenMs: number
   attentionMs: number | null
@@ -86,6 +97,7 @@ export class PageRegistry {
   private readonly now: () => number
   private readonly maxPages: number
   private readonly idleMs: number
+  private sawRemote = false
 
   constructor(options: PageRegistryOptions) {
     this.now = options.now
@@ -98,11 +110,18 @@ export class PageRegistry {
     return this.pages.size
   }
 
-  /** `loopback` comes from the socket, not from the page's JSON. */
-  report(pageId: PageId, update: Omit<PageReport, 'pageId'>, loopback = false): ReportResult {
+  /** Reset only with the plugin instance, not by stream loss, expiry, or eviction. */
+  get remoteObserved(): boolean {
+    return this.sawRemote
+  }
+
+  /** Locality is supplied by the host route, not by the page's JSON. */
+  report(pageId: PageId, update: Omit<PageReport, 'pageId'>, local = false): ReportResult {
+    if (!local) this.sawRemote = true
     const timestamp = this.now()
-    const hostDesktop = loopback && update.runtime === 'desktop'
     const existing = this.pages.get(pageId)
+    const access = local && existing?.access !== 'remote' ? 'local' : 'remote'
+    const hostDesktop = access === 'local' && update.runtime === 'desktop'
     if (existing === undefined) {
       if (!this.makeRoom()) return { accepted: false, reason: 'capacity' }
       const inconsistent = update.focused && update.visibility !== 'visible'
@@ -116,8 +135,11 @@ export class PageRegistry {
         runtime: update.runtime,
         permission: update.permission ?? 'granted',
         browserReady: update.browserReady ?? true,
+        browserEnabled: update.browserEnabled ?? true,
+        focusGateEnabled: update.focusGateEnabled ?? true,
         clickReady: update.clickReady ?? true,
         receiverId: update.receiverId,
+        access,
         hostDesktop,
         lastSeenMs: timestamp,
         // A first report that is only a liveness beat proves the page is
@@ -139,8 +161,11 @@ export class PageRegistry {
     existing.runtime = update.runtime
     existing.permission = update.permission ?? 'granted'
     existing.browserReady = update.browserReady ?? true
+    existing.browserEnabled = update.browserEnabled ?? true
+    existing.focusGateEnabled = update.focusGateEnabled ?? true
     existing.clickReady = update.clickReady ?? true
     existing.receiverId = update.receiverId
+    existing.access = access
     existing.hostDesktop = hostDesktop
     existing.lastSeenMs = timestamp
     // A beat proves the page is alive, not that someone is looking at it.
@@ -149,9 +174,14 @@ export class PageRegistry {
   }
 
   /** Add a stream; creates a placeholder page when the report raced the stream. */
-  attach(pageId: PageId): boolean {
+  attach(pageId: PageId, local = false): boolean {
+    if (!local) this.sawRemote = true
     const existing = this.pages.get(pageId)
     if (existing !== undefined) {
+      if (!local) {
+        existing.access = 'remote'
+        existing.hostDesktop = false
+      }
       existing.streams += 1
       existing.hasStreamed = true
       return true
@@ -168,8 +198,11 @@ export class PageRegistry {
       runtime: 'web',
       permission: 'unsupported',
       browserReady: false,
+      browserEnabled: true,
+      focusGateEnabled: true,
       clickReady: false,
       receiverId: undefined,
+      access: local ? 'local' : 'remote',
       hostDesktop: false,
       lastSeenMs: timestamp,
       // A stream alone says nothing about user attention; the first real
@@ -206,6 +239,7 @@ export class PageRegistry {
     return [...this.pages.values()].map((page) => ({
       pageId: page.pageId,
       receiverId: page.receiverId,
+      access: page.access,
       hostDesktop: page.hostDesktop,
       focused: page.focused,
       sessionId: page.sessionId,
@@ -214,6 +248,8 @@ export class PageRegistry {
       streams: page.streams,
       permission: page.permission,
       browserReady: page.browserReady,
+      browserEnabled: page.browserEnabled,
+      focusGateEnabled: page.focusGateEnabled,
       clickReady: page.clickReady,
     }))
   }

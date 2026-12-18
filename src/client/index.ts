@@ -18,6 +18,7 @@ import {
   type Runtime,
 } from '../shared/contract.ts'
 import { makePageId } from '../shared/ids.ts'
+import { createBrowserPreferences } from './browser-preferences.ts'
 import { confirmChatGptRelogin } from './chatgpt-relogin.ts'
 import { readDeepLink, withoutDeepLink } from './deeplink.ts'
 import { asClientContext, type SessionsLike, serviceOf } from './dsh-ctx.ts'
@@ -82,6 +83,7 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
   const firefoxWindows = runtime === 'web' && isFirefoxOnWindows()
   let refreshPresence: () => void = () => undefined
   const receiver = createReceiver(window, () => refreshPresence())
+  const browserPreferences = createBrowserPreferences(window)
   let browserReady = true
   let pageLaneTimer: ReturnType<typeof setTimeout> | null = null
   let disposed = false
@@ -105,6 +107,8 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
     getReceiverId: receiver.current,
     ...(runtime === 'web' ? { getPermission: readPermissionState } : {}),
     getBrowserReady: () => browserReady,
+    getBrowserEnabled: () => browserPreferences.get().browserEnabled,
+    getFocusGateEnabled: () => browserPreferences.get().focusGateEnabled,
     // The host's default profile is not proof of this browser's click path.
     getClickReady: () => !firefoxWindows,
     // A page that already streamed is not a fresh visitor after a host
@@ -119,13 +123,14 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
     },
   })
   refreshPresence = presence.refresh
+  const stopPreferenceReporting = browserPreferences.subscribe(presence.refresh)
 
   const retirePageLane = (reason: PageNotificationFailure): void => {
     // A surface that cannot construct a notification would swallow every
     // delivery without a trace. Once the web worker fallback is unavailable
     // too (or on desktop, which has no worker), step aside for one retry
-    // window; the host falls back to the native backend while this page
-    // reports itself unable to present.
+    // window. A later event can choose a usable receiver, but this failed
+    // delivery is never transferred to the host's native backend.
     if (disposed || !pageLaneUnavailable(reason) || !browserReady) return
     browserReady = false
     refreshPresence()
@@ -139,6 +144,7 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
 
   if (
     runtime === 'desktop' &&
+    browserPreferences.get().browserEnabled &&
     typeof Notification !== 'undefined' &&
     Notification.permission === 'default'
   ) {
@@ -195,10 +201,10 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
   // and the startup report are not web-only. Only the browser permission
   // prompt is: Electron grants page notifications without asking the page.
   if (ui !== undefined) {
-    registerSettingsUi(ctx, { react: ui.react as ReactLike })
+    registerSettingsUi(ctx, { react: ui.react as ReactLike, browserPreferences })
   }
   if (runtime === 'web') {
-    installPermissionPrompt(ctx)
+    installPermissionPrompt(ctx, { browserPreferences })
   }
 
   const stopPermissionReporting =
@@ -254,7 +260,14 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
       void worker?.closeNotifications()
     },
     onDelivery: (delivery: Delivery) => {
-      void presentDelivery(runtime, delivery, pageNotifier, retirePageLane, worker)
+      void presentDelivery(
+        runtime,
+        delivery,
+        pageNotifier,
+        retirePageLane,
+        worker,
+        () => browserPreferences.get().browserEnabled,
+      )
     },
     onNavigate: (command) => {
       raiseDesktopWindow()
@@ -287,6 +300,8 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
       navigation.dispose()
       presence.dispose()
       receiver.dispose()
+      stopPreferenceReporting()
+      browserPreferences.dispose()
       stream.dispose()
       tracker.dispose()
       worker?.dispose()
@@ -305,15 +320,18 @@ export async function presentDelivery(
   pageNotifier: PageNotifier,
   onUnavailable: (reason: PageNotificationFailure) => void,
   worker: Pick<NotificationWorker, 'show'> | null = null,
+  enabled: () => boolean = () => true,
 ): Promise<void> {
+  // A newer local opt-out wins even if the host queued the delivery earlier.
+  if (!enabled()) return
   // The page path keeps the click handler in the page. On desktop this is the
   // only path that can avoid opening a browser: Electron still shows the
   // Notification, but the click stays in the page and can switch the session.
   const pageResult = pageNotifier.show(delivery)
   if (pageResult.shown) return
   if (runtime === 'web' && pageResult.reason === 'show-failed' && worker !== null) {
-    const fallback = await worker.show(delivery)
+    const fallback = await worker.show(delivery, enabled)
     if (fallback.shown) return
   }
-  onUnavailable(pageResult.reason)
+  if (enabled()) onUnavailable(pageResult.reason)
 }

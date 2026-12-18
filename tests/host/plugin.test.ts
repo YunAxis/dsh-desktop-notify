@@ -11,6 +11,7 @@ import { asHostContext, type HostContext, type WebRouteLike } from '../../src/ho
 import { apply } from '../../src/host/plugin.ts'
 import { NOTIFY_API_VERSION } from '../../src/shared/api.ts'
 import { NOTIFICATION_KINDS } from '../../src/shared/kinds.ts'
+import { FakeResponse, fakeRequest } from './fake-http.ts'
 
 interface Harness {
   readonly ctx: HostContext
@@ -246,6 +247,34 @@ describe('plugin load', () => {
 })
 
 describe('composition', () => {
+  it('blocks host-native fallback for an advertised remote entry before any page opens', async () => {
+    const dir = await home()
+    const test = harness(dir, { webStartup: { publicUrl: 'https://dsh.example.test/' } })
+    const composition = await compose(test.ctx, parseConfig({ browser: false }))
+    try {
+      const route = test.routes.find(({ path }) => path === '/dnotify/status')
+      if (route === undefined) throw new Error('status route not registered')
+      const response = new FakeResponse()
+      await route.handler(
+        fakeRequest({ url: route.path, headers: { host: 'localhost' } }),
+        response.asResponse(),
+        {
+          id: 'owner-peer',
+          principal: { kind: 'owner' },
+        },
+      )
+      expect(response.statusCode).toBe(200)
+      expect(JSON.parse(response.body)).toMatchObject({ pages: [], nativeFallbackBlocked: true })
+      expect(composition.api.notify({ title: 'No local destination' })).toMatchObject({
+        queued: false,
+        reason: 'dropped',
+      })
+    } finally {
+      await composition.dispose()
+      test.disposeAll()
+    }
+  })
+
   it('writes the token key under the harness home', async () => {
     const dir = await home()
     const test = harness(dir)

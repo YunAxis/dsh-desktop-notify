@@ -2,7 +2,7 @@
 // Copyright (C) 2026 苏拾柒 and 沐云Mvyvn
 
 import { describe, expect, it } from 'vitest'
-import { resolveBrowserOrigin } from '../../src/host/advertised-origin.ts'
+import { isLocalOnlyDeployment, resolveBrowserOrigin } from '../../src/host/advertised-origin.ts'
 
 const BIND = 'http://127.0.0.1:3080'
 
@@ -12,6 +12,51 @@ function resolve(services: Record<string, unknown>): string {
     () => BIND,
   )
 }
+
+describe('native deployment boundary', () => {
+  it('allows only known loopback listener and browser origins', () => {
+    expect(
+      isLocalOnlyDeployment(
+        () => BIND,
+        () => 'https://[::1]:8443',
+      ),
+    ).toBe(true)
+    expect(
+      isLocalOnlyDeployment(
+        () => 'http://0.0.0.0:3080',
+        () => BIND,
+      ),
+    ).toBe(false)
+    expect(
+      isLocalOnlyDeployment(
+        () => BIND,
+        () => 'https://public.example',
+      ),
+    ).toBe(false)
+    expect(
+      isLocalOnlyDeployment(
+        () => BIND,
+        () => 'not a URL',
+      ),
+    ).toBe(false)
+    expect(
+      isLocalOnlyDeployment(
+        () => {
+          throw new Error('unbound')
+        },
+        () => BIND,
+      ),
+    ).toBe(false)
+    expect(
+      isLocalOnlyDeployment(
+        () => BIND,
+        () => {
+          throw new Error('unavailable')
+        },
+      ),
+    ).toBe(false)
+  })
+})
 
 describe('resolveBrowserOrigin', () => {
   it('uses the advertised WebApp root when a public URL is configured', () => {

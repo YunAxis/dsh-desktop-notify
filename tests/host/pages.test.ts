@@ -145,6 +145,29 @@ describe('PageRegistry', () => {
     ])
   })
 
+  it('publishes only the latest browser choices and keeps legacy reports enabled', () => {
+    const registry = new PageRegistry({ now: clock().now })
+    registry.attach(pageA)
+    registry.report(pageA, report(1))
+    expect(registry.bestPage()?.pageId).toBe(pageA)
+    registry.report(
+      pageA,
+      report(3, { browserEnabled: false, focusGateEnabled: false, beat: true }),
+    )
+    expect(registry.report(pageA, report(2)).accepted).toBe(false)
+    expect(registry.bestPage()).toBeUndefined()
+    expect(registry.deliveryPages()[0]).toMatchObject({
+      browserEnabled: false,
+      focusGateEnabled: false,
+    })
+    registry.report(pageA, report(4, { beat: true }))
+    expect(registry.bestPage()).toMatchObject({
+      pageId: pageA,
+      browserEnabled: true,
+      focusGateEnabled: true,
+    })
+  })
+
   it('recognizes a Desktop renderer only with local transport', () => {
     const times = clock()
     const registry = new PageRegistry({ now: times.now })
@@ -152,7 +175,7 @@ describe('PageRegistry', () => {
     registry.attach(pageA)
     registry.report(pageA, desktop)
     expect(currentRuntime(registry)).toBe('web')
-    registry.attach(pageB)
+    registry.attach(pageB, true)
     registry.report(pageB, desktop, true)
     times.advance(1)
     registry.attach(pageC)
@@ -161,6 +184,24 @@ describe('PageRegistry', () => {
     expect(registry.nativeDesktopPages().map((page) => page.pageId)).toEqual([pageB])
     registry.detach(pageB)
     expect(currentRuntime(registry)).toBe('web')
+  })
+
+  it('does not upgrade remote locality with a later report or forget remote access on pruning', () => {
+    const times = clock()
+    const registry = new PageRegistry({ now: times.now })
+    const desktop = report(1, { runtime: 'desktop' })
+    registry.attach(pageA, false)
+    registry.report(pageA, desktop, true)
+    expect(registry.get(pageA)).toMatchObject({ access: 'remote', hostDesktop: false })
+    registry.detach(pageA)
+    times.advance(11 * 60 * 1000)
+    expect(registry.prune()).toBe(1)
+    expect(registry.remoteObserved).toBe(true)
+    registry.report(pageB, desktop, true)
+    registry.attach(pageB, true)
+    expect(registry.get(pageB)).toMatchObject({ access: 'local', hostDesktop: true })
+    registry.attach(pageB, false)
+    expect(registry.get(pageB)).toMatchObject({ access: 'remote', hostDesktop: false })
   })
 
   it('refreshes presence on a beat without claiming attention', () => {

@@ -34,6 +34,7 @@ function watchingPages(input: SilenceInput): readonly DeliveryPage[] {
   const ids = input.sessionIds ?? (input.sessionId === null ? [] : [input.sessionId])
   return input.pages.filter(
     (page) =>
+      page.focusGateEnabled !== false &&
       page.focused &&
       isFresh(page, input.now) &&
       (input.mode === 'tab' || (page.sessionId !== null && ids.includes(page.sessionId))),

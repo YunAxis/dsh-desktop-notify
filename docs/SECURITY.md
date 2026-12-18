@@ -35,8 +35,8 @@ https://github.com/YunAxis/dsh-desktop-notify/security/advisories/new
 - 令牌一次性：`/click`、`/activate` 与原生激活共用一个 `jti` 账本，激活前占用，重放返回 409 `token-reused`。只有在**没有产生任何用户可见效果**的失败上才归还预留（例如页面断开且不会继续导航、系统启动器明确失败）；已经抬起桌面窗口或仍会通过 302 导航的失败不归还。Linux D-Bus 在异步激活结果确认可重试前保留通知 id 到 URL 的映射。预留追加写入 `$DSH_HOME/state/dsh-desktop-notify/consumed.jsonl`（0600，写入后 fsync）并在启动时重放，所以重启前用过的令牌在重启后仍被拒绝；重放时清理过期记录，崩溃留下的半行记录在接收新预留前原子移除，完整坏行保持 fail-closed。压缩日志时临时文件先 fsync，再原子替换并 fsync 父目录；替换失败不会先删除旧日志。失败后存储进入不可用状态，后续预留按 fail-closed 拒绝。有效预留达到 4096 条，或日志不可读、不可写、含损坏的完整行时按 fail-closed 返回 503 `token-store-unavailable`，不淘汰仍有效的记录；恢复方式是修复或删除该日志后重启，删除等于放弃跨重启的重放保护。
 - 令牌密钥保存在 DSH 状态目录，权限 0600；不进入日志、通知、账本或配置。读取时先 `lstat` 拒绝符号链接（含 Windows 重解析点），再按描述符校验设备/文件标识与单一硬链接；POSIX 上还要求当前用户所有且不向组或其他用户开放。状态目录在读密钥前验证，末级目录拒绝链接。曾以宽松权限存放的密钥会轮换，而不是收紧权限后继续使用；对应的旧通知不再有效。Windows 上由状态目录 ACL 承担属主隔离。
 - 数据路由要求有效的 DSH 所有者（`owner`）Peer、同源来源和路由规定的客户端头。通知页面和诊断数据在宿主内共享，不向受限 Peer 开放；Peer 撤销会关闭已连接的 SSE 流。同源比较接受 Host 或 DSH WebApp 对外公告的 origin（`webApp.getAdvertisedUrl` / `webStartup.publicUrl`）；反向代理保留 Host 或通过 DSH 配置公开 origin。跨站表单不能设置客户端头，跨站 fetch 的预检不会获准。
-- 接收端 ID 是浏览器配置和站点内生成的随机分组标识，不是身份、凭据或会话权限。它只随已认证页面上报并存于有界内存中的页面记录，不写日志、账本或状态响应。缺少 ID 时按页面隔离，不按 IP 或 MAC 合并。
-- 本机判定要求套接字来源是回环地址，且没有任何转发类头（`Forwarded`、`X-Real-IP` 或任意 `X-Forwarded-*`）；因此经不写头的最小反向代理或 SSH 隧道到达的远程 owner 会话在协议层仍被当作本机等价访问。需要区分时由 DSH 部署提供本机凭据，不能依赖 `X-Forwarded-For` 单一约定。
+- 接收端 ID 是浏览器配置和站点内生成的随机分组标识，不是身份、凭据或会话权限。它只随已认证页面上报并存于有界内存中的页面记录，不写日志、账本或状态响应。缺少 ID 时按页面隔离；本地和远程也不因标识相同而合并，不按 IP 或 MAC 分组。`owner` 是权限，不是个人身份；会话事件不能据此证明本地归属。观察到远程或无法判为直连本机的页面后，本次插件运行不再将浏览器不可投递的事件降级到宿主原生；断连与清理不放开此边界。
+- 本机副作用要求回环套接字、回环 Host、如有 Origin 也须为回环，且没有 `Forwarded`、`X-Real-IP` 或任意 `X-Forwarded-*` 头。原生通知还要求宿主监听与公开入口均为已知回环；仅存在本机页面不足以放开。无标记的代理或 SSH 隧道在全部运输信号均呈回环时仍无法区分，部署不得把它们当作人员身份认证。
 - `POST /dnotify/raise` 是 owner-only、仅回环的数据路由，忽略请求体；Windows 上运行固定 PowerShell helper 恢复父进程的 Electron 主窗口，其他平台只打开固定 `dsh://open`；不接受客户端 URL，不作为通用启动器。web 宿主直接返回 204，失败不改变导航结果。
 - `desktopNotify` 是进程内 Cordis 服务，不暴露 HTTP；插件页「对外 API」关闭后服务仍可读，但推送被拒绝。
 - 通知能力只授权目标激活，不授权登录 DSH。插件不采集或保存宿主启动凭据。SSE 投递、`302` 和系统启动器使用仅携带目标片段的 DSH 链接；只有浏览器已有有效 DSH 会话时才能直接打开私有页面，其他浏览器通过 DSH 的正常认证进入。跳转响应带 `cache-control: no-store` 与 `referrer-policy: no-referrer`。
@@ -79,11 +79,11 @@ https://github.com/YunAxis/dsh-desktop-notify/security/advisories/new
 
 ## 平台约束
 
-- Windows 原生后端在首次原生投递时向当前用户 HKCU 写入 AUMID，并在后台注册兼容用的 `dsh-notify:` 协议；协议键写入 `Owner` 标记，发现属于其它程序时报告冲突而不覆盖；归属无法验证（读取失败、未知输出或探测被策略拦截）时同样 fail-closed，不覆盖也不删除，`/dnotify/uninstall-windows` 在确认后只删除本插件所有的键；该路由要求本机 owner 与回环来源。宿主还把当前监听端口写入 `%LOCALAPPDATA%\dsh-desktop-notify\activate-port`；协议转发脚本只在端口记录存在且与 URI 端口一致时发送令牌，记录缺失、为空或端口不符都拒绝（显式诊断覆盖除外）。兼容脚本不使用代理、不跟随重定向，只接受目标监听端的 2xx 响应。无按钮通知只依赖 AUMID；协议注册失败不阻断显示，由 `/status` 报告 click 失败阶段。Web 运行时的 Toast 点击打开宿主 origin 的 `/dnotify/click`（本地默认是回环；TLS/非回环绑定时须与宿主 origin 完全一致），不依赖该协议；桌面端 launch 为 `dsh://open`，宿主未注册该入口时 launch 记为 `unavailable`，Toast 显示但点击不生效。激活 URL 无法表示时 Toast 仍显示，但点击目标被省略并记录 activation 阶段错误。Windows 原生展示前先探测通知设置；`notifications-disabled`、身份注册失败或 helper 缺失等确定不可用状态不会继续尝试展示，只有瞬时探测失败才允许尝试一次。注册内容不含通知正文或令牌。
+- Windows 原生后端在首次原生投递时向当前用户 HKCU 写入 AUMID，并在后台注册兼容用的 `dsh-notify:` 协议；协议键写入 `Owner` 标记，发现属于其它程序时报告冲突而不覆盖；归属无法验证（读取失败、未知输出或探测被策略拦截）时同样 fail-closed，不覆盖也不删除，`/dnotify/uninstall-windows` 在确认后只删除本插件所有的键；该路由要求本机 owner 与回环来源。宿主还把当前监听端口写入 `%LOCALAPPDATA%\dsh-desktop-notify\activate-port`；协议转发脚本只在端口记录存在且与 URI 端口一致时发送令牌，记录缺失、为空或端口不符都拒绝（显式诊断覆盖除外）。兼容脚本不使用代理、不跟随重定向，只接受目标监听端的 2xx 响应。无按钮通知只依赖 AUMID；协议注册失败不阻断显示，由 `/status` 报告 click 失败阶段。Web 运行时的 Toast 点击打开宿主回环 origin 的 `/dnotify/click`，不依赖该协议；桌面端 launch 为 `dsh://open`，宿主未注册该入口时 launch 记为 `unavailable`，Toast 显示但点击不生效。激活 URL 无法表示时 Toast 仍显示，但点击目标被省略并记录 activation 阶段错误。Windows 原生展示前先探测通知设置；`notifications-disabled`、身份注册失败或 helper 缺失等确定不可用状态不会继续尝试展示，只有瞬时探测失败才允许尝试一次。注册内容不含通知正文或令牌。
 - DSH Desktop 页面使用 `dsh-app://app`；Service Worker 不可用，页面不能聚焦隐藏窗口。桌面端由宿主抬窗：Windows 使用固定 PowerShell helper 恢复窗口句柄，其他平台走 `dsh://open`；页面点击先请求 `POST /dnotify/raise`，该路由只接受 owner、回环来源与客户端头，不接收 URL 或载荷。兼容原生点击需要 SSE 时只选回环上报的 Desktop 页面，不切换远端 Web 会话；无本地 Desktop 页面时只抬窗。
 - Linux 的 D-Bus 回复绑定至发送请求时选定的通知服务唯一名称；激活信号还检查对象路径、接口与签名。通知服务所有者变更时，旧通知映射立即失效。
 - 插件不伪造 Windows 前台权，不使用 `SendInput`、`ALT` 或 `AttachThreadInput`。
-- Firefox 通知兼容性偏好只由 Firefox on Windows 触发，并且只接受从宿主本机回环地址到达、没有任何转发类头（`Forwarded`/`X-Real-IP`/`X-Forwarded-*`）的请求；远程浏览器不写宿主 profile、不重启宿主 Firefox。SSH 隧道呈回环地址且不带转发头，属于本机等价访问，不能据此区分远程与本地用户。宿主不是 Windows 时不扫描 Firefox profile。`user.js` 超过 1 MiB、是符号链接或读取失败时拒绝写入并保留原文件；符号链接的目标仍会被读取用于显示当前值，成功写入使用临时文件原子替换。
+- Firefox 通知兼容性偏好只在 Windows Firefox 中显示，写入与重启须通过直连本机判定；远程只获手动设置指引，不读取宿主 profile、不写宿主文件、不重启宿主 Firefox。宿主不是 Windows 时不扫描 Firefox profile。`user.js` 超过 1 MiB、是符号链接或读取失败时拒绝写入并保留原文件；符号链接的目标仍会被读取用于显示当前值，成功写入使用临时文件原子替换。
 - 不引入浏览器扩展；没有扩展时，原生通知点击无法选中已有后台标签，这是平台边界。
 
 ## 不在范围

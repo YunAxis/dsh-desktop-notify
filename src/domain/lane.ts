@@ -23,6 +23,11 @@ export type Lane =
   | { readonly kind: 'browser'; readonly pageId: string }
   | { readonly kind: 'native'; readonly reason: NativeReason }
   | { readonly kind: 'silent'; readonly reason: SilenceReason }
+  | {
+      readonly kind: 'blocked'
+      readonly reason: 'remote-native-blocked'
+      readonly cause: NativeReason
+    }
 
 /** Why a notification took the native channel. */
 export type NativeReason = PageRefusal | 'browser-disabled' | 'desktop-no-page'
@@ -38,10 +43,17 @@ export interface LaneInput {
   /** Whether an attached page may receive a browser notification. */
   readonly browser: boolean
   readonly pages: readonly DeliveryPage[]
+  /** The deployment or prior traffic precludes a host-native destination. */
+  readonly nativeFallbackBlocked?: boolean
   readonly now: number
 }
 
 function nativeLane(input: LaneInput, reason: NativeReason): Lane {
+  // An owner role or a second local page cannot attest the event's audience.
+  // An unknown listener and a lost remote stream are not local authority.
+  if (input.nativeFallbackBlocked === true || input.pages.some((page) => page.access !== 'local')) {
+    return { kind: 'blocked', reason: 'remote-native-blocked', cause: reason }
+  }
   // A browser's focus does not establish attention at the native destination.
   // Only the local Desktop shell has an explicit relation to that surface.
   if (input.runtime === 'desktop') {

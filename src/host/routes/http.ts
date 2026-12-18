@@ -18,6 +18,7 @@ import {
   type Problem,
   type ProblemCode,
 } from '../../shared/contract.ts'
+import { isLoopbackHttpOrigin } from '../advertised-origin.ts'
 
 /** Apply the headers every dynamic response carries. */
 export function applyCommonHeaders(res: ServerResponse): void {
@@ -155,6 +156,18 @@ export function isLoopbackRequest(req: IncomingMessage): boolean {
   if (address === undefined) return false
   if (address === '::1' || address === '127.0.0.1') return true
   return address.startsWith('127.') || address.startsWith('::ffff:127.')
+}
+
+/** A page is local only with both loopback transport and a loopback authority. */
+export function isDirectHostRequest(req: IncomingMessage): boolean {
+  if (!isLoopbackRequest(req)) return false
+  const authority = headerValue(req, 'host')
+  if (authority === undefined || /[\s\\/?#@%]/.test(authority)) return false
+  const origin = headerValue(req, 'origin')
+  return (
+    isLoopbackHttpOrigin(`http://${authority}`) &&
+    (origin === undefined || isLoopbackHttpOrigin(origin))
+  )
 }
 
 /** A body read outcome. */

@@ -2,6 +2,7 @@
 // Copyright (C) 2026 苏拾柒 and 沐云Mvyvn
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { createBrowserPreferences } from '../../src/client/browser-preferences.ts'
 import type { ClientContext } from '../../src/client/dsh-ctx.ts'
 import {
   installPermissionPrompt,
@@ -165,6 +166,21 @@ afterEach(() => {
 })
 
 describe('notification permission prompt', () => {
+  it('does not prompt when the current browser lane is off', () => {
+    const test = page()
+    const browserPreferences = createBrowserPreferences(
+      test.window as unknown as Parameters<typeof createBrowserPreferences>[0],
+    )
+    browserPreferences.set('browserEnabled', false)
+    test.install({ browserPreferences })
+    expect(test.modals()).toHaveLength(0)
+    browserPreferences.set('browserEnabled', true)
+    expect(test.modals()).toHaveLength(1)
+    browserPreferences.set('browserEnabled', false)
+    expect(test.modals()).toHaveLength(0)
+    browserPreferences.dispose()
+  })
+
   it('explains insecure LAN access without a permission action', () => {
     const test = page({ secure: false, permission: 'denied' })
     const request = vi.fn(async () => 'insecure' as const)
