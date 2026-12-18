@@ -6,6 +6,14 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 ## [Unreleased]
 
+### Changed
+
+- The settings page separates host controls, current-browser permission and compatibility, and per-kind preferences. Each browser profile and site can disable its own browser delivery or focus gate without changing the host or per-kind configuration.
+
+### Fixed
+
+- A remote browser that cannot receive notifications no longer falls back to a native notification on the host, even with a local browser open. Observed remote access survives disconnects and page cleanup for the lifetime of the plugin instance. An externally reachable or unconfirmed entry also blocks fallback before any browser connects.
+
 ## [3.0.0-rc.8] - 2026-12-17
 
 ### Added

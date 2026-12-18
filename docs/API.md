@@ -38,7 +38,7 @@ if (desktopNotify.capabilities.includes('click.session')) {
 | `push` / `pushAlways` / `notify` | 三个方法可用。 |
 | `click.session` / `click.page` / `click.page.plugins` / `click.url` / `click.legacy-url` | 四态点击目标与旧 `url` 字段。 |
 | `web-notification` | 页面级浏览器通知；浏览器写入失败不跨通道补发。 |
-| `native-notification` | Windows Toast 或 Linux D-Bus 原生通道。 |
+| `native-notification` | Windows Toast 或 Linux D-Bus 宿主原生通道；不承接仅远程或混合访问的浏览器失败。 |
 
 ## 载荷
 
@@ -62,7 +62,7 @@ if (desktopNotify.capabilities.includes('click.session')) {
 
 ### `push(item): boolean`
 
-走聚焦门控，返回是否已接受投递。以下情况返回 `false`：载荷无效、API 开关关闭、命中 1.5 秒去重窗口、被静默、通道被关闭或缺少原生后端。
+走聚焦门控，返回是否已接受投递。载荷无效、API 关闭、命中 1.5 秒去重、静默或无可用通道时返回 `false`。没有合格浏览器时，仅允许未观察到远程访问且监听和公开入口均为回环的宿主使用原生。
 
 ### `pushAlways(item): boolean`
 
@@ -108,7 +108,7 @@ interface NotifyApiOutcome {
 | `origin-unavailable` | 无法取得宿主 origin 或生成点击令牌。 |
 | `internal` | 适配器自身异常；服务不会把异常抛给调用方。 |
 | `unloaded` | 插件已卸载，持有旧服务引用的调用方不能再投递。 |
-| `dropped` | 未归类的投递失败；浏览器接收队列已满（内部 `page-busy`）或交付帧超过内部上限（内部 `payload-too-large`）也归入此码。 |
+| `dropped` | 未归类的投递失败，包括浏览器接收队列已满、交付帧超限，或没有合格浏览器且因远程访问、非回环或未知入口而阻止原生后备。 |
 
 错误码是稳定契约。后端返回的 `registration-failed`、`timeout`、D-Bus 错误等文本不会直接暴露给调用方。
 
