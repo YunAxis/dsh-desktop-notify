@@ -69,10 +69,17 @@ export function createClickHandler(deps: ClickRouteDeps): WebRouteLike['handler'
       sendProblem(res, 'token-invalid', '缺少通知令牌。', '/dnotify/click')
       return
     }
-    // Invalid tokens share the same admission budget and are verified at most once.
-    const decision = deps.limiter.take(remoteKey(req), deps.now())
-    if (!decision.allowed) {
-      rejectRateLimited(res, decision, '/dnotify/click')
+    // Invalid capabilities share one admission budget per address. A valid
+    // capability bypasses it: otherwise anyone sharing that address could
+    // exhaust the bucket and block every real notification click.
+    const verification = deps.token.verify(raw)
+    if (!verification.ok) {
+      const decision = deps.limiter.take(remoteKey(req), deps.now())
+      if (!decision.allowed) {
+        rejectRateLimited(res, decision, '/dnotify/click')
+        return
+      }
+      rejectToken(res, verification, '/dnotify/click')
       return
     }
     // The token is single-use: reserve it before any side effect, and give the

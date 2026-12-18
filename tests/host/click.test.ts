@@ -124,18 +124,22 @@ describe('createClickHandler', () => {
     }
   })
 
-  it('rate limits repeated entrances', async () => {
+  it('accepts a valid capability after invalid tokens exhausted the shared bucket', async () => {
     const test = clickSetup()
+    for (const expected of [403, 403, 429]) {
+      const rejected = new FakeResponse()
+      await test.handler(
+        fakeRequest({ url: '/dnotify/click?t=placeholder' }),
+        rejected.asResponse(),
+      )
+      expect(rejected.statusCode).toBe(expected)
+    }
     const raw = test.token.issue({ kind: 'none' })
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const response = new FakeResponse()
       await test.handler(fakeRequest({ url: `/dnotify/click?t=${raw}` }), response.asResponse())
       expect(response.statusCode).toBe(204)
     }
-    const limited = new FakeResponse()
-    await test.handler(fakeRequest({ url: `/dnotify/click?t=${raw}` }), limited.asResponse())
-    expect(limited.statusCode).toBe(429)
-    expect(limited.headers.get('retry-after')).toBe('60')
   })
 
   it('rejects a second click after routing the OS-opened tab to DSH', async () => {
@@ -278,7 +282,7 @@ describe('createActivateHandler', () => {
     expect(invalid.statusCode).toBe(403)
   })
 
-  it('returns the reservation when activation throws', async () => {
+  it('keeps the token spent when activation throws', async () => {
     const test = activateSetup()
     const activator = {
       activate: vi.fn(async () => {
@@ -299,14 +303,15 @@ describe('createActivateHandler', () => {
       first.asResponse(),
     )
     expect(first.statusCode).toBe(500)
-    // The token was released: the retry fails the same way, not as a replay.
+    // The activation may have taken effect: the retry is a replay, not a fresh attempt.
     const second = new FakeResponse()
     await handler(
       fakeRequest({ url: `/dnotify/activate?t=${raw}`, method: 'POST' }),
       second.asResponse(),
     )
-    expect(second.statusCode).toBe(500)
-    expect(second.body).not.toContain('/token-reused')
+    expect(second.statusCode).toBe(409)
+    expect(second.body).toContain('/token-reused')
+    expect(activator.activate).toHaveBeenCalledTimes(1)
   })
 
   it('rejects a forwarded URL that already opened its target', async () => {
