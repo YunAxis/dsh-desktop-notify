@@ -9,6 +9,7 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 ### Changed
 
 - The settings page separates host controls, current-browser permission and compatibility, and per-kind preferences. Each browser profile and site can disable its own browser delivery or focus gate without changing the host or per-kind configuration.
+- The adapted DSH version is now `0.3.0-rc.4`. The supported range remains `>=0.2.2-rc.2 <=0.3.1`.
 
 ### Fixed
 

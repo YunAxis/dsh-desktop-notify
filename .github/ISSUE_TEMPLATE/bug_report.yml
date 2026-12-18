@@ -18,7 +18,7 @@ body:
     id: version
     attributes:
       label: Plugin and DSH versions
-      placeholder: "plugin 3.0.0-rc.8, DSH 0.3.0-rc.3"
+      placeholder: "plugin 3.0.0-rc.8, DSH 0.3.0-rc.4"
     validations:
       required: true
   - type: input

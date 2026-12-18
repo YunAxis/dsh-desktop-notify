@@ -57,7 +57,14 @@ describe('buildSelfCheck', () => {
   })
 
   it('accepts the 0.3 release-candidate line', () => {
-    for (const dshVersion of ['0.3.0-rc.1', '0.3.0-rc.2', '0.3.0-rc.3', '0.3.0', '0.3.1']) {
+    for (const dshVersion of [
+      '0.3.0-rc.1',
+      '0.3.0-rc.2',
+      '0.3.0-rc.3',
+      '0.3.0-rc.4',
+      '0.3.0',
+      '0.3.1',
+    ]) {
       const result = buildSelfCheck({ ...good, dshVersion })
       expect(result.ok, dshVersion).toBe(true)
       expect(result.checks.find((check) => check.name === 'dsh-version')?.ok).toBe(true)
