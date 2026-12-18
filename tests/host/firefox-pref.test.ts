@@ -156,6 +156,73 @@ describe('Firefox preference manager', () => {
     await expect(readFile(join(inside, 'user.js'), 'utf8')).rejects.toThrow()
   })
 
+  it('refuses a missing install default in profiles.ini instead of writing another profile', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'ddn-firefox-'))
+    roots.push(root)
+    const inside = join(root, 'Profiles', 'p1')
+    await mkdir(inside, { recursive: true })
+    await writeFile(
+      join(root, 'profiles.ini'),
+      '[Profile0]\nName=default\nIsRelative=1\nPath=Profiles/p1\nDefault=1\n\n[Install4F96D1932A9F858E]\nDefault=Profiles/missing\n',
+    )
+    const pref = manager(root)
+    expect(pref.status()).toMatchObject({
+      available: false,
+      writable: false,
+      profile: null,
+      reason: 'default-profile-outside-root',
+    })
+    const applied = pref.apply('set')
+    expect(applied.profilePath).toBeNull()
+    expect(applied.defaultProfile).toBe(true)
+    await expect(readFile(join(inside, 'user.js'), 'utf8')).rejects.toThrow()
+  })
+
+  it('refuses a missing install default in installs.ini instead of writing another profile', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'ddn-firefox-'))
+    roots.push(root)
+    const inside = join(root, 'Profiles', 'p1')
+    await mkdir(inside, { recursive: true })
+    await writeFile(
+      join(root, 'profiles.ini'),
+      '[Profile0]\nName=default\nIsRelative=1\nPath=Profiles/p1\nDefault=1\n',
+    )
+    await writeFile(join(root, 'installs.ini'), '[4F96D1932A9F858E]\nDefault=Profiles/missing\n')
+    const pref = manager(root)
+    expect(pref.status()).toMatchObject({
+      available: false,
+      writable: false,
+      profile: null,
+      reason: 'default-profile-outside-root',
+    })
+    const applied = pref.apply('set')
+    expect(applied.profilePath).toBeNull()
+    expect(applied.defaultProfile).toBe(true)
+    await expect(readFile(join(inside, 'user.js'), 'utf8')).rejects.toThrow()
+  })
+
+  it('refuses a missing default profile directory in profiles.ini', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'ddn-firefox-'))
+    roots.push(root)
+    const inside = join(root, 'Profiles', 'p1')
+    await mkdir(inside, { recursive: true })
+    await writeFile(
+      join(root, 'profiles.ini'),
+      '[Profile0]\nName=default\nIsRelative=1\nPath=Profiles/missing\nDefault=1\n\n[Profile1]\nName=other\nIsRelative=1\nPath=Profiles/p1\n',
+    )
+    const pref = manager(root)
+    expect(pref.status()).toMatchObject({
+      available: false,
+      writable: false,
+      profile: null,
+      reason: 'default-profile-outside-root',
+    })
+    const applied = pref.apply('set')
+    expect(applied.profilePath).toBeNull()
+    expect(applied.defaultProfile).toBe(true)
+    await expect(readFile(join(inside, 'user.js'), 'utf8')).rejects.toThrow()
+  })
+
   it('sets and reverts a managed block without touching other preferences', async () => {
     const { root, user } = await fixture(true)
     const pref = manager(root)

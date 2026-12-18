@@ -124,18 +124,49 @@ describe('createClickHandler', () => {
     }
   })
 
-  it('rate limits repeated entrances', async () => {
+  it('accepts a valid capability after invalid tokens exhausted the shared bucket', async () => {
     const test = clickSetup()
+    for (const expected of [403, 403, 429]) {
+      const rejected = new FakeResponse()
+      await test.handler(
+        fakeRequest({ url: '/dnotify/click?t=placeholder' }),
+        rejected.asResponse(),
+      )
+      expect(rejected.statusCode).toBe(expected)
+    }
     const raw = test.token.issue({ kind: 'none' })
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const response = new FakeResponse()
       await test.handler(fakeRequest({ url: `/dnotify/click?t=${raw}` }), response.asResponse())
       expect(response.statusCode).toBe(204)
     }
-    const limited = new FakeResponse()
-    await test.handler(fakeRequest({ url: `/dnotify/click?t=${raw}` }), limited.asResponse())
-    expect(limited.statusCode).toBe(429)
-    expect(limited.headers.get('retry-after')).toBe('60')
+  })
+
+  it('charges replay of a spent capability to the admission bucket', async () => {
+    const test = clickSetup()
+    const raw = test.token.issue({ kind: 'session', sessionId: 'session-a' })
+    const first = new FakeResponse()
+    await test.handler(fakeRequest({ url: `/dnotify/click?t=${raw}` }), first.asResponse())
+    expect(first.statusCode).toBe(302)
+    for (const expected of [409, 409, 429]) {
+      const replay = new FakeResponse()
+      await test.handler(fakeRequest({ url: `/dnotify/click?t=${raw}` }), replay.asResponse())
+      expect(replay.statusCode).toBe(expected)
+    }
+  })
+
+  it('caps a released capability retry loop per token without using the address bucket', async () => {
+    const test = clickSetup()
+    const raw = test.token.issue({ kind: 'none' })
+    for (const expected of [204, 204, 429]) {
+      const response = new FakeResponse()
+      await test.handler(fakeRequest({ url: `/dnotify/click?t=${raw}` }), response.asResponse())
+      expect(response.statusCode).toBe(expected)
+    }
+    const other = test.token.issue({ kind: 'none' })
+    const response = new FakeResponse()
+    await test.handler(fakeRequest({ url: `/dnotify/click?t=${other}` }), response.asResponse())
+    expect(response.statusCode).toBe(204)
   })
 
   it('rejects a second click after routing the OS-opened tab to DSH', async () => {
@@ -153,7 +184,7 @@ describe('createClickHandler', () => {
   })
 })
 
-function activateSetup(runtime: Runtime = 'web') {
+function activateSetup(runtime: Runtime = 'web', limit = 10) {
   const token = tokenService()
   const registry = new PageRegistry({ now: () => NOW })
   const hub = { sendNavigate: vi.fn(() => true) } as unknown as SseHub
@@ -171,7 +202,7 @@ function activateSetup(runtime: Runtime = 'web') {
   const handler = createActivateHandler({
     token,
     activator,
-    limiter: createRateLimiter({ windowMs: 60_000, limit: 10 }),
+    limiter: createRateLimiter({ windowMs: 60_000, limit }),
     runtime: () => runtime,
     now: () => NOW,
   })
@@ -190,6 +221,45 @@ describe('createActivateHandler', () => {
     expect(response.statusCode).toBe(200)
     expect(JSON.parse(response.body)).toEqual({ plan: 'opened' })
     expect(test.launcher.open).toHaveBeenCalledWith(`${ORIGIN}/#dsh-notify=session%3Asession-a`)
+  })
+
+  it('charges replay of a spent capability to the admission bucket', async () => {
+    const test = activateSetup('web', 2)
+    const raw = test.token.issue({ kind: 'session', sessionId: 'session-a' })
+    const first = new FakeResponse()
+    await test.handler(
+      fakeRequest({ url: `/dnotify/activate?t=${raw}`, method: 'POST' }),
+      first.asResponse(),
+    )
+    expect(first.statusCode).toBe(200)
+    for (const expected of [409, 409, 429]) {
+      const replay = new FakeResponse()
+      await test.handler(
+        fakeRequest({ url: `/dnotify/activate?t=${raw}`, method: 'POST' }),
+        replay.asResponse(),
+      )
+      expect(replay.statusCode).toBe(expected)
+    }
+  })
+
+  it('caps a released capability retry loop per token without using the address bucket', async () => {
+    const test = activateSetup('web', 2)
+    const raw = test.token.issue({ kind: 'none' })
+    for (const expected of [200, 200, 429]) {
+      const response = new FakeResponse()
+      await test.handler(
+        fakeRequest({ url: `/dnotify/activate?t=${raw}`, method: 'POST' }),
+        response.asResponse(),
+      )
+      expect(response.statusCode).toBe(expected)
+    }
+    const other = test.token.issue({ kind: 'none' })
+    const response = new FakeResponse()
+    await test.handler(
+      fakeRequest({ url: `/dnotify/activate?t=${other}`, method: 'POST' }),
+      response.asResponse(),
+    )
+    expect(response.statusCode).toBe(200)
   })
 
   it('opens on the host without navigating an attached LAN page', async () => {
@@ -278,7 +348,7 @@ describe('createActivateHandler', () => {
     expect(invalid.statusCode).toBe(403)
   })
 
-  it('returns the reservation when activation throws', async () => {
+  it('keeps the token spent when activation throws', async () => {
     const test = activateSetup()
     const activator = {
       activate: vi.fn(async () => {
@@ -299,14 +369,15 @@ describe('createActivateHandler', () => {
       first.asResponse(),
     )
     expect(first.statusCode).toBe(500)
-    // The token was released: the retry fails the same way, not as a replay.
+    // The activation may have taken effect: the retry is a replay, not a fresh attempt.
     const second = new FakeResponse()
     await handler(
       fakeRequest({ url: `/dnotify/activate?t=${raw}`, method: 'POST' }),
       second.asResponse(),
     )
-    expect(second.statusCode).toBe(500)
-    expect(second.body).not.toContain('/token-reused')
+    expect(second.statusCode).toBe(409)
+    expect(second.body).toContain('/token-reused')
+    expect(activator.activate).toHaveBeenCalledTimes(1)
   })
 
   it('rejects a forwarded URL that already opened its target', async () => {

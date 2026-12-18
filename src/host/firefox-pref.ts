@@ -198,7 +198,13 @@ function profilesOf(root: string): ProfileLookup {
         continue
       }
       const realDefault = realDirectory(defaultPath)
-      if (realDefault === null) continue
+      if (realDefault === null) {
+        // A default profile whose directory is missing or not a directory
+        // cannot be proven safe. Writing another profile in the root would
+        // silently edit a profile the user did not choose.
+        rejectedDefault = true
+        continue
+      }
       if (!insideRoot(rootReal, realDefault)) {
         rejectedDefault = true
         continue

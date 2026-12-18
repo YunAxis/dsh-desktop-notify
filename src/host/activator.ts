@@ -16,7 +16,7 @@ import type { ClickTarget } from '../shared/target.ts'
 import { DESKTOP_OPEN_URL } from './desktop.ts'
 import type { LoggerLike } from './dsh.ts'
 import type { DeepLink } from './entry-url.ts'
-import type { Launcher } from './launcher.ts'
+import { type Launcher, launchMayHaveEffect } from './launcher.ts'
 import type { PageRegistry } from './page-registry.ts'
 import type { SseHub } from './sse-channel.ts'
 
@@ -78,14 +78,24 @@ export function createActivator(deps: ActivatorDeps): Activator {
       const launched = await deps.launcher.open(decision.url)
       return launched.ok
         ? { kind: 'opened', clickId, url: decision.url }
-        : { kind: 'failed', clickId, reason: 'open-failed', effective: false }
+        : {
+            kind: 'failed',
+            clickId,
+            reason: 'open-failed',
+            effective: launchMayHaveEffect(launched),
+          }
     }
 
     if (decision.kind === 'open-deep-link' && desktop) {
       const raised = await deps.launcher.open(DESKTOP_OPEN_URL)
       return raised.ok
         ? { kind: 'focused', clickId }
-        : { kind: 'failed', clickId, reason: 'open-failed', effective: false }
+        : {
+            kind: 'failed',
+            clickId,
+            reason: 'open-failed',
+            effective: launchMayHaveEffect(raised),
+          }
     }
 
     // A malformed origin must fail before opening or raising any window.
@@ -99,21 +109,28 @@ export function createActivator(deps: ActivatorDeps): Activator {
       const launched = await deps.launcher.open(link)
       return launched.ok
         ? { kind: 'opened', clickId, url: link }
-        : { kind: 'failed', clickId, reason: 'open-failed', effective: false }
+        : {
+            kind: 'failed',
+            clickId,
+            reason: 'open-failed',
+            effective: launchMayHaveEffect(launched),
+          }
     }
 
     const command: NavigateCommand = { clickId, target, deepLink: link, atMs: deps.now() }
     let focused = false
+    let raiseEffective = false
     if (desktop) {
       const raised = await deps.launcher.open(DESKTOP_OPEN_URL)
       focused = raised.ok
+      raiseEffective = launchMayHaveEffect(raised)
     }
     try {
       if (!deps.hub.sendNavigate(decision.pageId, command)) {
-        return { kind: 'failed', clickId, reason: 'not-ready', effective: focused }
+        return { kind: 'failed', clickId, reason: 'not-ready', effective: raiseEffective }
       }
     } catch {
-      return { kind: 'failed', clickId, reason: 'not-ready', effective: focused }
+      return { kind: 'failed', clickId, reason: 'not-ready', effective: raiseEffective }
     }
     deps.log.info({ entry, pageId: decision.pageId, targetKind: target.kind }, 'click.delivered')
     return { kind: 'delivered', clickId, pageId: decision.pageId, focused }

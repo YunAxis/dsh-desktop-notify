@@ -26,6 +26,18 @@ export interface Launcher {
   open(url: string): Promise<LaunchResult>
 }
 
+/**
+ * Whether a failed launch may still have opened something.
+ *
+ * `invalid-url`, `unsupported-platform` and `spawn-failed` all happen before a
+ * target is handed to the OS. A launcher that timed out or exited non-zero may
+ * already have opened the target, so it must be treated as effective.
+ */
+export function launchMayHaveEffect(result: LaunchResult): boolean {
+  if (result.ok) return true
+  return result.reason === 'timeout' || result.reason === 'exit'
+}
+
 /** Spawn shape used by tests. */
 export type SpawnLike = (
   command: string,

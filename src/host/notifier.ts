@@ -62,6 +62,8 @@ export interface NotifierDeps {
   /** Absolute PNG path used as the native notification logo. */
   readonly iconPath?: string | null
   readonly makeDeliveryId?: () => DeliveryId
+  /** Called after a browser delivery was written, for ack issuance tracking. */
+  readonly onBrowserDelivered?: (deliveryId: DeliveryId) => void
 }
 
 /** Per-call lane overrides. The external API uses both fields. */
@@ -306,6 +308,11 @@ function sendBrowser(
   }
   deps.metrics.increment('deliveries')
   deps.metrics.increment('browser')
+  try {
+    deps.onBrowserDelivered?.(prepared.deliveryId)
+  } catch {
+    // Ack issuance tracking is diagnostic and must not undo a sent delivery.
+  }
   deps.log.info({ deliveryId: prepared.deliveryId, pageId, kind: intent.kind }, 'delivery.browser')
   return { lane: 'browser', delivered: true }
 }

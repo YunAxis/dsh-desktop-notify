@@ -39,8 +39,8 @@ import type {
 import { ProcessPool } from './process-pool.ts'
 import { windowsPowerShellPath, windowsRegPath } from './system-paths.ts'
 import { createSpawnRunner } from './win32-process-runner.ts'
-import { activationPort, toastLaunch } from './win32-toast-activation.ts'
-import { toastTag } from './win32-toast-command.ts'
+import { clickPort, toastLaunch } from './win32-toast-activation.ts'
+import { protocolCommand, toastTag } from './win32-toast-command.ts'
 import {
   APP_ID,
   CLEAR_TIMEOUT_MS,
@@ -63,7 +63,12 @@ import {
   regAddArgs,
   regQueryArgs,
 } from './win32-toast-registry.ts'
-import { CLICK_SCRIPT_URL, OWNER_QUERY_SCRIPT, TOAST_HELPER_SCRIPT } from './win32-toast-scripts.ts'
+import {
+  CLICK_SCRIPT_URL,
+  OWNER_QUERY_SCRIPT,
+  removeProtocolScript,
+  TOAST_HELPER_SCRIPT,
+} from './win32-toast-scripts.ts'
 import type {
   ProcessOutcome,
   ProcessRequest,
@@ -73,7 +78,12 @@ import type {
 } from './win32-toast-types.ts'
 import { buildToastXml, hasInvalidXmlCharacter } from './win32-toast-xml.ts'
 
-export { activationPort, toastLaunch, windowsActivationPortFile } from './win32-toast-activation.ts'
+export {
+  activationPort,
+  clickPort,
+  toastLaunch,
+  windowsActivationPortFile,
+} from './win32-toast-activation.ts'
 export { protocolCommand, toastTag } from './win32-toast-command.ts'
 export {
   clickWrites,
@@ -109,8 +119,13 @@ class Win32ToastBackend implements NotificationBackend {
   private readonly now: () => number
   private readonly portFile: string | undefined
   private readonly activationOrigin: (() => string) | undefined
-  /** The port already written to `portFile`; null before the first write. */
-  private portFileWritten: number | null = null
+  /**
+   * The port the port file should contain: a number, `null` for no clickable
+   * local port (file removed), or `undefined` when a write has to be retried.
+   */
+  private portFileWritten: number | null | undefined = undefined
+  /** Serializes port-file updates so the last request always wins on disk. */
+  private portWrites: Promise<void> = Promise.resolve()
   private readonly pool = new ProcessPool({
     maxActive: TOAST_CONCURRENCY,
     maxQueued: TOAST_QUEUE_DEPTH,
@@ -152,6 +167,11 @@ class Win32ToastBackend implements NotificationBackend {
   private readonly active = new Set<AbortController>()
   private readonly pending = new Set<Promise<void>>()
 
+  /** Serializes protocol-key registration and removal. */
+  private clickChain: Promise<unknown> = Promise.resolve()
+  /** Set by unregister(): this process must not re-register afterwards. */
+  private clickDisabled = false
+
   constructor(options: Win32ToastOptions) {
     this.platform = options.platform ?? process.platform
     this.runner = options.processes ?? createSpawnRunner()
@@ -164,16 +184,31 @@ class Win32ToastBackend implements NotificationBackend {
    * Record the port this process serves so the protocol forwarder only sends a
    * token back to it. Best effort: the toast never waits on this write.
    */
-  private recordClickPort(activationUrl: string | null): void {
-    if (this.portFile === undefined || activationUrl === null) return
-    const port = activationPort(activationUrl)
-    if (port === null || this.portFileWritten === port) return
+  private recordClickPort(launchUrl: string | null): void {
+    if (this.portFile === undefined) return
+    const port = clickPort(launchUrl)
+    if (port === this.portFileWritten) return
     this.portFileWritten = port
     const path = this.portFile
-    void mkdir(dirname(path), { recursive: true })
-      .then(() => writeFile(path, `${port}\n`, 'utf8'))
+    this.portWrites = this.portWrites
+      .then(async () => {
+        // A newer show already chose the desired state.
+        if (this.portFileWritten !== port) return
+        if (port === null) {
+          try {
+            await unlink(path)
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+          }
+          return
+        }
+        await mkdir(dirname(path), { recursive: true })
+        if (this.portFileWritten !== port) return
+        await writeFile(path, `${port}\n`, 'utf8')
+      })
       .catch(() => {
-        if (this.portFileWritten === port) this.portFileWritten = null
+        // Let a later show retry the same target.
+        if (this.portFileWritten === port) this.portFileWritten = undefined
       })
   }
 
@@ -310,7 +345,9 @@ class Win32ToastBackend implements NotificationBackend {
         if (activationInvalid) this.recordError('activation', 'activation-url-invalid')
       }
     }
-    this.recordClickPort(item.activationUrl)
+    // The port file trusts exactly the launch that survived origin validation;
+    // a rejected URL or a non-loopback/deep-link launch clears an older one.
+    this.recordClickPort(launch)
     const iconSrc = this.iconUriFor(item.iconPath)
     const xml = buildToastXml({ title: item.title, body: item.body, launch, iconSrc })
     // The identity is required for the OS to accept the toast; the click
@@ -429,20 +466,39 @@ class Win32ToastBackend implements NotificationBackend {
   }
 
   private async ensureClick(): Promise<boolean> {
+    if (this.clickDisabled) return false
     if (this.clickOk) return true
     if (this.clickFailedAt !== 0 && this.now() - this.clickFailedAt < REGISTRATION_RETRY_MS) {
       return false
     }
-    this.click ??= this.registerClick()
-      .then((ok) => {
+    if (this.click !== undefined) return this.click
+    const pending = this.runClickTask(async () => {
+      if (this.clickDisabled) return false
+      const ok = await this.registerClick()
+      if (!this.clickDisabled) {
         this.clickOk = ok
         if (!ok) this.clickFailedAt = this.now()
-        return ok
-      })
-      .finally(() => {
-        this.click = undefined
-      })
-    return this.click
+      }
+      return ok
+    }).finally(() => {
+      this.click = undefined
+    })
+    this.click = pending
+    return pending
+  }
+
+  /**
+   * Run one protocol-key operation. Registration and removal both check then
+   * write the registry across several processes; serializing them here keeps
+   * this plugin's own operations from interleaving with each other.
+   */
+  private runClickTask<T>(task: () => Promise<T>): Promise<T> {
+    const run = this.clickChain.then(task, task)
+    this.clickChain = run.then(
+      () => undefined,
+      () => undefined,
+    )
+    return run
   }
 
   private async registerClick(): Promise<boolean> {
@@ -506,19 +562,35 @@ class Win32ToastBackend implements NotificationBackend {
    */
   async unregister(): Promise<boolean> {
     if (this.platform !== 'win32') return false
+    // Once removal was requested this process must not register the key again.
+    this.clickDisabled = true
     try {
-      const owner = await this.clickKeyOwner()
-      this.clickConflicted = owner === 'other'
-      if (owner !== 'ours') return false
-      const outcome = await this.runProcess({
-        file: this.regPath,
-        args: ['delete', `HKCU\\Software\\Classes\\${CLICK_SCHEME}`, '/f'],
-        timeoutMs: REGISTRY_TIMEOUT_MS,
+      return await this.runClickTask(async () => {
+        const owner = await this.clickKeyOwner()
+        this.clickConflicted = owner === 'other'
+        if (owner !== 'ours') return false
+        const scriptPath = fileURLToPath(CLICK_SCRIPT_URL)
+        const expected = protocolCommand(scriptPath)
+        if (expected === null) return false
+        const outcome = await this.runProcess({
+          file: this.powershellPath,
+          args: [
+            '-NoProfile',
+            '-NonInteractive',
+            '-ExecutionPolicy',
+            'Bypass',
+            '-Command',
+            removeProtocolScript(expected),
+          ],
+          timeoutMs: REGISTRY_TIMEOUT_MS,
+        })
+        if (!(outcome.kind === 'ok' || (outcome.kind === 'exit' && outcome.code === 12))) {
+          return false
+        }
+        this.clickOk = false
+        this.clickFailedAt = 0
+        return true
       })
-      if (outcome.kind !== 'ok') return false
-      this.clickOk = false
-      this.clickFailedAt = 0
-      return true
     } catch {
       return false
     }

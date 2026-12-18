@@ -41,19 +41,33 @@ export function createActivateHandler(deps: ActivateRouteDeps): WebRouteLike['ha
       sendProblem(res, 'token-invalid', '缺少通知令牌。', '/dnotify/activate')
       return
     }
-    // Invalid tokens share the same admission budget and are verified at most once.
-    const decision = deps.limiter.take(remoteKey(req), deps.now())
-    if (!decision.allowed) {
-      rejectRateLimited(res, decision, '/dnotify/activate')
+    // A usable capability bypasses the shared admission budget so another
+    // local user or process cannot exhaust the bucket and block genuine
+    // notification clicks. Failed attempts — malformed, expired, already
+    // spent, or an unavailable ledger — are charged to the budget instead, so
+    // replaying one valid-but-spent token cannot hammer the token store
+    // without bound.
+    const claimed = deps.token.consume(raw)
+    if (!claimed.ok) {
+      const decision = deps.limiter.take(remoteKey(req), deps.now())
+      if (!decision.allowed) {
+        rejectRateLimited(res, decision, '/dnotify/activate')
+        return
+      }
+      rejectToken(res, claimed, '/dnotify/activate')
+      return
+    }
+    // A no-effect attempt returns the reservation, so the same capability can
+    // be presented again. Cap that retry loop per token without sharing the
+    // address bucket that failed attempts use.
+    const tokenBudget = deps.limiter.take(`token:${claimed.claims.jti}`, deps.now())
+    if (!tokenBudget.allowed) {
+      deps.token.release(claimed.claims.jti)
+      rejectRateLimited(res, tokenBudget, '/dnotify/activate')
       return
     }
     // Single-use: reserve the token before the forwarder can cause a launch or
     // a delivery, and return the reservation when nothing was reached.
-    const claimed = deps.token.consume(raw)
-    if (!claimed.ok) {
-      rejectToken(res, claimed, '/dnotify/activate')
-      return
-    }
     const release = (): void => {
       deps.token.release(claimed.claims.jti)
     }
@@ -62,8 +76,8 @@ export function createActivateHandler(deps: ActivateRouteDeps): WebRouteLike['ha
     try {
       outcome = await deps.activator.activate(claimed.target, 'protocol')
     } catch {
-      // Nothing was reached, so the token must not stay spent.
-      release()
+      // The activator did not report whether anything was reached. Treat the
+      // token as spent: replaying it could open the target a second time.
       sendProblem(res, 'internal', '打开目标失败，详情见宿主日志。', '/dnotify/activate')
       return
     }

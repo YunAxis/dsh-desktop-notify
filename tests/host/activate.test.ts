@@ -172,4 +172,45 @@ describe('createActivator', () => {
     expect(test.hub.sendNavigate).toHaveBeenCalledTimes(1)
     expect(test.launcher.open).toHaveBeenCalledWith('dsh://open')
   })
+
+  it.each(['timeout', 'exit'] as const)(
+    'marks a launch failure with %s as possibly effective',
+    async (reason) => {
+      const test = setup()
+      test.launcher.open.mockResolvedValueOnce({ ok: false, reason })
+      const outcome = await test.activator.activate(
+        { kind: 'url', url: 'https://example.com/' },
+        entry,
+      )
+      expect(outcome).toMatchObject({ kind: 'failed', reason: 'open-failed', effective: true })
+    },
+  )
+
+  it('marks a launch that never started as ineffective', async () => {
+    const test = setup()
+    test.launcher.open.mockResolvedValueOnce({ ok: false, reason: 'spawn-failed' })
+    const outcome = await test.activator.activate(
+      { kind: 'url', url: 'https://example.com/' },
+      entry,
+    )
+    expect(outcome).toMatchObject({ kind: 'failed', reason: 'open-failed', effective: false })
+  })
+
+  it('treats an uncertain desktop raise as effective when navigation cannot be delivered', async () => {
+    const test = setup('desktop')
+    attachPage(test.registry, 'desktop')
+    ;(test.hub.sendNavigate as unknown as ReturnType<typeof vi.fn>).mockReturnValue(false)
+    test.launcher.open.mockResolvedValueOnce({ ok: false, reason: 'timeout' })
+    const outcome = await test.activator.activate(session, entry)
+    expect(outcome).toMatchObject({ kind: 'failed', reason: 'not-ready', effective: true })
+  })
+
+  it('lets the caller retry when the desktop raise never started and navigation failed', async () => {
+    const test = setup('desktop')
+    attachPage(test.registry, 'desktop')
+    ;(test.hub.sendNavigate as unknown as ReturnType<typeof vi.fn>).mockReturnValue(false)
+    test.launcher.open.mockResolvedValueOnce({ ok: false, reason: 'spawn-failed' })
+    const outcome = await test.activator.activate(session, entry)
+    expect(outcome).toMatchObject({ kind: 'failed', reason: 'not-ready', effective: false })
+  })
 })
