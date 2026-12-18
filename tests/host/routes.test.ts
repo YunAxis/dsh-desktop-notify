@@ -36,6 +36,7 @@ interface World {
   readonly hub: SseHub
   readonly onAck: ReturnType<typeof vi.fn>
   readonly onChatGptReport: ReturnType<typeof vi.fn>
+  readonly issued: Set<string>
   close(): Promise<void>
 }
 
@@ -82,12 +83,13 @@ function cookieValue(req: IncomingMessage, name: string): string | undefined {
   return undefined
 }
 
-async function createWorld(): Promise<World> {
+async function createWorld(options: { issued?: string[] } = {}): Promise<World> {
   const now = 1_767_225_600_000
   const webServer = new FakeWebServer()
   const registry = new PageRegistry({ now: () => now })
   const hub = new SseHub({ now: () => now, pingMs: 60_000 })
   const onAck = vi.fn()
+  const issued = new Set(options.issued)
   const onChatGptReport = vi.fn()
   const disposers: (() => void)[] = []
 
@@ -128,6 +130,7 @@ async function createWorld(): Promise<World> {
       now: () => now,
       logger: silentLogger,
       onAck,
+      isIssuedDelivery: (deliveryId) => issued.has(deliveryId),
     }),
     raise: createRaiseHandler({
       raiseWindow: async () => ({ ok: true }),
@@ -194,6 +197,7 @@ async function createWorld(): Promise<World> {
     hub,
     onAck,
     onChatGptReport,
+    issued,
     close: async () => {
       hub.closeAll('shutdown')
       for (const dispose of disposers) dispose()
@@ -207,8 +211,8 @@ async function createWorld(): Promise<World> {
 
 const worlds: World[] = []
 
-async function world(): Promise<World> {
-  const created = await createWorld()
+async function world(options: { issued?: string[] } = {}): Promise<World> {
+  const created = await createWorld(options)
   worlds.push(created)
   return created
 }
@@ -627,7 +631,7 @@ describe('page reports and acknowledgements', () => {
   })
 
   it('accepts each click id once', async () => {
-    const w = await world()
+    const w = await world({ issued: ['d_0123456789abcdef'] })
     const ack = {
       clickId: 'c_0123456789abcdef',
       deliveryId: 'd_0123456789abcdef',
@@ -643,6 +647,42 @@ describe('page reports and acknowledgements', () => {
       expect(response.status).toBe(204)
     }
     expect(w.onAck).toHaveBeenCalledTimes(1)
+  })
+
+  it('ignores acknowledgements for deliveries the host never issued', async () => {
+    const w = await world({ issued: ['d_0123456789abcdef'] })
+    const unknown = {
+      clickId: 'c_aaaaaaaaaaaaaaaa',
+      deliveryId: 'd_ffffffffffffffff',
+      entry: 'browser-sw',
+      result: 'navigated',
+    }
+    const ignored = await fetch(`${w.base}/dnotify/ack`, {
+      method: 'POST',
+      headers: { ...ownerClient, 'content-type': 'application/json' },
+      body: JSON.stringify(unknown),
+    })
+    expect(ignored.status).toBe(204)
+    expect(w.onAck).not.toHaveBeenCalled()
+
+    // An ignored acknowledgement must not occupy the click-id dedupe slot, and
+    // the real click ids the browser generates stay unrepeatable only by the
+    // host-issued delivery id check.
+    const valid = { ...unknown, deliveryId: 'd_0123456789abcdef' }
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const response = await fetch(`${w.base}/dnotify/ack`, {
+        method: 'POST',
+        headers: { ...ownerClient, 'content-type': 'application/json' },
+        body: JSON.stringify(valid),
+      })
+      expect(response.status).toBe(204)
+    }
+    expect(w.onAck).toHaveBeenCalledTimes(1)
+    expect(w.onAck).toHaveBeenCalledWith(
+      expect.objectContaining({ deliveryId: 'd_0123456789abcdef' }),
+      expect.anything(),
+      expect.any(Number),
+    )
   })
 })
 

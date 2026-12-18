@@ -145,4 +145,13 @@ describe('createNativeActivation', () => {
     await test.handler(`${ORIGIN}/dnotify/activate?t=${encodeURIComponent(expired)}`)
     expect(test.activate).not.toHaveBeenCalled()
   })
+
+  it('does not offer a retry when the activation throws', async () => {
+    const test = setup()
+    test.activate.mockRejectedValueOnce(new Error('boom'))
+    const raw = test.token.issue({ kind: 'session', sessionId: 'session-a' })
+    await expect(test.handler(activationUrl(raw))).resolves.toBe(false)
+    await expect(test.handler(activationUrl(raw))).resolves.toBe(false)
+    expect(test.activate).toHaveBeenCalledTimes(1)
+  })
 })

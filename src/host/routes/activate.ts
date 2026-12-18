@@ -41,10 +41,17 @@ export function createActivateHandler(deps: ActivateRouteDeps): WebRouteLike['ha
       sendProblem(res, 'token-invalid', '缺少通知令牌。', '/dnotify/activate')
       return
     }
-    // Invalid tokens share the same admission budget and are verified at most once.
-    const decision = deps.limiter.take(remoteKey(req), deps.now())
-    if (!decision.allowed) {
-      rejectRateLimited(res, decision, '/dnotify/activate')
+    // Invalid capabilities share one admission budget per address. A valid
+    // capability bypasses it so another local user or process cannot exhaust
+    // the bucket and block genuine notification clicks.
+    const verification = deps.token.verify(raw)
+    if (!verification.ok) {
+      const decision = deps.limiter.take(remoteKey(req), deps.now())
+      if (!decision.allowed) {
+        rejectRateLimited(res, decision, '/dnotify/activate')
+        return
+      }
+      rejectToken(res, verification, '/dnotify/activate')
       return
     }
     // Single-use: reserve the token before the forwarder can cause a launch or
@@ -62,8 +69,8 @@ export function createActivateHandler(deps: ActivateRouteDeps): WebRouteLike['ha
     try {
       outcome = await deps.activator.activate(claimed.target, 'protocol')
     } catch {
-      // Nothing was reached, so the token must not stay spent.
-      release()
+      // The activator did not report whether anything was reached. Treat the
+      // token as spent: replaying it could open the target a second time.
       sendProblem(res, 'internal', '打开目标失败，详情见宿主日志。', '/dnotify/activate')
       return
     }

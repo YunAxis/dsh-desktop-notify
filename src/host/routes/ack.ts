@@ -27,6 +27,8 @@ export interface AckDeps {
   readonly logger: LoggerLike
   readonly onAck: (ack: AckReport, peer: PeerScope | undefined, receivedAtMs: number) => void
   readonly maxBodyBytes?: number
+  /** Whether the host issued this delivery id; omitted skips the check. */
+  readonly isIssuedDelivery?: (deliveryId: string) => boolean
 }
 
 /** Build the acknowledgement handler. */
@@ -74,6 +76,11 @@ export function createAckHandler(deps: AckDeps): WebRouteLike['handler'] {
     if (!decision.allowed) {
       res.setHeader('retry-after', String(decision.retryAfterSec))
       sendProblem(res, 'rate-limited', '回报过于频繁。', '/dnotify/ack')
+      return
+    }
+    if (deps.isIssuedDelivery !== undefined && !deps.isIssuedDelivery(parsed.value.deliveryId)) {
+      deps.logger.debug({ route: 'ack', reason: 'delivery-unknown' }, 'ack.ignored')
+      sendEmpty(res, 204)
       return
     }
     if (!remember(parsed.value.clickId)) {

@@ -659,4 +659,58 @@ describe('createNotifier', () => {
       'delivery.native',
     )
   })
+
+  it('reports a browser delivery so acknowledgements can be validated', async () => {
+    const test = setup()
+    const delivered = vi.fn()
+    const notifier = createNotifier({
+      registry: test.registry,
+      hub: test.hub,
+      token: test.token,
+      deepLink,
+      metrics: test.metrics,
+      native: {
+        backend: test.backend,
+        allowFallback: test.allowFallback,
+        ensureAvailable: test.ensureAvailable,
+      },
+      config,
+      now: () => NOW,
+      log: logger,
+      runtime: () => 'web',
+      origin: () => ORIGIN,
+      onBrowserDelivered: delivered,
+    })
+    attach(test.registry, 'session-b')
+    expect(await notifier.notify(intent)).toEqual({ lane: 'browser', delivered: true })
+    expect(delivered).toHaveBeenCalledTimes(1)
+    expect(delivered).toHaveBeenCalledWith(expect.stringMatching(/^d_[0-9a-f]{16}$/))
+  })
+
+  it('reports no browser delivery when the page is gone', async () => {
+    const test = setup()
+    const delivered = vi.fn()
+    const notifier = createNotifier({
+      registry: test.registry,
+      hub: test.hub,
+      token: test.token,
+      deepLink,
+      metrics: test.metrics,
+      native: {
+        backend: test.backend,
+        allowFallback: test.allowFallback,
+        ensureAvailable: test.ensureAvailable,
+      },
+      config,
+      now: () => NOW,
+      log: logger,
+      runtime: () => 'web',
+      origin: () => ORIGIN,
+      onBrowserDelivered: delivered,
+    })
+    attach(test.registry, 'session-b')
+    ;(test.hub.sendDelivery as ReturnType<typeof vi.fn>).mockReturnValue('missing')
+    expect(await notifier.notify(intent)).toMatchObject({ lane: 'browser', delivered: false })
+    expect(delivered).not.toHaveBeenCalled()
+  })
 })
