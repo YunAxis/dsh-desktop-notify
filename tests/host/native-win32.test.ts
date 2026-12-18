@@ -259,18 +259,21 @@ describe('toast launch', () => {
     expect(toastLaunch('http://127.0.0.1:3080/dnotify/activate?t=bad\u0000token')).toBeNull()
   })
 
-  it('accepts the host-issued HTTPS or LAN origin when explicitly allowed', () => {
-    const origin = 'https://192.168.1.5:3080'
+  it('accepts the host-issued HTTPS or non-loopback origin when explicitly allowed', () => {
+    const origin = 'https://dsh.example.test:3080'
     expect(toastLaunch(`${origin}/dnotify/activate?t=ddn1.payload.signature`, origin)).toBe(
       `${origin}/dnotify/click?t=ddn1.payload.signature`,
     )
     expect(
-      toastLaunch('https://192.168.1.5:3080/dnotify/activate?t=x', 'https://other.example'),
+      toastLaunch('https://dsh.example.test:3080/dnotify/activate?t=x', 'https://other.example'),
     ).toBeNull()
     expect(
-      toastLaunch('http://192.168.1.5:3080/dnotify/activate?t=x', 'https://192.168.1.5:3080'),
+      toastLaunch(
+        'http://dsh.example.test:3080/dnotify/activate?t=x',
+        'https://dsh.example.test:3080',
+      ),
     ).toBeNull()
-    expect(toastLaunch('https://192.168.1.5:3080/dnotify/click?t=x', origin)).toBeNull()
+    expect(toastLaunch('https://dsh.example.test:3080/dnotify/click?t=x', origin)).toBeNull()
   })
 
   it('refuses an oversized activation URL', () => {
@@ -722,7 +725,7 @@ describe('win32 toast backend', () => {
 
   it('shows a toast whose activation URL uses the host HTTPS origin', async () => {
     const os = createFakeOs()
-    const origin = 'https://192.168.1.5:3080'
+    const origin = 'https://dsh.example.test:3080'
     const backend = createWin32ToastBackend({
       platform: 'win32',
       processes: os.runner,
@@ -732,7 +735,7 @@ describe('win32 toast backend', () => {
       backend.show(item({ activationUrl: `${origin}/dnotify/activate?t=ddn1.a.b` })),
     ).resolves.toEqual({ ok: true })
     const show = toastRequests(os.requests).find((request) => request.stdin !== undefined)
-    expect(show?.stdin).toContain('launch="https://192.168.1.5:3080/dnotify/click?t=ddn1.a.b"')
+    expect(show?.stdin).toContain('launch="https://dsh.example.test:3080/dnotify/click?t=ddn1.a.b"')
     await backend.dispose()
   })
 

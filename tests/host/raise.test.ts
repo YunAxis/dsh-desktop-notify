@@ -64,7 +64,7 @@ describe('createRaiseHandler', () => {
     const test = setup()
     const response = new FakeResponse()
     await test.handler(
-      fakeRequest({ url: '/dnotify/raise', method: 'POST', remoteAddress: '10.0.0.5' }),
+      fakeRequest({ url: '/dnotify/raise', method: 'POST', remoteAddress: '192.0.2.5' }),
       response.asResponse(),
       owner,
     )

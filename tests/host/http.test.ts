@@ -49,8 +49,8 @@ describe('loopback detection', () => {
     )
   })
 
-  it('treats LAN and forwarded requests as remote', () => {
-    expect(isLoopbackRequest(fakeRequest({ url: '/', remoteAddress: '10.0.0.5' }))).toBe(false)
+  it('treats non-loopback and forwarded requests as remote', () => {
+    expect(isLoopbackRequest(fakeRequest({ url: '/', remoteAddress: '192.0.2.5' }))).toBe(false)
     for (const headers of [
       { 'x-forwarded-for': '203.0.113.7' },
       { forwarded: 'for=203.0.113.7' },
