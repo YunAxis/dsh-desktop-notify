@@ -16,6 +16,7 @@ import { windowsPowerShellPath } from '../../src/host/native/system-paths.ts'
 import {
   activationPort,
   buildToastXml,
+  clickPort,
   createWin32ToastBackend,
   escapeXml,
   hasInvalidXmlCharacter,
@@ -127,7 +128,25 @@ function createFakeOs(options: FakeOsOptions = {}): FakeOs {
         }
       }
       if (request.args.includes('-Command')) {
+        const scriptIndex = request.args.indexOf('-Command') + 1
+        const script = request.args[scriptIndex] ?? ''
         if (options.unverifiableOwner === true) return { kind: 'exit', code: 14, stdout: '' }
+        if (script.includes('Remove-Item')) {
+          const scheme = values.get(SCHEME_KEY)
+          if (scheme === undefined) return { kind: 'exit', code: 10, stdout: '' }
+          const command = values.get(COMMAND_KEY)?.get('(Default)')
+          if (
+            scheme.get('Owner') !== 'yunaxis:dsh-desktop-notify' ||
+            command === undefined ||
+            !command.includes('notify-click.ps1')
+          ) {
+            return { kind: 'exit', code: 13, stdout: '' }
+          }
+          for (const key of [...values.keys()]) {
+            if (key === SCHEME_KEY || key.startsWith(`${SCHEME_KEY}\\`)) values.delete(key)
+          }
+          return { kind: 'exit', code: 12, stdout: '' }
+        }
         const scheme = values.get(SCHEME_KEY)
         if (scheme === undefined) return { kind: 'exit', code: 10, stdout: '' }
         const owner = scheme.get('Owner')
@@ -293,6 +312,16 @@ describe('activation port', () => {
     expect(activationPort('http://127.0.0.1:3080/dnotify/click?t=x')).toBeNull()
     expect(activationPort('http://192.0.2.1:3080/dnotify/activate?t=x')).toBeNull()
     expect(activationPort('')).toBeNull()
+  })
+
+  it('reads the port only from a loopback click launch', () => {
+    expect(clickPort('http://127.0.0.1:3080/dnotify/click?t=ddn1.a.b')).toBe(3080)
+    expect(clickPort('http://127.0.0.1/dnotify/click?t=ddn1.a.b')).toBe(80)
+    expect(clickPort(null)).toBeNull()
+    expect(clickPort('dsh://open')).toBeNull()
+    expect(clickPort('https://127.0.0.1:3080/dnotify/click?t=x')).toBeNull()
+    expect(clickPort('http://127.0.0.1:3080/dnotify/activate?t=x')).toBeNull()
+    expect(clickPort('http://192.0.2.1:3080/dnotify/click?t=x')).toBeNull()
   })
 })
 
@@ -794,6 +823,113 @@ describe('win32 toast backend', () => {
     } finally {
       await backend.dispose()
     }
+  })
+
+  it('clears an old port when the launch is no longer a loopback click', async () => {
+    const os = createFakeOs()
+    const directory = await mkdtemp(join(tmpdir(), 'ddn-port-'))
+    const portFile = join(directory, 'activate-port')
+    const backend = createWin32ToastBackend({
+      platform: 'win32',
+      processes: os.runner,
+      portFile,
+    })
+    try {
+      await expect(backend.show(item())).resolves.toEqual({ ok: true })
+      await vi.waitFor(async () => {
+        expect(await readFile(portFile, 'utf8')).toBe('3080\n')
+      })
+      await expect(backend.show(item({ activationUrl: 'dsh://open' }))).resolves.toEqual({
+        ok: true,
+      })
+      await vi.waitFor(async () => {
+        await expect(readFile(portFile, 'utf8')).rejects.toThrow()
+      })
+    } finally {
+      await backend.dispose()
+    }
+  })
+
+  it('does not record a port for an HTTPS origin or a rejected activation URL', async () => {
+    const os = createFakeOs()
+    const directory = await mkdtemp(join(tmpdir(), 'ddn-port-'))
+    const portFile = join(directory, 'activate-port')
+    const https = createWin32ToastBackend({
+      platform: 'win32',
+      processes: os.runner,
+      portFile,
+      activationOrigin: () => 'https://dsh.example.com',
+    })
+    const rejected = createWin32ToastBackend({
+      platform: 'win32',
+      processes: os.runner,
+      portFile,
+      activationOrigin: () => 'https://dsh.example.com',
+    })
+    try {
+      await expect(
+        https.show(
+          item({
+            activationUrl: 'https://dsh.example.com/dnotify/activate?t=ddn1.payload.signature',
+          }),
+        ),
+      ).resolves.toEqual({ ok: true })
+      await new Promise((resolve) => setTimeout(resolve, 50))
+      await expect(readFile(portFile, 'utf8')).rejects.toThrow()
+
+      // The URL belongs to a different origin than the one the host serves.
+      await expect(rejected.show(item())).resolves.toEqual({ ok: true })
+      await new Promise((resolve) => setTimeout(resolve, 50))
+      await expect(readFile(portFile, 'utf8')).rejects.toThrow()
+    } finally {
+      await https.dispose()
+      await rejected.dispose()
+    }
+  })
+
+  it('serializes an in-flight click registration before unregister removes the key', async () => {
+    const os = createFakeOs()
+    let release: () => void = () => undefined
+    let reached: () => void = () => undefined
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const hit = new Promise<void>((resolve) => {
+      reached = resolve
+    })
+    let held = false
+    const runner: Win32ProcessRunner = {
+      async run(request, signal) {
+        if (!held && request.args[0] === 'add' && request.args[1] === COMMAND_KEY) {
+          held = true
+          reached()
+          await gate
+        }
+        return os.runner.run(request, signal)
+      },
+    }
+    const backend = createWin32ToastBackend({ platform: 'win32', processes: runner })
+    try {
+      const probe = backend.probe()
+      await hit
+      const removed = backend.unregister?.()
+      release()
+      await expect(probe).resolves.toBe(true)
+      await expect(removed).resolves.toBe(true)
+      expect(os.values.has(SCHEME_KEY)).toBe(false)
+    } finally {
+      await backend.dispose()
+    }
+  })
+
+  it('does not remove a key whose command no longer matches', async () => {
+    const os = createFakeOs()
+    const backend = createWin32ToastBackend({ platform: 'win32', processes: os.runner })
+    await expect(backend.probe()).resolves.toBe(true)
+    os.values.set(COMMAND_KEY, new Map([['(Default)', 'other.exe']]))
+    await expect(backend.unregister?.()).resolves.toBe(false)
+    expect(os.values.has(SCHEME_KEY)).toBe(true)
+    await backend.dispose()
   })
 })
 
