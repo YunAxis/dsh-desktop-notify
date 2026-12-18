@@ -26,6 +26,30 @@ export const OWNER_QUERY_SCRIPT = [
   'exit 13',
 ].join('; ')
 
+/**
+ * Re-check ownership and the exact protocol command inside one PowerShell
+ * process, then delete the key. Exit codes: 10 absent, 12 removed, 13 owner or
+ * command value changed, 14 unknown. The check and the delete are still two
+ * registry operations; a same-user process changing the key between them
+ * cannot be excluded by the registry API, but the window is one invocation.
+ */
+export function removeProtocolScript(expectedCommand: string): string {
+  const quoted = `'${expectedCommand.replace(/'/g, "''")}'`
+  return [
+    "$ErrorActionPreference = 'Stop'",
+    `$key = 'HKCU:\\Software\\Classes\\${CLICK_SCHEME}'`,
+    'if (-not (Test-Path -LiteralPath $key)) { exit 10 }',
+    'try {',
+    '  $k = Get-Item -LiteralPath $key',
+    `  if ($k.GetValue('Owner') -ne '${REGISTRY_OWNER}') { exit 13 }`,
+    "  $commandKey = Get-Item -LiteralPath (Join-Path $key 'shell\\open\\command')",
+    `  if ($commandKey.GetValue('') -ne ${quoted}) { exit 13 }`,
+    '  Remove-Item -LiteralPath $key -Recurse -Force',
+    '} catch { exit 14 }',
+    'exit 12',
+  ].join('; ')
+}
+
 /** The static click forwarder that ships with the plugin. */
 export const CLICK_SCRIPT_URL = new URL('../../../assets/notify-click.ps1', import.meta.url)
 

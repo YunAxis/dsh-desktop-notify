@@ -97,6 +97,27 @@ export function activationPort(activationUrl: string): number | null {
 }
 
 /**
+ * The loopback port of a final toast launch URL, or null when the launch is
+ * not a loopback `/click` entry. Only such a launch may write the port the
+ * protocol forwarder trusts; a non-loopback or `dsh://open` launch must not
+ * leave an old port — or the port of a URL the origin check rejected — on disk.
+ */
+export function clickPort(launchUrl: string | null): number | null {
+  if (launchUrl === null) return null
+  let url: URL
+  try {
+    url = new URL(launchUrl)
+  } catch {
+    return null
+  }
+  if (url.protocol !== 'http:' || url.hostname !== '127.0.0.1') return null
+  if (url.username !== '' || url.password !== '' || url.hash !== '') return null
+  if (url.pathname !== `${ROUTE_PREFIX}/click`) return null
+  if (!TOKEN_QUERY.test(url.search)) return null
+  return url.port === '' ? 80 : Number(url.port)
+}
+
+/**
  * Where this process records the port it listens on for the protocol
  * forwarder. Null on hosts without a Windows profile.
  */
