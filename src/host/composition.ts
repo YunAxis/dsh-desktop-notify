@@ -14,6 +14,8 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type { NotifyApi } from '../shared/api.ts'
 import {
+  type NativePipelineState,
+  type PagePipelineDiagnostics,
   ROUTES,
   type Runtime,
   type SelfCheckSnapshot,
@@ -193,6 +195,7 @@ export async function compose(ctx: HostContext, config: PluginConfig): Promise<C
     )
   const allowNativeFallback = (): boolean =>
     isLocalOnlyDeployment(() => ctx.webServer.getOrigin(), browserOrigin)
+  const nativeFallbackBlocked = (): boolean => registry.remoteObserved || !allowNativeFallback()
   const deepLink: DeepLink = (target) => buildDeepLink(browserOrigin(), target)
   const profileRuntime = runtimeFromProfile(ctx.get('profileContext'))
   const runtime = (): Runtime => profileRuntime ?? currentRuntime(registry)
@@ -269,6 +272,12 @@ export async function compose(ctx: HostContext, config: PluginConfig): Promise<C
       })
     return nativeProbe
   }
+  // Reports read the existing probe cache; only delivery requests a probe.
+  const nativeState = (access: PagePipelineDiagnostics['access']): NativePipelineState => {
+    if (access === 'remote' || nativeFallbackBlocked()) return 'blocked'
+    if (backend === null || nativeReason !== null) return 'unavailable'
+    return nativeAvailable ? 'ready' : 'unchecked'
+  }
   const notifier = createNotifier({
     registry,
     hub,
@@ -336,7 +345,7 @@ export async function compose(ctx: HostContext, config: PluginConfig): Promise<C
         focusGateEnabled: page.focusGateEnabled,
         clickReady: page.clickReady,
       })),
-      nativeFallbackBlocked: registry.remoteObserved || !allowNativeFallback(),
+      nativeFallbackBlocked: nativeFallbackBlocked(),
       native: {
         backend: backend?.kind ?? 'none',
         available: nativeAvailable,
@@ -382,6 +391,7 @@ export async function compose(ctx: HostContext, config: PluginConfig): Promise<C
       limiter: reportLimiter,
       now,
       logger,
+      nativeState,
       onAttachedReport: () => startupReporter.pageReported(),
     }),
     click: createClickHandler({

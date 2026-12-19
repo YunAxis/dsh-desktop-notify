@@ -11,6 +11,7 @@ import type {
   ConfigFormSnapshotLike,
   LocalizedText,
 } from '../../src/client/dsh-ctx.ts'
+import { createPagePipeline, type PagePipelineSource } from '../../src/client/page-pipeline.ts'
 import { type ReactLike, registerSettingsUi } from '../../src/client/settings-ui.ts'
 import { normalizeKindSettings } from '../../src/shared/kinds.ts'
 
@@ -263,10 +264,12 @@ function setupPermissionSettings(options: {
         : test.ctx.get(name),
   }
   const preferences = browserPreferencesFixture()
+  const pipeline = readyPipeline()
   return {
     ...test,
-    ...renderRegistered(ctx, createMiniReact(), preferences.store),
-    reopen: () => renderRegistered(ctx, createMiniReact(), preferences.store).tree,
+    ...renderRegistered(ctx, createMiniReact(), preferences.store, pipeline),
+    reopen: () => renderRegistered(ctx, createMiniReact(), preferences.store, pipeline).tree,
+    pipeline,
     preferences,
     window,
     notification,
@@ -384,6 +387,43 @@ describe('settings form rendering', () => {
     expect(switchFields(kinds).slice(0, 2)).toEqual(['focusGateEnabled', 'types.startup.enabled'])
   })
 
+  it('does not label a local page as remote when another page blocks native fallback', () => {
+    const local = setupPermissionSettings({ isSecureContext: true, permission: 'default' })
+    const remote = setupPermissionSettings({ isSecureContext: true, permission: 'default' })
+    local.pipeline.receive(1, { access: 'local', native: 'blocked' })
+    remote.pipeline.receive(1, { access: 'remote', native: 'blocked' })
+    const summary = (tree: unknown) =>
+      collect(tree, (element) => element.props.role === 'status')[0]
+    const severity = (tree: unknown) =>
+      collect(summary(tree), (element) => element.props.className === 'ddn-summary__severity').map(
+        childText,
+      )
+    expect(severity(local.rerender())).toEqual(['阻塞 · '])
+    expect(severity(remote.rerender())).toEqual(['阻塞 · '])
+    expect(statusTexts(local.rerender())).toContain(
+      '未授权浏览器通知权限，此浏览器不可接收通知，宿主原生后备受限',
+    )
+    expect(statusTexts(local.rerender()).join('\n')).not.toContain('识别为远程访问')
+    expect(statusTexts(remote.rerender())).toContain('识别为远程访问但缺少浏览器通知权限，通知受限')
+    remote.pipeline.receive(2, null)
+    expect(statusTexts(remote.rerender())).toContain('识别为远程访问但缺少浏览器通知权限，通知受限')
+    expect(local.notification.requestPermission).not.toHaveBeenCalled()
+    expect(remote.set).not.toHaveBeenCalled()
+  })
+
+  it('updates the total indicator on stream loss without rewriting a gate', () => {
+    const test = setupPermissionSettings({ isSecureContext: true, permission: 'granted' })
+    expect(statusTexts(test.tree)).toContain('通知管线双线运行正常')
+    test.pipeline.setConnection('offline')
+    expect(statusTexts(test.rerender())).toContain('浏览器通知连接中断，原生后备状态尚未确认')
+    expect(setting(test.rerender(), 'browser')?.props['aria-checked']).toBe('true')
+    test.pipeline.receive(1, { access: 'local', native: 'ready' })
+    expect(statusTexts(test.rerender())).toContain('浏览器通知连接中断，仅原生通知')
+    test.pipeline.setConnection('online')
+    expect(statusTexts(test.rerender())).toContain('通知管线双线运行正常')
+    expect(test.set).not.toHaveBeenCalled()
+  })
+
   it('renders one switch per kind and writes the whole types list', async () => {
     vi.stubGlobal('Notification', { permission: 'granted' })
     vi.stubGlobal('window', { addEventListener: vi.fn(), removeEventListener: vi.fn() })
@@ -494,7 +534,7 @@ describe('settings form rendering', () => {
     const onClick = browserSwitch()?.props.onClick
     if (typeof onClick === 'function') onClick()
     expect(browserSwitch()?.props['aria-checked']).toBe('false')
-    expect(statusTexts(rerender())).not.toContain('已授权；宿主浏览器通知已关闭')
+    expect(statusTexts(rerender())).not.toContain('浏览器通知管线关闭，仅原生通知')
     await Promise.resolve()
 
     // The write lands: the indicator can now report the committed host value.
@@ -505,7 +545,7 @@ describe('settings form rendering', () => {
       value: { ...base, browser: false },
     })
     expect(browserSwitch()?.props['aria-checked']).toBe('false')
-    expect(statusTexts(rerender())).toContain('已授权；宿主浏览器通知已关闭')
+    expect(statusTexts(rerender())).toContain('浏览器通知管线关闭，仅原生通知')
 
     // Another tab turns it back on. The old override must not hide it.
     test.update({
@@ -524,7 +564,7 @@ describe('settings form rendering', () => {
     expect(buttonLabels(tree)).not.toContain('申请授权')
     expect(statusTexts(tree)).toContain('不安全上下文')
     expect(statusTexts(tree)).not.toContain('已被拒绝')
-    expect(statusTexts(tree)).toContain('此页面无法接收：当前连接不安全')
+    expect(statusTexts(tree)).toContain('当前连接不安全，浏览器通知不可用，仅原生通知')
     const browserSwitch = collect(
       tree,
       (element) => element.props['data-ddn-setting'] === 'browser',
@@ -553,7 +593,7 @@ describe('settings form rendering', () => {
     expect(buttonLabels(tree)).not.toContain('申请授权')
     expect(statusTexts(tree)).toContain('已被拒绝')
     expect(statusTexts(tree)).not.toContain('不安全上下文')
-    expect(statusTexts(tree)).toContain('当前浏览器拒绝了通知权限')
+    expect(statusTexts(tree)).toContain('浏览器通知权限已被拒绝，仅原生通知')
     expect(hintTexts(tree).some((hint) => hint.includes('站点权限'))).toBe(true)
     const browserSwitch = collect(
       tree,
@@ -568,7 +608,7 @@ describe('settings form rendering', () => {
     expect(buttonLabels(tree)).not.toContain('申请授权')
     expect(statusTexts(tree)).toContain('不支持')
     expect(statusTexts(tree)).not.toContain('不安全上下文')
-    expect(statusTexts(tree)).toContain('当前浏览器不支持通知')
+    expect(statusTexts(tree)).toContain('当前浏览器不支持通知，仅原生通知')
   })
 
   it('offers the request action while the permission is pending', () => {
@@ -576,7 +616,7 @@ describe('settings form rendering', () => {
 
     expect(buttonLabels(tree)).toContain('申请授权')
     expect(statusTexts(tree)).toContain('未授权')
-    expect(statusTexts(tree)).toContain('当前浏览器尚未授权')
+    expect(statusTexts(tree)).toContain('未授权浏览器通知权限，此浏览器不可接收通知，仅原生通知')
   })
 
   it('does not equate authorized with delivered, or browser enabled with native enabled', () => {
@@ -588,10 +628,10 @@ describe('settings form rendering', () => {
     const native = collect(tree, (element) => element.props['data-ddn-setting'] === 'native')[0]
     expect(native?.props['aria-checked']).toBe('false')
     expect(statusTexts(tree)).toContain('已授权')
-    expect(statusTexts(tree)).toContain('宿主与当前浏览器均已开启通知，当前浏览器已授权')
+    expect(statusTexts(tree)).toContain('仅浏览器通知，原生通知管线关闭')
     const words = collect(tree, () => true).map(childText)
     expect(words.some((text) => text.includes('须保留 DSH 页面'))).toBe(true)
-    expect(words.some((text) => text.includes('不检测实际弹窗、跳转或窗口置前'))).toBe(true)
+    expect(words.some((text) => text.includes('不保证实际弹出、跳转或窗口置前'))).toBe(true)
   })
 
   it('allows an owner to change the host switch without requesting local permission', () => {
@@ -768,14 +808,14 @@ describe('settings form rendering', () => {
     ])
     expect(locked.set).not.toHaveBeenCalled()
     expect(locked.notification.requestPermission).not.toHaveBeenCalled()
-    expect(statusTexts(locked.rerender())).toContain('当前浏览器通知已关闭')
+    expect(statusTexts(locked.rerender())).toContain('当前浏览器通知开关关闭，仅原生通知')
 
     const unavailable = setupPermissionSettings({
       isSecureContext: true,
       permission: 'granted',
       snapshot: { status: 'unavailable', writable: false },
     })
-    expect(statusTexts(unavailable.tree)).toContain('已授权；宿主配置尚未读取')
+    expect(statusTexts(unavailable.tree)).toContain('宿主通知配置尚未确认')
     expect(switchFields(unavailable.tree)).toEqual(['browserEnabled', 'focusGateEnabled'])
   })
 
@@ -815,7 +855,7 @@ describe('settings form rendering', () => {
     const updated = test.rerender()
     expect(setting(updated, 'browserEnabled')?.props['aria-checked']).toBe('false')
     expect(setting(updated, 'focusGateEnabled')?.props['aria-checked']).toBe('false')
-    expect(statusTexts(updated)).toContain('当前浏览器通知已关闭')
+    expect(statusTexts(updated)).toContain('当前浏览器通知开关关闭，仅原生通知')
     expect(setting(updated, 'types.ralph.silence')?.props.disabled).toBe(false)
 
     test.rerender('summary')
@@ -853,7 +893,11 @@ describe('settings form rendering', () => {
       '当前浏览器通知开关',
       '当前浏览器总聚焦门控开关',
     ])
-    expect(statusTexts(tree)).toContain('已开启并授权；Firefox 通知点击尚未验证')
+    expect(
+      collect(tree, (element) =>
+        childText(element).includes('Windows Firefox 通知点击跳转尚未验证。'),
+      ),
+    ).toHaveLength(1)
     expect(hintTexts(tree).join('\n')).toContain(
       'alerts.useSystemBackend.windows.notificationserver.enabled',
     )
@@ -896,10 +940,18 @@ describe('settings form rendering', () => {
 })
 
 /** Re-run the registration with a capturing slot that returns the component. */
+function readyPipeline() {
+  const pipeline = createPagePipeline()
+  pipeline.receive(0, { access: 'local', native: 'ready' })
+  pipeline.setConnection('online')
+  return pipeline
+}
+
 function renderRegistered(
   base: ClientContext,
   react: ReturnType<typeof createMiniReact>,
   browserPreferences: BrowserPreferencesStore,
+  pipeline: PagePipelineSource = readyPipeline(),
 ): { tree: unknown; rerender: (view?: string) => unknown } {
   let component: ((props: Record<string, unknown>) => unknown) | undefined
   const ctx: ClientContext = {
@@ -912,7 +964,7 @@ function renderRegistered(
       },
     },
   }
-  expect(registerSettingsUi(ctx, { react, browserPreferences })).toBe(true)
+  expect(registerSettingsUi(ctx, { react, browserPreferences, pipeline })).toBe(true)
   if (component === undefined) throw new Error('settings component not registered')
   const registered = component
   const render = (view = 'page'): unknown => react.render(registered, { view })

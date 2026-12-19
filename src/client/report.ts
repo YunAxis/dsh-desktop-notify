@@ -4,14 +4,17 @@
 /**
  * The page's presence report transport.
  *
- * The response is not only an acknowledgement: the host answers
- * `{ stream: 'reconnect' }` when it knows this page holds no delivery stream —
- * a host restart longer than the client's own three retries — and the page
- * then rebuilds the stream. That turns a dead connection into the page's
- * next scheduled report instead of a manual reload, and costs no extra request.
+ * The host can ask the page to rebuild a missing stream and report what it
+ * knows about this page's access and native fallback. Both use the existing
+ * acknowledgement, so a refresh requires no additional request.
  */
 
-import { CLIENT_HEADER, CLIENT_HEADER_VALUE, type PageReport } from '../shared/contract.ts'
+import {
+  CLIENT_HEADER,
+  CLIENT_HEADER_VALUE,
+  type PagePipelineDiagnostics,
+  type PageReport,
+} from '../shared/contract.ts'
 
 /** Where a page reports presence. */
 const REPORT_ENDPOINT = '/dnotify/pages/report'
@@ -23,6 +26,7 @@ const REPORT_TIMEOUT_MS = 5_000
 export interface ReportResult {
   /** The host has no stream for this page and asks for one. */
   readonly reconnect: boolean
+  readonly diagnostics?: PagePipelineDiagnostics
 }
 
 /** Options of one report. */
@@ -38,12 +42,28 @@ export function reconnectRequested(body: unknown): boolean {
   return (body as { readonly stream?: unknown }).stream === 'reconnect'
 }
 
+function diagnosticsOf(body: unknown): PagePipelineDiagnostics | undefined {
+  if (typeof body !== 'object' || body === null || !('accepted' in body) || body.accepted !== true)
+    return undefined
+  const value = 'diagnostics' in body ? body.diagnostics : undefined
+  if (typeof value !== 'object' || value === null) return undefined
+  const { access, native } = value as { access?: unknown; native?: unknown }
+  if (
+    (access !== 'local' && access !== 'remote') ||
+    (native !== 'ready' &&
+      native !== 'unchecked' &&
+      native !== 'unavailable' &&
+      native !== 'blocked')
+  )
+    return undefined
+  return { access, native }
+}
+
 /**
  * Post one presence report.
  *
- * Failures are values: a page that cannot report has nothing to retry here,
- * because the next keepalive tick asks again. The body is read only far enough
- * to see the reconnect request.
+ * A failed report supplies no diagnostics. The existing presence cycle sends
+ * the next report without creating a separate retry timer.
  */
 export async function postPageReport(
   report: PageReport,
@@ -72,7 +92,12 @@ export async function postPageReport(
   // An unload report has no page left to reconnect, so its body is not read.
   if (keepalive) return { reconnect: false }
   try {
-    return { reconnect: reconnectRequested(await response.json()) }
+    const body: unknown = await response.json()
+    const diagnostics = diagnosticsOf(body)
+    return {
+      reconnect: reconnectRequested(body),
+      ...(diagnostics === undefined ? {} : { diagnostics }),
+    }
   } catch {
     return { reconnect: false }
   }

@@ -4,14 +4,36 @@
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { compose } from '../../src/host/composition.ts'
 import { parseConfig } from '../../src/host/config.ts'
 import { asHostContext, type HostContext, type WebRouteLike } from '../../src/host/dsh.ts'
+import type { NotificationBackend } from '../../src/host/native/backend.ts'
+import { selectBackend } from '../../src/host/native/select.ts'
 import { apply } from '../../src/host/plugin.ts'
 import { NOTIFY_API_VERSION } from '../../src/shared/api.ts'
+import type { PageReport, PageReportResponse } from '../../src/shared/contract.ts'
 import { NOTIFICATION_KINDS } from '../../src/shared/kinds.ts'
 import { FakeResponse, fakeRequest } from './fake-http.ts'
+
+vi.mock('../../src/host/native/select.ts', () => ({ selectBackend: vi.fn() }))
+
+beforeEach(() => {
+  vi.mocked(selectBackend).mockReset().mockReturnValue(null)
+})
+
+function mockNativeBackend() {
+  const probe = vi.fn<NotificationBackend['probe']>().mockResolvedValue(true)
+  const show = vi.fn<NotificationBackend['show']>().mockResolvedValue({ ok: true })
+  vi.mocked(selectBackend).mockReturnValue({
+    kind: 'linux-dbus',
+    probe,
+    show,
+    unavailable: () => 'backend-internal-failure',
+    dispose: async () => undefined,
+  })
+  return { probe, show }
+}
 
 interface Harness {
   readonly ctx: HostContext
@@ -22,7 +44,11 @@ interface Harness {
   readonly disposeAll: () => void
 }
 
-function harness(home: string, services: Record<string, unknown> = {}): Harness {
+function harness(
+  home: string,
+  services: Record<string, unknown> = {},
+  bindOrigin = 'http://127.0.0.1:1',
+): Harness {
   const routes: WebRouteLike[] = []
   const events: string[] = []
   const logs: string[] = []
@@ -37,7 +63,7 @@ function harness(home: string, services: Record<string, unknown> = {}): Harness 
           if (index >= 0) routes.splice(index, 1)
         }
       },
-      getOrigin: () => 'http://127.0.0.1:3080',
+      getOrigin: () => bindOrigin,
     },
     logger: {
       debug: () => undefined,
@@ -81,6 +107,42 @@ function harness(home: string, services: Record<string, unknown> = {}): Harness 
       for (const dispose of disposers.splice(0)) dispose()
     },
   }
+}
+
+async function reportPage(
+  test: Harness,
+  report: Partial<PageReport> = {},
+  headers: Record<string, string> = {},
+): Promise<PageReportResponse> {
+  const route = test.routes.find(({ path }) => path === '/dnotify/pages/report')
+  if (route === undefined) throw new Error('page report route not registered')
+  const response = new FakeResponse()
+  await route.handler(
+    fakeRequest({
+      url: route.path,
+      method: 'POST',
+      headers: {
+        host: 'localhost',
+        'x-ddn-client': '1',
+        'content-type': 'application/json',
+        ...headers,
+      },
+      body: JSON.stringify({
+        pageId: 'p_0123456789abcdef',
+        seq: 1,
+        focused: true,
+        visibility: 'visible',
+        sessionId: 'session-a',
+        path: '/',
+        runtime: 'web',
+        ...report,
+      } satisfies PageReport),
+    }),
+    response.asResponse(),
+    { id: 'owner-peer', principal: { kind: 'owner' } },
+  )
+  expect(response.statusCode).toBe(200)
+  return JSON.parse(response.body) as PageReportResponse
 }
 
 const homes: string[] = []
@@ -247,33 +309,132 @@ describe('plugin load', () => {
 })
 
 describe('composition', () => {
-  it('blocks host-native fallback for an advertised remote entry before any page opens', async () => {
-    const dir = await home()
-    const test = harness(dir, { webStartup: { publicUrl: 'https://dsh.example.test/' } })
-    const composition = await compose(test.ctx, parseConfig({ browser: false }))
+  it.each([
+    { guard: 'advertised entry', advertised: 'https://dsh.example.test/' },
+    { guard: 'listener', advertised: 'http://localhost', bind: 'http://0.0.0.0:1' },
+  ])(
+    'blocks host-native fallback for a non-loopback $guard before any page opens',
+    async (entry) => {
+      const { probe } = mockNativeBackend()
+      const dir = await home()
+      const test = harness(dir, { webStartup: { publicUrl: entry.advertised } }, entry.bind)
+      const composition = await compose(test.ctx, parseConfig({ browser: false }))
+      try {
+        const route = test.routes.find(({ path }) => path === '/dnotify/status')
+        if (route === undefined) throw new Error('status route not registered')
+        const response = new FakeResponse()
+        await route.handler(
+          fakeRequest({ url: route.path, headers: { host: 'localhost' } }),
+          response.asResponse(),
+          {
+            id: 'owner-peer',
+            principal: { kind: 'owner' },
+          },
+        )
+        expect(response.statusCode).toBe(200)
+        expect(JSON.parse(response.body)).toMatchObject({ pages: [], nativeFallbackBlocked: true })
+        expect(composition.api.notify({ title: 'No local destination' })).toMatchObject({
+          queued: false,
+          reason: 'dropped',
+        })
+        expect(await reportPage(test)).toEqual({
+          accepted: true,
+          diagnostics: { access: 'local', native: 'blocked' },
+        })
+        expect(composition.registry.remoteObserved).toBe(false)
+        expect(probe).not.toHaveBeenCalled()
+      } finally {
+        await composition.dispose()
+        test.disposeAll()
+      }
+    },
+  )
+
+  it('blocks fallback for a local page after remote access without relabeling the page', async () => {
+    const { probe } = mockNativeBackend()
+    const test = harness(await home())
+    const composition = await compose(test.ctx, parseConfig({}))
     try {
-      const route = test.routes.find(({ path }) => path === '/dnotify/status')
-      if (route === undefined) throw new Error('status route not registered')
-      const response = new FakeResponse()
-      await route.handler(
-        fakeRequest({ url: route.path, headers: { host: 'localhost' } }),
-        response.asResponse(),
-        {
-          id: 'owner-peer',
-          principal: { kind: 'owner' },
-        },
-      )
-      expect(response.statusCode).toBe(200)
-      expect(JSON.parse(response.body)).toMatchObject({ pages: [], nativeFallbackBlocked: true })
-      expect(composition.api.notify({ title: 'No local destination' })).toMatchObject({
-        queued: false,
-        reason: 'dropped',
+      expect(await reportPage(test, { runtime: 'desktop' })).toEqual({
+        accepted: true,
+        diagnostics: { access: 'local', native: 'unchecked' },
+      })
+      // A stale forwarded report is observed without changing the registered access of the page.
+      const forwarded = { 'x-forwarded-for': '192.0.2.9' }
+      expect(await reportPage(test, {}, forwarded)).toEqual({ accepted: false, reason: 'stale' })
+      expect(await reportPage(test, { seq: 2, runtime: 'desktop' })).toEqual({
+        accepted: true,
+        diagnostics: { access: 'local', native: 'blocked' },
+      })
+      expect(await reportPage(test, { pageId: 'p_fedcba9876543210' }, forwarded)).toEqual({
+        accepted: true,
+        diagnostics: { access: 'remote', native: 'blocked' },
+      })
+      expect(probe).not.toHaveBeenCalled()
+    } finally {
+      await composition.dispose()
+      test.disposeAll()
+    }
+  })
+
+  it('reports native unavailable when there is no backend', async () => {
+    const test = harness(await home())
+    const composition = await compose(test.ctx, parseConfig({}))
+    try {
+      expect(await reportPage(test)).toEqual({
+        accepted: true,
+        diagnostics: { access: 'local', native: 'unavailable' },
       })
     } finally {
       await composition.dispose()
       test.disposeAll()
     }
   })
+
+  it.each([
+    { available: true, native: 'ready' },
+    { available: false, native: 'unavailable' },
+  ])(
+    'reports cached native $native only after the delivery probe settles',
+    async ({ available, native }) => {
+      const { probe, show } = mockNativeBackend()
+      const result = Promise.withResolvers<boolean>()
+      probe.mockReturnValueOnce(result.promise)
+      const test = harness(await home())
+      const composition = await compose(test.ctx, parseConfig({ browser: false }))
+      try {
+        expect(await reportPage(test)).toEqual({
+          accepted: true,
+          diagnostics: { access: 'local', native: 'unchecked' },
+        })
+        expect(probe).not.toHaveBeenCalled()
+        const delivery = composition.notifier.notify({
+          kind: 'turn-end',
+          target: { kind: 'none' },
+          title: 'Fake notification',
+          body: '',
+        })
+        expect(await reportPage(test, { seq: 2 })).toEqual({
+          accepted: true,
+          diagnostics: { access: 'local', native: 'unchecked' },
+        })
+        expect(probe).toHaveBeenCalledTimes(1)
+        expect(show).not.toHaveBeenCalled()
+        result.resolve(available)
+        expect(await delivery).toMatchObject({ lane: 'native', delivered: available })
+        expect(await reportPage(test, { seq: 3 })).toEqual({
+          accepted: true,
+          diagnostics: { access: 'local', native },
+        })
+        expect(probe).toHaveBeenCalledTimes(1)
+        expect(show).toHaveBeenCalledTimes(available ? 1 : 0)
+      } finally {
+        result.resolve(false)
+        await composition.dispose()
+        test.disposeAll()
+      }
+    },
+  )
 
   it('writes the token key under the harness home', async () => {
     const dir = await home()

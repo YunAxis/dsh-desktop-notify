@@ -12,6 +12,7 @@
 import type { BrowserPreferences, BrowserPreferencesStore } from './browser-preferences.ts'
 import { type ClientContext, type ConfigFormLike, type LocaleLike, serviceOf } from './dsh-ctx.ts'
 import { isFirefoxOnWindows } from './firefox-pref.ts'
+import type { PagePipelineSource } from './page-pipeline.ts'
 import {
   readPermissionState,
   requestNotificationPermission,
@@ -29,6 +30,7 @@ export interface SettingsPageOptions {
   readonly ctx: ClientContext
   readonly forms: { get(id: string): ConfigFormLike | null }
   readonly browserPreferences: BrowserPreferencesStore
+  readonly pipeline: PagePipelineSource
 }
 
 function useSettingsLocale(React: ReactLike, ctx: ClientContext, visible: boolean) {
@@ -90,11 +92,23 @@ function useBrowserPreferences(React: ReactLike, store: BrowserPreferencesStore,
   }
 }
 
+function usePagePipeline(React: ReactLike, source: PagePipelineSource, visible: boolean) {
+  const [snapshot, setSnapshot] = React.useState(() => source.get())
+  React.useEffect(() => {
+    if (!visible) return
+    const sync = () => setSnapshot(source.get())
+    const off = source.subscribe(sync)
+    sync()
+    return off
+  }, [source, visible])
+  return snapshot
+}
+
 /** Build the registered settings component; React is passed through from the shell. */
 export function createSettingsPage(
   options: SettingsPageOptions,
 ): (props: { readonly view?: string; readonly form?: PageFormLike }) => unknown {
-  const { react: React, ctx, forms, browserPreferences } = options
+  const { react: React, ctx, forms, browserPreferences, pipeline } = options
 
   function Settings(props: { readonly view?: string; readonly form?: PageFormLike }): unknown {
     const form = useSettingsForm(React, { ctx, form: props.form, forms })
@@ -102,6 +116,7 @@ export function createSettingsPage(
     const locale = useSettingsLocale(React, ctx, visible)
     const permission = useBrowserPermission(React, visible)
     const preferences = useBrowserPreferences(React, browserPreferences, visible)
+    const pipelineSnapshot = usePagePipeline(React, pipeline, visible)
     const firefox = useFirefoxPref(React, visible)
     const writer = useSettingsWriter(React, {
       form: props.form,
@@ -136,10 +151,14 @@ export function createSettingsPage(
       browserPreferences: preferences.value,
       pageOnly: preferences.pageOnly,
       host,
-      hostBrowser:
+      hostSwitches:
         form.snapshot === null || form.incoming?.status === 'unavailable'
           ? null
-          : hostValueOf('browser', form.snapshot.value ?? {}) === true,
+          : {
+              browserOn: hostValueOf('browser', form.snapshot.value ?? {}) === true,
+              nativeOn: hostValueOf('native', form.snapshot.value ?? {}) === true,
+            },
+      pipeline: pipelineSnapshot,
       resolveText: (text) => locale?.resolveText?.(text) ?? text.zh,
       hostMessage,
       busy: writer.busy,

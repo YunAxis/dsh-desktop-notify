@@ -5,6 +5,7 @@
 
 import type { BrowserPreferencesStore } from './browser-preferences.ts'
 import type { ConfigFormSnapshotLike } from './dsh-ctx.ts'
+import type { PagePipelineSource } from './page-pipeline.ts'
 
 /** The subset of React this form drives. */
 export interface ReactLike {
@@ -35,4 +36,5 @@ export interface PageFormLike {
 export interface SettingsUiOptions {
   readonly react: ReactLike
   readonly browserPreferences: BrowserPreferencesStore
+  readonly pipeline: PagePipelineSource
 }

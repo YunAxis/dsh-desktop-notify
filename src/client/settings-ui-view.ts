@@ -17,11 +17,16 @@ import {
 } from '../shared/kinds.ts'
 import type { BrowserPreferences } from './browser-preferences.ts'
 import type { LocalizedText } from './dsh-ctx.ts'
+import type { PagePipelineSnapshot } from './page-pipeline.ts'
 import type { PermissionState } from './permission-state.ts'
+import {
+  PIPELINE_TONE_LABELS,
+  type PipelineIndicatorInput,
+  pipelineIndicator,
+} from './pipeline-indicator.ts'
 import { Row, SelectMenu, Switch } from './settings-ui-controls.ts'
 import {
   ACTIVE_INTEGRATIONS_LABEL,
-  browserStatus,
   FIREFOX_MANAGED_HELP,
   FIREFOX_MANUAL_HELP,
   KIND_HINTS,
@@ -39,7 +44,8 @@ export interface SettingsRenderInput {
   readonly browserPreferences: BrowserPreferences
   readonly pageOnly: Readonly<Record<keyof BrowserPreferences, boolean>>
   readonly host: SettingsViewState | null
-  readonly hostBrowser: boolean | null
+  readonly hostSwitches: PipelineIndicatorInput['switches']
+  readonly pipeline: PagePipelineSnapshot
   readonly resolveText: (text: LocalizedText) => string
   readonly hostMessage: string | null
   readonly busy: string | null
@@ -173,12 +179,14 @@ function renderCardHead(react: ReactLike, title: string, hint?: string): unknown
 
 function renderIndicator(input: SettingsRenderInput): unknown {
   const { react, resolveText } = input
-  const status = browserStatus(
-    input.permission,
-    input.hostBrowser,
-    input.browserPreferences.browserEnabled,
-    input.firefox,
-  )
+  const status = pipelineIndicator({
+    switches: input.hostSwitches,
+    permission: input.permission,
+    browserEnabled: input.browserPreferences.browserEnabled,
+    page: input.pipeline,
+    // The host's default Firefox profile cannot verify this browser's click path.
+    firefoxClickUnverified: input.firefox !== 'not-applicable',
+  })
   return react.createElement(
     'div',
     { className: 'ddn-summary' },
@@ -190,7 +198,23 @@ function renderIndicator(input: SettingsRenderInput): unknown {
         'aria-hidden': true,
         'data-tone': status.tone,
       }),
-      react.createElement('span', { className: 'ddn-status__text' }, resolveText(status.label)),
+      react.createElement(
+        'div',
+        { className: 'ddn-summary__content' },
+        react.createElement(
+          'p',
+          { className: 'ddn-summary__heading' },
+          react.createElement(
+            'strong',
+            { className: 'ddn-summary__severity' },
+            `${resolveText(PIPELINE_TONE_LABELS[status.tone])} · `,
+          ),
+          react.createElement('span', { className: 'ddn-status__text' }, resolveText(status.label)),
+        ),
+        status.detail === undefined
+          ? null
+          : react.createElement('p', { className: 'ddn-hint' }, resolveText(status.detail)),
+      ),
     ),
     react.createElement('p', { className: 'ddn-hint' }, resolveText(SETTINGS_COPY.indicatorHint)),
   )

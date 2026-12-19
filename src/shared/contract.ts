@@ -272,10 +272,21 @@ export interface PageReport {
   readonly beat?: boolean
 }
 
+/** What the host knows about native fallback without running a backend probe. */
+export type NativePipelineState = 'ready' | 'unchecked' | 'unavailable' | 'blocked'
+
+/** Diagnostics for the reporting page, not for every browser on the host. */
+export interface PagePipelineDiagnostics {
+  readonly access: 'local' | 'remote'
+  readonly native: NativePipelineState
+}
+
 /** Body of a successful page report; 200 even when the update is refused as stale. */
 export interface PageReportResponse {
   readonly accepted: boolean
   readonly reason?: 'stale' | 'capacity'
+  /** Optional for compatibility with hosts that predate the indicator. */
+  readonly diagnostics?: PagePipelineDiagnostics
   /**
    * `reconnect` means the host has no delivery stream for this page, so the
    * page rebuilds it. The client's own retries cover a short host restart; a

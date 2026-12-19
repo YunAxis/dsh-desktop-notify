@@ -123,8 +123,38 @@ body[data-ds-dark-theme] [data-ddn-ui] {
   gap: 0.25rem;
 }
 
+[data-ddn-ui] .ddn-summary .ddn-status {
+  align-items: flex-start;
+  gap: 0.5rem;
+}
+
+[data-ddn-ui] .ddn-summary .ddn-status__dot {
+  margin-block-start: 0.375rem;
+  box-shadow: 0 0 0 1px var(--ddn-text-2);
+}
+
+[data-ddn-ui] .ddn-summary__content {
+  display: grid;
+  min-inline-size: 0;
+  gap: 0.125rem;
+}
+
+[data-ddn-ui] .ddn-summary__heading {
+  margin: 0;
+}
+
+[data-ddn-ui] .ddn-summary__heading,
 [data-ddn-ui] .ddn-summary .ddn-status__text {
+  color: var(--ddn-text);
+  font-size: 0.875rem;
+  line-height: 1.25rem;
+  overflow-wrap: anywhere;
   white-space: normal;
+}
+
+[data-ddn-ui] .ddn-summary__severity {
+  font-weight: 600;
+  white-space: nowrap;
 }
 
 [data-ddn-ui] .ddn-row {
