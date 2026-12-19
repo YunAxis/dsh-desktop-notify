@@ -39,6 +39,31 @@ describe('postPageReport', () => {
     expect(init.keepalive).toBeFalsy()
   })
 
+  it('keeps only bounded diagnostics on an accepted report and preserves reconnect', async () => {
+    const fetchImpl = vi.fn(async () =>
+      response({
+        accepted: true,
+        stream: 'reconnect',
+        diagnostics: { access: 'local', native: 'blocked', ignored: 'extra' },
+      }),
+    )
+    expect(await postPageReport(report, { fetchImpl })).toEqual({
+      reconnect: true,
+      diagnostics: { access: 'local', native: 'blocked' },
+    })
+  })
+
+  it.each([
+    { accepted: false, diagnostics: { access: 'local', native: 'ready' } },
+    { accepted: true, diagnostics: { access: 'other', native: 'ready' } },
+    { accepted: true, diagnostics: { access: 'remote', native: 'other' } },
+    { accepted: true, diagnostics: { access: 'remote' } },
+  ])('does not use refused or unrecognized diagnostics', async (body) => {
+    expect(await postPageReport(report, { fetchImpl: async () => response(body) })).toEqual({
+      reconnect: false,
+    })
+  })
+
   it('treats a plain acknowledgement as no request', async () => {
     const fetchImpl = vi.fn(async () => response({ accepted: true }))
     expect(

@@ -140,6 +140,7 @@ export interface EventStreamOptions {
   readonly onChatGptCheck?: (check: ChatGptCheck, signal: AbortSignal) => void
   readonly onHello?: (hello: HelloData) => void
   readonly onBye?: (reason: 'replaced' | 'shutdown') => void
+  /** `closed` also reports an initial failed connection attempt. */
   readonly onState?: (state: 'open' | 'closed') => void
   readonly onPing?: () => void
   readonly retryDelayMs?: number
@@ -348,10 +349,8 @@ export function createEventStream(options: EventStreamOptions): EventStream {
       stopConnection(run)
       run.reader?.releaseLock()
       active = null
-      if (open) {
-        open = false
-        options.onState?.('closed')
-      }
+      open = false
+      if (!disposed) options.onState?.('closed')
       scheduleRetry()
     }
   }

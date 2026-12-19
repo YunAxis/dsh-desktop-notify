@@ -255,7 +255,7 @@ describe('createEventStream', () => {
     stream.start()
     try {
       await vi.waitFor(() => expect(cancelled).toHaveBeenCalledTimes(1))
-      expect(states).not.toHaveBeenCalled()
+      expect(states).toHaveBeenCalledExactlyOnceWith('closed')
     } finally {
       stream.dispose()
     }

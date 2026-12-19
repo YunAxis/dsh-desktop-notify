@@ -9,7 +9,12 @@
  * connection is not an error the page should retry.
  */
 
-import { LIMITS } from '../../shared/contract.ts'
+import {
+  LIMITS,
+  type NativePipelineState,
+  type PagePipelineDiagnostics,
+  type PageReportResponse,
+} from '../../shared/contract.ts'
 import type { LoggerLike, PeerScope, WebRouteLike } from '../dsh.ts'
 import { type PageRegistry, parsePageId } from '../page-registry.ts'
 import type { RateLimiter } from '../rate-limit.ts'
@@ -29,6 +34,7 @@ export interface PageReportDeps {
   readonly limiter: RateLimiter
   readonly now: () => number
   readonly logger: LoggerLike
+  readonly nativeState: (access: PagePipelineDiagnostics['access']) => NativePipelineState
   readonly maxBodyBytes?: number
   readonly onAttachedReport?: () => void
 }
@@ -91,7 +97,16 @@ export function createPageReportHandler(deps: PageReportDeps): WebRouteLike['han
       return
     }
     if (result.inconsistent) deps.logger.warn({ pageId }, 'report.inconsistent')
-    sendJson(res, 200, { accepted: true, ...reconnect })
+    // Registered access includes any earlier remote stream for this page.
+    const access = page?.access
+    const response: PageReportResponse = {
+      accepted: true,
+      ...reconnect,
+      ...(access === undefined
+        ? {}
+        : { diagnostics: { access, native: deps.nativeState(access) } }),
+    }
+    sendJson(res, 200, response)
     if (page !== undefined && page.streams > 0) deps.onAttachedReport?.()
   }
 }

@@ -32,6 +32,7 @@ import {
   type PageNotifier,
   pageLaneUnavailable,
 } from './page-notify.ts'
+import { createPagePipeline } from './page-pipeline.ts'
 import { installPermissionPrompt } from './permission-prompt.ts'
 import { readPermissionState, watchPermission } from './permission-state.ts'
 import { createPresence, type Presence } from './presence.ts'
@@ -84,7 +85,7 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
   let refreshPresence: () => void = () => undefined
   const receiver = createReceiver(window, () => refreshPresence())
   const browserPreferences = createBrowserPreferences(window)
-  let browserReady = true
+  const pipeline = createPagePipeline()
   let pageLaneTimer: ReturnType<typeof setTimeout> | null = null
   let disposed = false
   /** Connections this page has held; the first one is the load-time report. */
@@ -106,7 +107,7 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
     getSessionId: () => tracker.current(),
     getReceiverId: receiver.current,
     ...(runtime === 'web' ? { getPermission: readPermissionState } : {}),
-    getBrowserReady: () => browserReady,
+    getBrowserReady: () => pipeline.get().browserReady,
     getBrowserEnabled: () => browserPreferences.get().browserEnabled,
     getFocusGateEnabled: () => browserPreferences.get().focusGateEnabled,
     // The host's default profile is not proof of this browser's click path.
@@ -118,6 +119,8 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
     // input for the silence decision in both runtimes.
     send: (report, keepalive) => {
       void postPageReport(report, { keepalive }).then((result) => {
+        if (disposed || keepalive) return
+        pipeline.receive(report.seq, result.diagnostics ?? null)
         if (result.reconnect) requestReconnect()
       })
     },
@@ -131,13 +134,13 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
     // too (or on desktop, which has no worker), step aside for one retry
     // window. A later event can choose a usable receiver, but this failed
     // delivery is never transferred to the host's native backend.
-    if (disposed || !pageLaneUnavailable(reason) || !browserReady) return
-    browserReady = false
+    if (disposed || !pageLaneUnavailable(reason) || !pipeline.get().browserReady) return
+    pipeline.setBrowserReady(false)
     refreshPresence()
     if (pageLaneTimer !== null) clearTimeout(pageLaneTimer)
     pageLaneTimer = setTimeout(() => {
       pageLaneTimer = null
-      browserReady = true
+      pipeline.setBrowserReady(true)
       refreshPresence()
     }, PAGE_LANE_RETRY_MS)
   }
@@ -201,7 +204,7 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
   // and the startup report are not web-only. Only the browser permission
   // prompt is: Electron grants page notifications without asking the page.
   if (ui !== undefined) {
-    registerSettingsUi(ctx, { react: ui.react as ReactLike, browserPreferences })
+    registerSettingsUi(ctx, { react: ui.react as ReactLike, browserPreferences, pipeline })
   }
   if (runtime === 'web') {
     installPermissionPrompt(ctx, { browserPreferences })
@@ -238,7 +241,11 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
     onChatGptCheck: (check, signal) => {
       void confirmChatGptRelogin(check, pageId, signal)
     },
+    onState: (state) => {
+      if (state === 'closed') pipeline.setConnection('offline', presence.seq)
+    },
     onHello: (hello) => {
+      pipeline.setConnection('online')
       // Re-announce after a reconnect: a delivery decision must not depend on
       // a report that only happened before the connection dropped.
       if (helloCount === 0) presence.reportNow()

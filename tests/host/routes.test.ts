@@ -121,6 +121,7 @@ async function createWorld(): Promise<World> {
       limiter: createRateLimiter({ windowMs: 60_000, limit: 120 }),
       now: () => now,
       logger: silentLogger,
+      nativeState: (access) => (access === 'local' ? 'unchecked' : 'blocked'),
     }),
     ack: createAckHandler({
       limiter: createRateLimiter({ windowMs: 60_000, limit: 120 }),
@@ -466,7 +467,7 @@ describe('page reports and acknowledgements', () => {
     const pageId = asPageId('p_0123456789abcdef')
     if (pageId === null) throw new Error('fixture page id is malformed')
     // A page that once held a stream and lost it is what the hint is for.
-    w.registry.attach(pageId)
+    w.registry.attach(pageId, true)
     w.registry.detach(pageId)
     const first = await fetch(`${w.base}/dnotify/pages/report`, {
       method: 'POST',
@@ -474,7 +475,12 @@ describe('page reports and acknowledgements', () => {
       body: reportBody(),
     })
     expect(first.status).toBe(200)
-    expect(await first.json()).toEqual({ accepted: true, stream: 'reconnect' })
+    expect(first.headers.get('cache-control')).toBe('no-store')
+    expect(await first.json()).toEqual({
+      accepted: true,
+      stream: 'reconnect',
+      diagnostics: { access: 'local', native: 'unchecked' },
+    })
     expect(w.registry.size).toBe(1)
 
     const stale = await fetch(`${w.base}/dnotify/pages/report`, {
@@ -489,16 +495,19 @@ describe('page reports and acknowledgements', () => {
     const w = await world()
     const pageId = asPageId('p_0123456789abcdef')
     if (pageId === null) throw new Error('fixture page id is malformed')
-    w.registry.attach(pageId)
+    w.registry.attach(pageId, true)
     const response = await fetch(`${w.base}/dnotify/pages/report`, {
       method: 'POST',
       headers: { ...ownerClient, 'content-type': 'application/json' },
       body: reportBody(),
     })
-    expect(await response.json()).toEqual({ accepted: true })
+    expect(await response.json()).toEqual({
+      accepted: true,
+      diagnostics: { access: 'local', native: 'unchecked' },
+    })
   })
 
-  it('separates a direct local report from a forwarded report with the same owner', async () => {
+  it('reports different access for direct and forwarded requests with the same owner', async () => {
     const w = await world()
     const localId = 'p_0123456789abcdef'
     const remoteId = 'p_fedcba9876543210'
@@ -513,11 +522,38 @@ describe('page reports and acknowledgements', () => {
         body: reportBody({ pageId, runtime: 'desktop' }),
       })
       expect(response.status).toBe(200)
+      const access = forwarded ? 'remote' : 'local'
+      expect(await response.json()).toEqual({
+        accepted: true,
+        diagnostics: { access, native: forwarded ? 'blocked' : 'unchecked' },
+      })
       expect(w.registry.deliveryPages().find((page) => page.pageId === pageId)).toMatchObject({
-        access: forwarded ? 'remote' : 'local',
+        access,
         hostDesktop: !forwarded,
       })
       expect(w.registry.remoteObserved).toBe(forwarded)
+    }
+  })
+
+  it('preserves remote SSE access on a subsequent direct report for the same page', async () => {
+    const w = await world()
+    const stream = await fetch(`${w.base}/dnotify/events?pageId=p_0123456789abcdef`, {
+      headers: { ...ownerClient, 'x-forwarded-for': '192.0.2.9' },
+    })
+    try {
+      expect(stream.status).toBe(200)
+      const response = await fetch(`${w.base}/dnotify/pages/report`, {
+        method: 'POST',
+        headers: { ...ownerClient, 'content-type': 'application/json' },
+        body: reportBody({ runtime: 'desktop' }),
+      })
+      expect(response.status).toBe(200)
+      expect(await response.json()).toEqual({
+        accepted: true,
+        diagnostics: { access: 'remote', native: 'blocked' },
+      })
+    } finally {
+      await stream.body?.cancel()
     }
   })
 
@@ -528,10 +564,13 @@ describe('page reports and acknowledgements', () => {
       headers: { ...ownerClient, 'content-type': 'application/json' },
       body: reportBody(),
     })
-    expect(await response.json()).toEqual({ accepted: true })
+    expect(await response.json()).toEqual({
+      accepted: true,
+      diagnostics: { access: 'local', native: 'unchecked' },
+    })
   })
 
-  it('rejects malformed and oversized bodies', async () => {
+  it('rejects malformed or oversized bodies and does not accept client diagnostics', async () => {
     const w = await world()
     const malformed = await fetch(`${w.base}/dnotify/pages/report`, {
       method: 'POST',
@@ -545,6 +584,13 @@ describe('page reports and acknowledgements', () => {
       body: JSON.stringify({ filler: 'x'.repeat(5_000) }),
     })
     expect(oversized.status).toBe(413)
+    const spoofed = await fetch(`${w.base}/dnotify/pages/report`, {
+      method: 'POST',
+      headers: { ...ownerClient, 'content-type': 'application/json' },
+      body: reportBody({ diagnostics: { access: 'local', native: 'ready' } }),
+    })
+    expect(spoofed.status).toBe(400)
+    expect(w.registry.size).toBe(0)
   })
 
   it('accepts each click id once', async () => {

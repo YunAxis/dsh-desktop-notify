@@ -7,7 +7,6 @@ import { FIREFOX_NOTIFICATION_PREF } from '../shared/contract.ts'
 import type { NotificationKind, SilenceMode } from '../shared/kinds.ts'
 import type { LocalizedText } from './dsh-ctx.ts'
 import type { PermissionState } from './permission-state.ts'
-import type { FirefoxCompatibility } from './settings-ui-model.ts'
 
 export const ACTIVE_INTEGRATIONS_LABEL: LocalizedText = {
   zh: '主动联动',
@@ -16,8 +15,8 @@ export const ACTIVE_INTEGRATIONS_LABEL: LocalizedText = {
 
 export const SETTINGS_COPY = {
   indicatorHint: {
-    zh: '仅显示当前浏览器的通知前提，不检测实际弹窗、跳转或窗口置前。',
-    en: 'Shows prerequisites for this browser, not whether a notification appeared, opened its target, or brought the window to the front.',
+    zh: '仅显示当前访问的通知条件，不保证实际弹出、跳转或窗口置前。',
+    en: 'Shows notification conditions for this connection, not whether an alert appeared, opened its target, or brought a window to the front.',
   },
   hostTitle: { zh: '宿主配置', en: 'Host settings' },
   hostHint: {
@@ -114,41 +113,32 @@ export const PERMISSION_STATUS: Record<
     readonly label: string
     readonly tone: Tone
     readonly hint: string
-    readonly summary: LocalizedText
   }
 > = {
   granted: {
     label: '已授权',
     tone: 'ok',
     hint: '此授权只适用于当前浏览器配置和当前站点。',
-    summary: { zh: '当前浏览器已授权', en: 'This browser has granted permission' },
   },
   denied: {
     label: '已被拒绝',
     tone: 'error',
     hint: '如需接收通知，请在地址栏的站点权限中允许通知，再回到此页面。',
-    summary: { zh: '当前浏览器拒绝了通知权限', en: 'This browser blocked notifications' },
   },
   default: {
     label: '未授权',
     tone: 'warn',
     hint: '通过按钮向当前浏览器申请站点通知权限。',
-    summary: { zh: '当前浏览器尚未授权', en: 'This browser has not granted permission' },
   },
   insecure: {
     label: '不安全上下文',
     tone: 'warn',
     hint: '局域网 HTTP 不支持浏览器通知。使用受信任的 HTTPS（可经反向代理），或通过 SSH 隧道从本机 localhost 访问。修改站点权限不会生效。',
-    summary: {
-      zh: '此页面无法接收：当前连接不安全',
-      en: 'This page cannot receive notifications over an insecure connection',
-    },
   },
   unsupported: {
     label: '不支持',
     tone: 'error',
     hint: '此浏览器没有可用的通知接口。其他浏览器或宿主原生通知不受影响。',
-    summary: { zh: '当前浏览器不支持通知', en: 'This browser does not support notifications' },
   },
 }
 
@@ -156,54 +146,3 @@ export const FIREFOX_MANAGED_HELP =
   '修改宿主选定的 Firefox 配置（通常是默认配置，不一定是当前配置）。只请求关闭 Firefox 窗口并尝试重开一个 DSH 入口；其他网页由 Firefox 按自身设置恢复。'
 
 export const FIREFOX_MANUAL_HELP = `宿主无法管理此 Firefox。若通知点击无法返回 DSH，可在当前 Firefox 配置的 about:config 中将 ${FIREFOX_NOTIFICATION_PREF} 设为 false 后重启。此设置用于修复跳转，不保证窗口置前。`
-
-/** Report known prerequisites without inferring that the OS displayed a notification. */
-export function browserStatus(
-  permission: PermissionState,
-  hostBrowser: boolean | null,
-  browserEnabled: boolean,
-  firefox: FirefoxCompatibility,
-): { readonly label: LocalizedText; readonly tone: Tone } {
-  if (!browserEnabled) {
-    return {
-      label: { zh: '当前浏览器通知已关闭', en: 'Notifications are off in this browser' },
-      tone: 'warn',
-    }
-  }
-  const status = PERMISSION_STATUS[permission]
-  if (permission !== 'granted') return { label: status.summary, tone: status.tone }
-  if (hostBrowser === null) {
-    return {
-      label: {
-        zh: '已授权；宿主配置尚未读取',
-        en: 'Permission granted; host settings unavailable',
-      },
-      tone: 'warn',
-    }
-  }
-  if (!hostBrowser) {
-    return {
-      label: {
-        zh: '已授权；宿主浏览器通知已关闭',
-        en: 'Permission granted; the host browser notification pipeline is off',
-      },
-      tone: 'warn',
-    }
-  }
-  if (firefox !== 'not-applicable') {
-    return {
-      label: {
-        zh: '已开启并授权；Firefox 通知点击尚未验证',
-        en: 'Enabled and permitted; Firefox notification clicks are unverified',
-      },
-      tone: 'warn',
-    }
-  }
-  return {
-    label: {
-      zh: '宿主与当前浏览器均已开启通知，当前浏览器已授权',
-      en: 'Browser pipeline on; notifications enabled and permitted in this browser',
-    },
-    tone: 'ok',
-  }
-}
