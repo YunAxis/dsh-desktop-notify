@@ -69,21 +69,6 @@ export function sameSetting(left: unknown, right: unknown): boolean {
   }
 }
 
-/** Drop the named fields from an optimistic override map. */
-export function withoutSettings(
-  current: Record<string, unknown>,
-  keys: readonly string[],
-): Record<string, unknown> {
-  let changed = false
-  const copy = { ...current }
-  for (const key of keys) {
-    if (!(key in copy)) continue
-    delete copy[key]
-    changed = true
-  }
-  return changed ? copy : current
-}
-
 /** Stable identity of a form wrapper, when the shell exposes one. */
 export function formKey(form: ConfigFormLike): string {
   return form.namespace ?? form.id ?? form.name ?? ''

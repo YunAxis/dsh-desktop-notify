@@ -245,12 +245,12 @@ body[data-ds-dark-theme] [data-ddn-ui] {
   background: var(--ddn-brand);
 }
 
-[data-ddn-ui] .ddn-switch:disabled {
+[data-ddn-ui] :is(.ddn-switch, .ddn-select):is(:disabled, [aria-disabled="true"]) {
   cursor: not-allowed;
   opacity: 0.5;
 }
 
-[data-ddn-ui] .ddn-switch[aria-busy="true"]:not(:disabled) {
+[data-ddn-ui] :is(.ddn-switch, .ddn-select)[aria-busy="true"]:not(:disabled) {
   cursor: progress;
   opacity: 0.7;
 }
@@ -278,11 +278,11 @@ body[data-ds-dark-theme] [data-ddn-ui] {
   transform: translateX(1rem);
 }
 
-[data-ddn-ui] .ddn-switch:not(:disabled):hover {
+[data-ddn-ui] .ddn-switch:not(:disabled, [aria-disabled="true"]):hover {
   background: color-mix(in srgb, var(--ddn-text-3) 20%, transparent);
 }
 
-[data-ddn-ui] .ddn-switch[aria-checked="true"]:not(:disabled):hover {
+[data-ddn-ui] .ddn-switch[aria-checked="true"]:not(:disabled, [aria-disabled="true"]):hover {
   background: var(--ddn-brand);
 }
 
@@ -377,7 +377,7 @@ body[data-ds-dark-theme] [data-ddn-ui] {
   transition: background-color var(--ddn-fast) var(--ddn-ease), border-color var(--ddn-fast) var(--ddn-ease);
 }
 
-[data-ddn-ui] .ddn-select:hover:not(:disabled) {
+[data-ddn-ui] .ddn-select:hover:not(:disabled, [aria-disabled="true"]) {
   border-color: var(--ddn-border-strong);
   background: var(--ddn-hover);
 }
@@ -385,11 +385,6 @@ body[data-ds-dark-theme] [data-ddn-ui] {
 [data-ddn-ui] .ddn-select:focus-visible {
   outline: 2px solid var(--dsw-focus-ring-color, var(--ddn-brand));
   outline-offset: 2px;
-}
-
-[data-ddn-ui] .ddn-select:disabled {
-  cursor: not-allowed;
-  opacity: 0.5;
 }
 
 [data-ddn-ui] .ddn-select__value {

@@ -17,10 +17,9 @@ function read(storage: Storage): string | undefined {
 
 /** Same profile and origin share a receiver. Without storage each page stands alone. */
 export function createReceiver(window: ReceiverWindow, onChange: () => void) {
-  let storage: Storage
   let value: string | undefined
   try {
-    storage = window.localStorage
+    const storage = window.localStorage
     value = read(storage)
     if (value === undefined) {
       const bytes = window.crypto.getRandomValues(new Uint8Array(16))
@@ -29,15 +28,17 @@ export function createReceiver(window: ReceiverWindow, onChange: () => void) {
       value = read(storage)
     }
   } catch {
-    return { current: () => undefined, dispose: () => undefined }
+    // A blocked seed is not permanent. A later committed storage value can
+    // still establish a group without retaining the rejected candidate.
   }
 
-  // Two tabs can initialize concurrently. Read the committed value, not the
-  // event payload, so a delayed storage event cannot restore an old group.
-  const sync = (event: StorageEvent): void => {
-    if (event.storageArea !== storage || (event.key !== STORAGE_KEY && event.key !== null)) return
+  const refresh = (event?: StorageEvent): void => {
     let next: string | undefined
     try {
+      const storage = window.localStorage
+      if (event !== undefined && event.storageArea !== storage) return
+      // Read the latest committed value; never apply a delayed event payload,
+      // reuse an unreadable ID, or reseed after the user clears site storage.
       next = read(storage)
     } catch {
       next = undefined
@@ -46,9 +47,19 @@ export function createReceiver(window: ReceiverWindow, onChange: () => void) {
     value = next
     onChange()
   }
+  const sync = (event: StorageEvent): void => {
+    if (event.key === STORAGE_KEY || event.key === null) refresh(event)
+  }
+  const restore = (event: PageTransitionEvent): void => {
+    if (event.persisted) refresh()
+  }
   window.addEventListener('storage', sync)
+  window.addEventListener('pageshow', restore)
   return {
     current: () => value,
-    dispose: () => window.removeEventListener('storage', sync),
+    dispose() {
+      window.removeEventListener('storage', sync)
+      window.removeEventListener('pageshow', restore)
+    },
   }
 }

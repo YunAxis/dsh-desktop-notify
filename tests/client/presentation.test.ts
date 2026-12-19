@@ -44,6 +44,16 @@ describe('presentDelivery', () => {
     expect(onUnavailable).not.toHaveBeenCalled()
   })
 
+  it('uses a live worker permission failure instead of starting a page-lane cooldown', async () => {
+    const reply = Promise.withResolvers<{ shown: false; reason: 'permission-denied' }>()
+    const worker = { show: vi.fn(() => reply.promise) }
+    const onUnavailable = vi.fn()
+    const pending = presentDelivery('web', delivery, failedPageNotifier(), onUnavailable, worker)
+    reply.resolve({ shown: false, reason: 'permission-denied' })
+    await pending
+    expect(onUnavailable).toHaveBeenCalledExactlyOnceWith('permission-denied')
+  })
+
   it('reports the lane unavailable when the web worker is also missing', async () => {
     const onUnavailable = vi.fn()
     await presentDelivery('web', delivery, failedPageNotifier(), onUnavailable)

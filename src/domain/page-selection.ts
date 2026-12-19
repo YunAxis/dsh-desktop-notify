@@ -59,19 +59,19 @@ export function isLive(page: DeliveryPage, now: number): boolean {
   return ageMs(page.lastSeenMs, now) <= LIMITS.pageIdleMs
 }
 
-function isPermitted(page: DeliveryPage): boolean {
-  return page.permission === undefined || page.permission === 'granted'
+function refusalOf(page: DeliveryPage, now: number): PageRefusal | null {
+  if (page.streams <= 0) return 'no-page'
+  if (page.browserEnabled === false) return 'browser-opted-out'
+  if (page.permission !== undefined && page.permission !== 'granted') {
+    return page.permission === 'insecure' ? 'insecure-context' : 'permission'
+  }
+  if (page.browserReady === false) return 'browser-ready'
+  return isLive(page, now) ? null : 'page-idle'
 }
 
 /** Whether a page is attached, allowed to notify, and fresh enough. */
 export function isDeliverable(page: DeliveryPage, now: number): boolean {
-  return (
-    page.browserEnabled !== false &&
-    isPermitted(page) &&
-    page.browserReady !== false &&
-    page.streams > 0 &&
-    isLive(page, now)
-  )
+  return refusalOf(page, now) === null
 }
 
 function attentionOf(page: DeliveryPage): number | null {
@@ -112,20 +112,15 @@ export type PageRefusal =
   | 'browser-ready'
   | 'page-idle'
 
-/** The first unsatisfied delivery condition, ignoring pages filtered by an earlier condition. */
-export function deliveryRefusal(pages: readonly DeliveryPage[]): PageRefusal {
-  const attached = pages.filter((page) => page.streams > 0)
-  if (attached.length === 0) return 'no-page'
-  const enabled = attached.filter((page) => page.browserEnabled !== false)
-  if (enabled.length === 0) return 'browser-opted-out'
-  const permitted = enabled.filter(isPermitted)
-  if (permitted.length === 0) {
-    return enabled.every((page) => page.permission === 'insecure')
-      ? 'insecure-context'
-      : 'permission'
-  }
-  if (permitted.every((page) => page.browserReady === false)) return 'browser-ready'
-  return 'page-idle'
+// Report the deepest prerequisite any page reached. A mixed permission
+// failure is not exclusively due to insecure contexts.
+const REFUSAL_RANK: Record<PageRefusal, number> = {
+  'no-page': 0,
+  'browser-opted-out': 1,
+  'insecure-context': 2,
+  permission: 3,
+  'browser-ready': 4,
+  'page-idle': 5,
 }
 
 /**
@@ -148,19 +143,31 @@ export function pickAttachedPage(
   return best
 }
 
-/**
- * The page a delivery goes to, or `undefined` when none is attached.
- *
- * Prefer a reliable click path, then fresh focus and recent human attention.
- * A transport heartbeat does not make a browser the primary receiver.
- */
-export function pickDeliveryPage(
+type BrowserChoice =
+  | { readonly kind: 'selected'; readonly page: DeliveryPage }
+  | { readonly kind: 'silenced' }
+  | { readonly kind: 'unavailable'; readonly reason: PageRefusal }
+
+/** Rank eligible pages and collect refusal diagnostics in the same pass. */
+export function chooseBrowserPage(
   pages: readonly DeliveryPage[],
   now: number,
-): DeliveryPage | undefined {
+  isMuted?: (page: DeliveryPage) => boolean,
+): BrowserChoice {
   let best: DeliveryPage | undefined
+  let refused: PageRefusal = 'no-page'
+  let silenced = false
   for (const page of pages) {
-    if (!isDeliverable(page, now)) continue
+    const reason = refusalOf(page, now)
+    if (reason !== null) {
+      if (REFUSAL_RANK[reason] > REFUSAL_RANK[refused]) refused = reason
+      continue
+    }
+    if (isMuted?.(page) === true) {
+      silenced = true
+      continue
+    }
+    // Click confidence precedes focus and attention. Heartbeats only advance liveness.
     const known = page.clickReady !== false
     if (
       best === undefined ||
@@ -169,5 +176,14 @@ export function pickDeliveryPage(
       best = page
     }
   }
-  return best
+  if (best !== undefined) return { kind: 'selected', page: best }
+  return silenced ? { kind: 'silenced' } : { kind: 'unavailable', reason: refused }
+}
+
+export function pickDeliveryPage(
+  pages: readonly DeliveryPage[],
+  now: number,
+): DeliveryPage | undefined {
+  const result = chooseBrowserPage(pages, now)
+  return result.kind === 'selected' ? result.page : undefined
 }

@@ -1,0 +1,104 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 苏拾柒 and 沐云Mvyvn
+
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import type { ClientContext } from '../../src/client/dsh-ctx.ts'
+import { apply } from '../../src/client/index.ts'
+import type { PageReport } from '../../src/shared/contract.ts'
+
+const BROWSER_KEY = 'dsh-desktop-notify:browser-notifications:v1'
+
+afterEach(() => vi.unstubAllGlobals())
+
+function page(protocol: 'dsh-app:' | 'https:') {
+  const prefs = new Map([[BROWSER_KEY, 'false']])
+  const storage = {
+    getItem: (key: string) => prefs.get(key) ?? null,
+    setItem: (key: string, value: string) => prefs.set(key, value),
+  }
+  const window = Object.assign(new EventTarget(), {
+    localStorage: storage,
+    crypto: globalThis.crypto,
+    isSecureContext: true,
+  })
+  const document = Object.assign(new EventTarget(), {
+    body: null,
+    visibilityState: 'visible',
+    hasFocus: () => true,
+  })
+  const reports: PageReport[] = []
+  const fetchImpl: typeof fetch = async (input, init) => {
+    if (String(input) === '/dnotify/pages/report') {
+      reports.push(JSON.parse(String(init?.body)) as PageReport)
+      return Response.json({ accepted: true })
+    }
+    return new Response(null, { status: 401 })
+  }
+  const permission = Promise.withResolvers<NotificationPermission>()
+  const notification = {
+    permission: 'default' as NotificationPermission,
+    requestPermission: vi.fn(() => permission.promise),
+  }
+  vi.stubGlobal('window', window)
+  vi.stubGlobal('document', document)
+  vi.stubGlobal('location', { protocol, pathname: '/', hash: '' })
+  vi.stubGlobal('navigator', {})
+  vi.stubGlobal('fetch', fetchImpl)
+  vi.stubGlobal('Notification', notification)
+  const cleanups: (() => void)[] = []
+  const ctx: ClientContext = {
+    effect(run) {
+      const cleanup = run()
+      if (typeof cleanup === 'function') cleanups.push(() => cleanup())
+      return () => undefined
+    },
+    get: () => undefined,
+    on: () => () => undefined,
+  }
+  apply(ctx)
+  return {
+    notifications: notification,
+    reports,
+    setBrowser(value: boolean) {
+      prefs.set(BROWSER_KEY, String(value))
+      window.dispatchEvent(
+        Object.assign(new Event('storage'), { key: BROWSER_KEY, storageArea: storage }),
+      )
+    },
+    grant() {
+      notification.permission = 'granted'
+      permission.resolve('granted')
+    },
+    dispose() {
+      for (const cleanup of cleanups) cleanup()
+    },
+  }
+}
+
+describe('the page client notification permission', () => {
+  it('warms up Electron on first opt-in after starting opted out', async () => {
+    const test = page('dsh-app:')
+    try {
+      expect(test.notifications.requestPermission).not.toHaveBeenCalled()
+      test.setBrowser(true)
+      test.setBrowser(false)
+      test.setBrowser(true)
+      expect(test.notifications.requestPermission).toHaveBeenCalledOnce()
+      test.grant()
+      await vi.waitFor(() => expect(test.reports.at(-1)).toMatchObject({ permission: 'granted' }))
+      expect(test.reports.at(-1)?.browserEnabled).toBeUndefined()
+    } finally {
+      test.dispose()
+    }
+  })
+
+  it('does not request Web permission when a browser preference changes', () => {
+    const test = page('https:')
+    try {
+      test.setBrowser(true)
+      expect(test.notifications.requestPermission).not.toHaveBeenCalled()
+    } finally {
+      test.dispose()
+    }
+  })
+})

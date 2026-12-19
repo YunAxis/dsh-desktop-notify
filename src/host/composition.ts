@@ -42,6 +42,7 @@ import { Metrics } from './metrics.ts'
 import type { NotificationBackend } from './native/backend.ts'
 import { selectBackend } from './native/select.ts'
 import { createNativeActivation } from './native-activation.ts'
+import { createNativeReadiness } from './native-readiness.ts'
 import { createNotifier, type Notifier } from './notifier.ts'
 import { PageRegistry } from './page-registry.ts'
 import {
@@ -196,9 +197,13 @@ export async function compose(ctx: HostContext, config: PluginConfig): Promise<C
       (name) => ctx.get(name),
       () => ctx.webServer.getOrigin(),
     )
-  const allowNativeFallback = (): boolean =>
-    isLocalOnlyDeployment(() => ctx.webServer.getOrigin(), browserOrigin)
-  const nativeFallbackBlocked = (): boolean => registry.remoteObserved || !allowNativeFallback()
+  const nativeFallbackBlocked = (): boolean =>
+    registry.remoteObserved ||
+    !isLocalOnlyDeployment(
+      () => ctx.webServer.getOrigin(),
+      browserOrigin,
+      () => ctx.get('connection'),
+    )
   const deepLink: DeepLink = (target) => buildDeepLink(browserOrigin(), target)
   const profileRuntime = runtimeFromProfile(ctx.get('profileContext'))
   const runtime = (): Runtime => profileRuntime ?? currentRuntime(registry)
@@ -244,42 +249,11 @@ export async function compose(ctx: HostContext, config: PluginConfig): Promise<C
       logger.warn({ reason }, 'native.error')
     },
   })
-  let nativeAvailable = false
-  let nativeReason: string | null = null
-  let nativeProbe: Promise<boolean> | undefined
-  let nativeProbeFailedAt = 0
-  const ensureNative = (): Promise<boolean> => {
-    if (backend === null) return Promise.resolve(false)
-    if (nativeAvailable) return Promise.resolve(true)
-    if (nativeProbe !== undefined) return nativeProbe
-    // A failed probe is retried only after a minute, on demand: a broken
-    // backend must not spawn a helper per notification, and no timer polls it.
-    if (nativeProbeFailedAt !== 0 && now() - nativeProbeFailedAt < 60_000) {
-      return Promise.resolve(false)
-    }
-    nativeProbe = backend
-      .probe()
-      .then((available) => {
-        nativeAvailable = available
-        nativeReason = available ? null : (backend.unavailable?.() ?? 'probe-failed')
-        if (!available) nativeProbeFailedAt = now()
-        return available
-      })
-      .catch(() => {
-        nativeProbeFailedAt = now()
-        nativeReason = 'probe-failed'
-        return false
-      })
-      .finally(() => {
-        nativeProbe = undefined
-      })
-    return nativeProbe
-  }
-  // Reports read the existing probe cache; only delivery requests a probe.
+  const nativeReadiness = createNativeReadiness(backend, now)
+  // Reports read the last observation; only delivery requests a probe.
   const nativeState = (access: PagePipelineDiagnostics['access']): NativePipelineState => {
     if (access === 'remote' || nativeFallbackBlocked()) return 'blocked'
-    if (backend === null || nativeReason !== null) return 'unavailable'
-    return nativeAvailable ? 'ready' : 'unchecked'
+    return nativeReadiness.snapshot().state
   }
   const notifier = createNotifier({
     registry,
@@ -287,7 +261,7 @@ export async function compose(ctx: HostContext, config: PluginConfig): Promise<C
     token,
     deepLink,
     metrics,
-    native: { backend, allowFallback: allowNativeFallback, ensureAvailable: ensureNative },
+    native: { ...nativeReadiness, backend, fallbackBlocked: nativeFallbackBlocked },
     config,
     now,
     log: logger,
@@ -329,6 +303,7 @@ export async function compose(ctx: HostContext, config: PluginConfig): Promise<C
 
   const snapshot = (): StatusSnapshot => {
     const pages = registry.snapshot()
+    const native = nativeReadiness.snapshot()
     return {
       version: PLUGIN_VERSION,
       dsh: dshVersion,
@@ -351,9 +326,9 @@ export async function compose(ctx: HostContext, config: PluginConfig): Promise<C
       nativeFallbackBlocked: nativeFallbackBlocked(),
       native: {
         backend: backend?.kind ?? 'none',
-        available: nativeAvailable,
+        available: native.state === 'ready',
         click: backend?.clickStatus?.() ?? 'unsupported',
-        reason: nativeReason,
+        reason: native.reason,
         ...(backend?.describe?.() ?? {}),
       },
       counters: metrics.snapshot(),
@@ -445,7 +420,7 @@ export async function compose(ctx: HostContext, config: PluginConfig): Promise<C
       expectedRoutes: ROUTES.length - 1,
       swAsset: swAssetAvailable,
       nativeBackend: backend?.kind ?? 'none',
-      nativeAvailable,
+      nativeAvailable: nativeReadiness.snapshot().state === 'ready',
       nativeSetting: backend?.describe?.().setting ?? null,
       entryReady,
     })

@@ -60,6 +60,15 @@ export interface ConfigFormSnapshotLike {
   readonly writable: boolean
 }
 
+export type MutateConfig = (
+  operations: readonly {
+    readonly op: 'set'
+    readonly path: readonly string[]
+    readonly value: unknown
+  }[],
+  revision?: number,
+) => Promise<boolean>
+
 /** The config form this plugin reads and writes. */
 export interface ConfigFormLike {
   /** Stable identity when the shell exposes one. */
@@ -69,6 +78,7 @@ export interface ConfigFormLike {
   getSnapshot(): ConfigFormSnapshotLike
   subscribe(listener: () => void): () => void
   set(field: string, value: unknown): Promise<boolean>
+  mutate?: MutateConfig
 }
 
 /** The client settings service face. */

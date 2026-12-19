@@ -14,6 +14,8 @@ import type {
 } from '../../src/client/dsh-ctx.ts'
 import { createPagePipeline, type PagePipelineSource } from '../../src/client/page-pipeline.ts'
 import { type ReactLike, registerSettingsUi } from '../../src/client/settings-ui.ts'
+import type { PageFormLike } from '../../src/client/settings-ui-types.ts'
+import type { PagePipelineDiagnostics } from '../../src/shared/contract.ts'
 import { normalizeKindSettings } from '../../src/shared/kinds.ts'
 
 interface HostElement {
@@ -190,6 +192,12 @@ function statusTexts(tree: unknown): string[] {
   return collect(tree, (element) => element.props.className === 'ddn-status__text').map(childText)
 }
 
+function accepted(diagnostics: PagePipelineDiagnostics) {
+  return { status: 'accepted', reconnect: false, diagnostics } as const
+}
+
+const failed = { status: 'failed', reconnect: false } as const
+
 function setting(tree: unknown, field: string): HostElement | undefined {
   return collect(tree, (element) => element.props['data-ddn-setting'] === field)[0]
 }
@@ -252,13 +260,17 @@ function setupPermissionSettings(options: {
   readonly permission: NotificationPermission | null
   readonly snapshot?: ConfigFormSnapshotLike
   readonly language?: keyof LocalizedText
+  readonly mutate?: PageFormLike['mutate']
 }) {
   const window = Object.assign(new EventTarget(), { isSecureContext: options.isSecureContext })
   vi.stubGlobal('window', window)
   vi.stubGlobal('document', Object.assign(new EventTarget(), { getElementById: () => null }))
   const notification = { permission: options.permission ?? 'default', requestPermission: vi.fn() }
   vi.stubGlobal('Notification', options.permission === null ? undefined : notification)
-  const test = mutableContext(options.snapshot ?? { status: 'ready', revision: 1, writable: true })
+  const test = mutableContext(
+    options.snapshot ?? { status: 'ready', revision: 1, writable: true },
+    options.mutate,
+  )
   const { language } = options
   const ctx: ClientContext = {
     ...test.ctx,
@@ -317,7 +329,10 @@ function fakeContext(snapshot: ConfigFormSnapshotLike): {
 }
 
 /** A form service whose snapshot can be replaced, like another tab's write. */
-function mutableContext(initial: ConfigFormSnapshotLike): {
+function mutableContext(
+  initial: ConfigFormSnapshotLike,
+  mutate?: PageFormLike['mutate'],
+): {
   readonly ctx: ClientContext
   readonly set: ReturnType<typeof vi.fn>
   update(next: ConfigFormSnapshotLike): void
@@ -334,6 +349,7 @@ function mutableContext(initial: ConfigFormSnapshotLike): {
       }
     },
     set,
+    ...(mutate === undefined ? {} : { mutate }),
   }
   return {
     set,
@@ -359,6 +375,7 @@ function mutableContext(initial: ConfigFormSnapshotLike): {
 
 afterEach(() => {
   for (const unmount of unmounts.splice(0)) unmount()
+  vi.useRealTimers()
   vi.unstubAllGlobals()
 })
 
@@ -404,8 +421,8 @@ describe('settings form rendering', () => {
   it('does not label a local page as remote when another page blocks native fallback', () => {
     const local = setupPermissionSettings({ isSecureContext: true, permission: 'default' })
     const remote = setupPermissionSettings({ isSecureContext: true, permission: 'default' })
-    local.pipeline.receive(1, { access: 'local', native: 'blocked' })
-    remote.pipeline.receive(1, { access: 'remote', native: 'blocked' })
+    local.pipeline.receive(2, accepted({ access: 'local', native: 'blocked' }))
+    remote.pipeline.receive(2, accepted({ access: 'remote', native: 'blocked' }))
     const summary = (tree: unknown) =>
       collect(tree, (element) => element.props.role === 'status')[0]
     const severity = (tree: unknown) =>
@@ -419,7 +436,7 @@ describe('settings form rendering', () => {
     )
     expect(statusTexts(local.rerender()).join('\n')).not.toContain('识别为远程访问')
     expect(statusTexts(remote.rerender())).toContain('识别为远程访问但缺少浏览器通知权限，通知受限')
-    remote.pipeline.receive(2, null)
+    remote.pipeline.receive(3, failed)
     expect(statusTexts(remote.rerender())).toContain('识别为远程访问但缺少浏览器通知权限，通知受限')
     expect(local.notification.requestPermission).not.toHaveBeenCalled()
     expect(remote.set).not.toHaveBeenCalled()
@@ -428,14 +445,47 @@ describe('settings form rendering', () => {
   it('updates the total indicator on stream loss without rewriting a gate', () => {
     const test = setupPermissionSettings({ isSecureContext: true, permission: 'granted' })
     expect(statusTexts(test.tree)).toContain('通知管线双线运行正常')
-    test.pipeline.setConnection('offline')
+    test.pipeline.close(1)
     expect(statusTexts(test.rerender())).toContain('浏览器通知连接中断，原生后备状态尚未确认')
     expect(setting(test.rerender(), 'browser')?.props['aria-checked']).toBe('true')
-    test.pipeline.receive(1, { access: 'local', native: 'ready' })
+    test.pipeline.receive(2, accepted({ access: 'local', native: 'ready' }))
     expect(statusTexts(test.rerender())).toContain('浏览器通知连接中断，仅原生通知')
-    test.pipeline.setConnection('online')
+    test.pipeline.hello(2)
+    expect(statusTexts(test.rerender())).toContain('正在连接浏览器通知管线，仅原生通知')
+    test.pipeline.receive(3, accepted({ access: 'local', native: 'ready' }))
     expect(statusTexts(test.rerender())).toContain('通知管线双线运行正常')
     expect(test.set).not.toHaveBeenCalled()
+  })
+
+  it('does not show green for a remote stream without a current report acknowledgement', () => {
+    const test = setupPermissionSettings({ isSecureContext: true, permission: 'granted' })
+    const remote = accepted({ access: 'remote', native: 'blocked' })
+    test.pipeline.receive(2, remote)
+    expect(statusTexts(test.rerender())).toContain('识别为远程访问，浏览器通知管线运行正常')
+    test.pipeline.close(3)
+    test.pipeline.hello(4)
+    test.pipeline.receive(4, remote)
+    expect(statusTexts(test.rerender())).toContain('识别为远程访问，正在连接浏览器通知管线')
+    test.pipeline.receive(5, failed)
+    expect(statusTexts(test.rerender())).toContain('识别为远程访问，浏览器通知就绪状态尚未确认')
+    expect(collect(test.rerender(), (node) => node.props.role === 'status').length).toBe(1)
+    test.pipeline.receive(6, remote)
+    expect(statusTexts(test.rerender())).toContain('识别为远程访问，浏览器通知管线运行正常')
+  })
+
+  it('does not show green on re-enabling a registered remote page until its new report', () => {
+    const test = setupPermissionSettings({ isSecureContext: true, permission: 'granted' })
+    const remote = accepted({ access: 'remote', native: 'blocked' })
+    test.preferences.store.set('browserEnabled', false)
+    test.pipeline.sent({ seq: 2, browserEnabled: false, permission: 'granted' })
+    test.pipeline.receive(2, remote)
+    test.pipeline.sent({ seq: 3, browserEnabled: false, permission: 'granted' })
+    test.preferences.store.set('browserEnabled', true)
+    test.pipeline.sent({ seq: 4, permission: 'granted' })
+    test.pipeline.receive(3, remote)
+    expect(statusTexts(test.rerender())).toContain('识别为远程访问，正在连接浏览器通知管线')
+    test.pipeline.receive(4, remote)
+    expect(statusTexts(test.rerender())).toContain('识别为远程访问，浏览器通知管线运行正常')
   })
 
   it('renders one switch per kind and writes the whole types list', async () => {
@@ -569,6 +619,125 @@ describe('settings form rendering', () => {
       value: { ...base, browser: true },
     })
     expect(browserSwitch()?.props['aria-checked']).toBe('true')
+  })
+
+  it('serializes host writes until a fresh revision while browser writes remain available', async () => {
+    const test = setupPermissionSettings({ isSecureContext: true, permission: 'granted' })
+    const reply = Promise.withResolvers<boolean>()
+    const mutate = vi.fn<PageFormLike['mutate']>().mockReturnValueOnce(reply.promise)
+    mutate.mockResolvedValue(false)
+    let state: ConfigFormSnapshotLike = { status: 'ready', revision: 1, writable: true }
+    const rendered = renderRegistered(
+      test.ctx,
+      createMiniReact(),
+      test.preferences.store,
+      test.pipeline,
+      () => ({
+        state,
+        mutate,
+      }),
+    )
+    const press = (tree: unknown, field: string) => {
+      const click = setting(tree, field)?.props.onClick
+      expect(typeof click).toBe('function')
+      if (typeof click === 'function') click()
+    }
+    press(rendered.tree, 'defaultFocusGateEnabled')
+    // Initial event handlers still run before React paints the saving state.
+    press(rendered.tree, 'types.ralph.enabled')
+    expect(mutate).toHaveBeenCalledExactlyOnceWith(
+      [{ op: 'set', path: ['defaultFocusGateEnabled'], value: false }],
+      1,
+    )
+    const saving = rendered.rerender()
+    expect(setting(saving, 'defaultFocusGateEnabled')?.props['aria-busy']).toBe(true)
+    expect(setting(saving, 'native')?.props['aria-disabled']).toBe(true)
+    expect(setting(saving, 'types.ralph.silence')?.props['aria-disabled']).toBe(true)
+    press(saving, 'browserEnabled')
+    expect(test.preferences.store.set).toHaveBeenCalledExactlyOnceWith('browserEnabled', false)
+    expect(mutate).toHaveBeenCalledTimes(1)
+
+    reply.resolve(true)
+    await reply.promise
+    press(rendered.rerender(), 'types.ralph.enabled')
+    expect(mutate).toHaveBeenCalledTimes(1)
+    state = {
+      ...state,
+      revision: 2,
+      value: {
+        defaultFocusGateEnabled: false,
+        types: normalizeKindSettings([{ kind: 'timeline', enabled: false, silence: 'never' }]),
+      },
+    }
+    press(rendered.rerender(), 'types.ralph.enabled')
+    expect(mutate).toHaveBeenNthCalledWith(
+      2,
+      [
+        {
+          op: 'set',
+          path: ['types'],
+          value: expect.arrayContaining([
+            { kind: 'timeline', enabled: false, silence: 'never' },
+            expect.objectContaining({ kind: 'ralph', enabled: false }),
+          ]),
+        },
+      ],
+      2,
+    )
+  })
+
+  it('uses the read revision for the actual bundle-slot form service', async () => {
+    const mutate = vi.fn<PageFormLike['mutate']>().mockResolvedValue(false)
+    const test = setupPermissionSettings({
+      isSecureContext: true,
+      permission: 'granted',
+      snapshot: { status: 'ready', revision: 7, writable: true },
+      mutate,
+    })
+    const click = setting(test.tree, 'types.ralph.enabled')?.props.onClick
+    expect(typeof click).toBe('function')
+    if (typeof click === 'function') click()
+    expect(mutate).toHaveBeenCalledExactlyOnceWith(
+      [
+        {
+          op: 'set',
+          path: ['types'],
+          value: expect.arrayContaining([
+            expect.objectContaining({ kind: 'ralph', enabled: false }),
+          ]),
+        },
+      ],
+      7,
+    )
+    expect(test.set).not.toHaveBeenCalled()
+    await Promise.resolve()
+    expect(
+      collect(test.rerender(), (node) => node.props.role === 'alert').map(childText),
+    ).toContain('保存被宿主拒绝，请重试。')
+  })
+
+  it('releases the lock with feedback when an accepted revision never renders', async () => {
+    vi.useFakeTimers()
+    const test = setupPermissionSettings({ isSecureContext: true, permission: 'granted' })
+    const state = { status: 'ready', revision: 1, writable: true } as const
+    const rendered = renderRegistered(
+      test.ctx,
+      createMiniReact(),
+      test.preferences.store,
+      test.pipeline,
+      () => ({ state, mutate: async () => true }),
+    )
+    const click = setting(rendered.tree, 'native')?.props.onClick
+    expect(typeof click).toBe('function')
+    if (typeof click === 'function') click()
+    await Promise.resolve()
+    expect(setting(rendered.rerender(), 'native')?.props['aria-busy']).toBe(true)
+    await vi.advanceTimersByTimeAsync(5_000)
+    const timedOut = rendered.rerender()
+    expect(setting(timedOut, 'native')?.props['aria-busy']).toBeUndefined()
+    expect(collect(timedOut, (node) => node.props.role === 'alert').map(childText)).toContain(
+      '宿主已接受更改，但配置未刷新。请重新打开设置。',
+    )
   })
 
   it('explains an insecure context instead of offering a permission request', () => {
@@ -767,6 +936,20 @@ describe('settings form rendering', () => {
         'Timeline silence mode',
       ]),
     )
+    const descriptionId = setting(tree, 'types.ralph.enabled')?.props['aria-describedby']
+    expect(descriptionId).toBe('ddn-kind-ralph-description')
+    const select = setting(tree, 'types.ralph.silence')
+    const selectedValue = collect(
+      select,
+      (element) => element.props.className === 'ddn-select__value',
+    )[0]
+    expect(typeof selectedValue?.props.id).toBe('string')
+    expect(select?.props['aria-describedby']).toBe(
+      `${String(selectedValue?.props.id)} ${String(descriptionId)}`,
+    )
+    const description = collect(tree, (element) => element.props.id === descriptionId)[0]
+    expect(description?.props.className).toBe('ddn-sr-only')
+    expect(description === undefined ? '' : childText(description)).toContain('Loop start')
   })
 
   it('rolls back the active integrations switch and reports a rejected save', async () => {
@@ -903,9 +1086,12 @@ describe('settings form rendering', () => {
       expect(action).toBeTypeOf('function')
       if (typeof action === 'function') action()
     }
-    test.pipeline.receive(1, { access: 'local', native: 'ready', defaultFocusGateEnabled: false })
+    test.pipeline.receive(
+      2,
+      accepted({ access: 'local', native: 'ready', defaultFocusGateEnabled: false }),
+    )
     expect(focus()).toMatchObject({ 'aria-checked': 'false', disabled: false })
-    test.pipeline.receive(2, null)
+    test.pipeline.receive(3, failed)
     expect(focus()?.['aria-checked']).toBe('false')
     press(focus()?.onClick)
     expect(focus()?.['aria-checked']).toBe('true')
@@ -1051,8 +1237,8 @@ describe('settings form rendering', () => {
 /** Re-run the registration with a capturing slot that returns the component. */
 function readyPipeline() {
   const pipeline = createPagePipeline()
-  pipeline.receive(0, { access: 'local', native: 'ready' })
-  pipeline.setConnection('online')
+  pipeline.hello(0)
+  pipeline.receive(1, accepted({ access: 'local', native: 'ready' }))
   return pipeline
 }
 
@@ -1061,6 +1247,7 @@ function renderRegistered(
   react: ReturnType<typeof createMiniReact>,
   browserPreferences: BrowserPreferencesStore,
   pipeline: PagePipelineSource = readyPipeline(),
+  getForm?: () => PageFormLike,
 ): { tree: unknown; rerender: (view?: string) => unknown } {
   let component: ((props: Record<string, unknown>) => unknown) | undefined
   const ctx: ClientContext = {
@@ -1076,6 +1263,6 @@ function renderRegistered(
   expect(registerSettingsUi(ctx, { react, browserPreferences, pipeline })).toBe(true)
   if (component === undefined) throw new Error('settings component not registered')
   const registered = component
-  const render = (view = 'page'): unknown => react.render(registered, { view })
+  const render = (view = 'page'): unknown => react.render(registered, { view, form: getForm?.() })
   return { tree: render(), rerender: render }
 }

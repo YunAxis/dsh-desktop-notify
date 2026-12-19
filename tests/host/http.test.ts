@@ -18,8 +18,38 @@ describe('route origin admission', () => {
       url: '/',
       headers: { origin: 'https://public.example', host: '127.0.0.1:3080' },
     })
-    expect(isSameOrigin(req, 'https://public.example')).toBe(true)
+    expect(isSameOrigin(req, () => 'https://public.example')).toBe(true)
     expect(isSameOrigin(req)).toBe(false)
+  })
+
+  it('only resolves the advertised origin when the direct comparison does not settle it', () => {
+    let reads = 0
+    const advertised = () => {
+      reads += 1
+      throw new Error('listener not bound')
+    }
+    expect(isSameOrigin(fakeRequest({ url: '/' }), advertised)).toBe(true)
+    const host = 'localhost:1'
+    expect(
+      isSameOrigin(
+        fakeRequest({ url: '/', headers: { host, origin: `http://${host}` } }),
+        advertised,
+      ),
+    ).toBe(true)
+    expect(
+      isSameOrigin(
+        fakeRequest({ url: '/', headers: { 'sec-fetch-site': 'cross-site' } }),
+        advertised,
+      ),
+    ).toBe(false)
+    expect(reads).toBe(0)
+    expect(
+      isSameOrigin(
+        fakeRequest({ url: '/', headers: { origin: 'https://proxy.example.test' } }),
+        advertised,
+      ),
+    ).toBe(false)
+    expect(reads).toBe(1)
   })
 
   it('still rejects a cross-site fetch and an unknown origin', () => {
@@ -31,12 +61,12 @@ describe('route origin admission', () => {
         'sec-fetch-site': 'cross-site',
       },
     })
-    expect(isSameOrigin(crossSite, 'https://public.example')).toBe(false)
+    expect(isSameOrigin(crossSite, () => 'https://public.example')).toBe(false)
     const unknown = fakeRequest({
       url: '/',
       headers: { origin: 'https://evil.example', host: '127.0.0.1:3080' },
     })
-    expect(isSameOrigin(unknown, 'https://public.example')).toBe(false)
+    expect(isSameOrigin(unknown, () => 'https://public.example')).toBe(false)
   })
 })
 

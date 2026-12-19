@@ -134,6 +134,7 @@ describe('overall notification pipeline indicator', () => {
     [{ page: { ...remote, browserReady: false } }, '当前浏览器暂时无法显示通知', 'error'],
     [{ page: { ...remote, connection: 'offline' } }, '浏览器通知连接中断', 'error'],
     [{ page: { ...remote, connection: 'checking' } }, '正在连接浏览器通知管线', 'warn'],
+    [{ page: { ...remote, connection: 'unconfirmed' } }, '浏览器通知就绪状态尚未确认', 'warn'],
   ] satisfies [Partial<PipelineIndicatorInput>, string, string][])(
     'reports a remote restriction: %j',
     (overrides, label, tone) => {

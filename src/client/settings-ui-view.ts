@@ -328,6 +328,7 @@ function renderKindRow(
   const kindHint = KIND_HINTS[kind]
   const label = typeof kindLabel === 'string' ? kindLabel : resolveText(kindLabel)
   const hint = typeof kindHint === 'string' ? kindHint : resolveText(kindHint)
+  const descriptionId = `ddn-kind-${kind}-description`
   const row = types.find((item) => item.kind === kind)
   return react.createElement(
     'div',
@@ -337,12 +338,14 @@ function renderKindRow(
       'data-ddn-disabled': writable ? 'false' : 'true',
     },
     react.createElement('span', { className: 'ddn-kind__label', title: hint }, label),
+    react.createElement('span', { className: 'ddn-sr-only', id: descriptionId }, hint),
     react.createElement(
       'div',
       { className: 'ddn-kind__controls' },
       react.createElement(Switch, {
         react,
         field: `types.${kind}.enabled`,
+        descriptionId,
         label: `${label}${typeof kindLabel === 'string' ? '通知' : resolveText({ zh: '通知', en: ' notifications' })}`,
         checked: row?.enabled !== false,
         busyKey: `types:${kind}`,
@@ -353,6 +356,7 @@ function renderKindRow(
       react.createElement(SelectMenu, {
         react,
         field: `types.${kind}.silence`,
+        descriptionId,
         label: `${label}${typeof kindLabel === 'string' ? '的静默档' : resolveText({ zh: '的静默档', en: ' silence mode' })}`,
         value: fixedNever ? 'never' : (row?.silence ?? 'session'),
         busyKey: `types:${kind}`,

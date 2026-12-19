@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 苏拾柒 and 沐云Mvyvn
 
-import type { PagePipelineDiagnostics } from '../shared/contract.ts'
+import type { PagePipelineDiagnostics, PageReport } from '../shared/contract.ts'
+import type { ReportResult } from './report.ts'
 
 type HostObservation = Omit<PagePipelineDiagnostics, 'native'> & {
   readonly native: PagePipelineDiagnostics['native'] | null
@@ -9,7 +10,8 @@ type HostObservation = Omit<PagePipelineDiagnostics, 'native'> & {
 
 export interface PagePipelineSnapshot {
   readonly host: HostObservation | null
-  readonly connection: 'checking' | 'online' | 'offline'
+  /** Online requires confirmation after hello and after a change in delivery eligibility. */
+  readonly connection: 'checking' | 'online' | 'offline' | 'unconfirmed'
   readonly browserReady: boolean
 }
 
@@ -26,6 +28,8 @@ function withoutNative(host: HostObservation | null): HostObservation | null {
 export function createPagePipeline() {
   let value: PagePipelineSnapshot = { host: null, connection: 'checking', browserReady: true }
   let latestSeq = -1
+  let lastSentEligible: boolean | undefined
+  let greeted = false
   const listeners = new Set<() => void>()
   const update = (next: PagePipelineSnapshot): void => {
     if (
@@ -47,20 +51,45 @@ export function createPagePipeline() {
         listeners.delete(listener)
       }
     },
-    receive(seq: number, host: PagePipelineDiagnostics | null) {
-      if (seq <= latestSeq) return
-      latestSeq = seq
-      // A missing reply proves neither a new location nor a working backend.
-      update({ ...value, host: host ?? withoutNative(value.host) })
+    /** A focus report or heartbeat with unchanged eligibility does not interrupt online state. */
+    sent(report: Pick<PageReport, 'seq' | 'browserEnabled' | 'browserReady' | 'permission'>) {
+      const eligible =
+        report.browserEnabled !== false &&
+        report.browserReady !== false &&
+        (report.permission === undefined || report.permission === 'granted')
+      const changed = lastSentEligible !== undefined && lastSentEligible !== eligible
+      lastSentEligible = eligible
+      if (!changed || !greeted) return
+      latestSeq = Math.max(latestSeq, report.seq - 1)
+      update({ ...value, connection: 'checking' })
     },
-    setConnection(connection: 'online' | 'offline', reportsSent = latestSeq) {
-      if (connection === 'offline' && value.connection === 'online') {
-        // An out-of-order reply from before disconnect cannot re-certify native.
-        latestSeq = Math.max(latestSeq, reportsSent)
-        update({ ...value, connection, host: withoutNative(value.host) })
-        return
-      }
-      update({ ...value, connection })
+    /** Apply a current acknowledgement and return any still-relevant reconnect hint. */
+    receive(seq: number, result: ReportResult): boolean {
+      if (seq <= latestSeq) return false
+      // The host has received a newer report. This reply cannot unset its facts.
+      if (result.status === 'stale') return result.reconnect
+      latestSeq = seq
+      const confirmed = result.status === 'accepted' && !result.reconnect
+      update({
+        ...value,
+        connection: greeted ? (confirmed ? 'online' : 'unconfirmed') : value.connection,
+        host:
+          result.status === 'accepted' && result.diagnostics !== undefined
+            ? result.diagnostics
+            : withoutNative(value.host),
+      })
+      return result.reconnect
+    },
+    hello(reportsSent: number) {
+      latestSeq = Math.max(latestSeq, reportsSent)
+      greeted = true
+      update({ ...value, connection: 'checking' })
+    },
+    close(reportsSent: number) {
+      latestSeq = Math.max(latestSeq, reportsSent)
+      const host = greeted ? withoutNative(value.host) : value.host
+      greeted = false
+      update({ ...value, connection: 'offline', host })
     },
     setBrowserReady(browserReady: boolean) {
       update({ ...value, browserReady })

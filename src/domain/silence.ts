@@ -29,25 +29,46 @@ export interface SilenceInput {
   readonly now: number
 }
 
-function watchingPages(input: SilenceInput): readonly DeliveryPage[] {
-  if (input.mode === 'never') return []
-  const ids = input.sessionIds ?? (input.sessionId === null ? [] : [input.sessionId])
-  return input.pages.filter(
-    (page) =>
-      page.focusGateEnabled !== false &&
-      page.focused &&
-      isFresh(page, input.now) &&
-      (input.mode === 'tab' || (page.sessionId !== null && ids.includes(page.sessionId))),
-  )
+function attentionMatcher(input: SilenceInput): ((page: DeliveryPage) => boolean) | undefined {
+  const { mode, now, sessionId, sessionIds } = input
+  const noSession = sessionIds === undefined ? sessionId === null : sessionIds.length === 0
+  if (mode === 'never' || (mode === 'session' && noSession)) return undefined
+  return (page) =>
+    page.focusGateEnabled !== false &&
+    page.focused &&
+    isFresh(page, now) &&
+    (mode === 'tab' ||
+      (page.sessionId !== null &&
+        (sessionIds?.includes(page.sessionId) ?? page.sessionId === sessionId)))
 }
 
-/** The reason to withhold a notification for these pages, or `null` to send it. */
-export function silenceReason(input: SilenceInput): SilenceReason | null {
-  if (watchingPages(input).length === 0) return null
+/** A native destination only honors attention from its own Desktop surface. */
+export function silenceReason(input: SilenceInput, desktopOnly = false): SilenceReason | null {
+  const matches = attentionMatcher(input)
+  if (
+    matches === undefined ||
+    !input.pages.some((page) => (!desktopOnly || page.hostDesktop === true) && matches(page))
+  ) {
+    return null
+  }
   return input.mode === 'tab' ? 'watching-tab' : 'watching-session'
 }
 
-/** Only pages sharing a receiver can speak for one another's attention. */
-export function silencedReceivers(input: SilenceInput): ReadonlySet<string> {
-  return new Set(watchingPages(input).map(receiverKey))
+/** Group attention once; a receiver with no fresh watcher needs no set. */
+export function mutedReceiverOf(
+  input: SilenceInput,
+): ((page: DeliveryPage) => boolean) | undefined {
+  const matches = attentionMatcher(input)
+  if (matches === undefined) return undefined
+  let muted: Set<string> | undefined
+  for (const page of input.pages) {
+    if (!matches(page)) continue
+    muted ??= new Set()
+    muted.add(receiverKey(page))
+  }
+  if (muted === undefined) return undefined
+  const receiverIds = muted
+  // Storage may fail on only one page of a shared browser. Its override has
+  // precedence over even a focused sibling; never suppress that destination.
+  return (page) => page.focusGateEnabled !== false && receiverIds.has(receiverKey(page))
 }

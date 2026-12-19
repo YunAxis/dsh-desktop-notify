@@ -13,6 +13,8 @@ import type { ClickTarget, TargetKind } from './target.ts'
 
 /** Every endpoint lives under this prefix. */
 export const ROUTE_PREFIX = '/dnotify'
+/** Last presence sequence emitted before the client opens a stream. */
+export const REPORT_AFTER_QUERY = 'reportAfter'
 export const CHATGPT_RELOGIN_REPORT_PATH = `${ROUTE_PREFIX}/chatgpt-relogin-report`
 export const CHATGPT_CHECK_QUERY = 'chatgptRelogin'
 export const CHATGPT_CHECK_ID_PATTERN = /^[0-9a-f]{32}$/
@@ -360,7 +362,7 @@ export interface NativeStatus {
   readonly available: boolean
   /** Whether the native click path is registered; display does not depend on it. */
   readonly click: 'ready' | 'pending' | 'failed' | 'unsupported'
-  /** Fixed reason the last availability probe failed, or `null`. */
+  /** Fixed reason for a known native-channel failure, or `null`. */
   readonly reason: string | null
   /** Display identity, when a Windows backend resolved one. */
   readonly identity?: { readonly aumid: string | null; readonly source: string | null } | null

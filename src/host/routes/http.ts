@@ -107,7 +107,7 @@ export function hasClientHeader(req: IncomingMessage): boolean {
  * a reverse proxy may rewrite Host while the browser still sends the public
  * origin.
  */
-export function isSameOrigin(req: IncomingMessage, allowedOrigin?: string): boolean {
+export function isSameOrigin(req: IncomingMessage, getAdvertisedOrigin?: () => string): boolean {
   if (headerValue(req, 'sec-fetch-site') === 'cross-site') return false
   const origin = headerValue(req, 'origin')
   if (origin === undefined || origin === '') return true
@@ -115,14 +115,12 @@ export function isSameOrigin(req: IncomingMessage, allowedOrigin?: string): bool
   if (host !== undefined && host !== '') {
     if (origin === `http://${host}` || origin === `https://${host}`) return true
   }
-  if (allowedOrigin !== undefined) {
-    try {
-      if (origin === new URL(allowedOrigin).origin) return true
-    } catch {
-      // An unavailable webserver origin falls back to the Host comparison.
-    }
+  try {
+    return getAdvertisedOrigin !== undefined && origin === new URL(getAdvertisedOrigin()).origin
+  } catch {
+    // A host origin that is not known does not authorize a mismatch.
+    return false
   }
-  return false
 }
 
 /** Whether the body declares JSON as its media type. */
@@ -140,6 +138,13 @@ export function isJsonContentType(req: IncomingMessage): boolean {
  * request did not necessarily originate here.
  */
 export function isLoopbackRequest(req: IncomingMessage): boolean {
+  const address = req.socket.remoteAddress
+  if (
+    address === undefined ||
+    (address !== '::1' && !address.startsWith('127.') && !address.startsWith('::ffff:127.'))
+  ) {
+    return false
+  }
   // Any forwarding signal means the loopback peer may be a proxy, not the
   // browser. `X-Forwarded-For` is the common case; `Forwarded`, `X-Real-IP`
   // and the other `X-Forwarded-*` fields must not be ignored just because a
@@ -152,10 +157,7 @@ export function isLoopbackRequest(req: IncomingMessage): boolean {
   ) {
     return false
   }
-  const address = req.socket.remoteAddress
-  if (address === undefined) return false
-  if (address === '::1' || address === '127.0.0.1') return true
-  return address.startsWith('127.') || address.startsWith('::ffff:127.')
+  return true
 }
 
 /** A page is local only with both loopback transport and a loopback authority. */

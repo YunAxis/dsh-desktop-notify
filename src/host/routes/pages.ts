@@ -48,6 +48,11 @@ export function createPageReportHandler(deps: PageReportDeps): WebRouteLike['han
       return
     }
     const body = await readBoundedBody(req, maxBytes)
+    // A completed read does not extend the authorization granted at entry.
+    if (peer?.signal?.aborted === true) {
+      sendProblem(res, 'forbidden', '当前所有者会话已失效。', '/dnotify/pages/report')
+      return
+    }
     if (!body.ok) {
       if (body.reason === 'too-large') {
         sendProblem(res, 'body-too-large', '请求体超过 4 KiB。', '/dnotify/pages/report')
@@ -87,9 +92,9 @@ export function createPageReportHandler(deps: PageReportDeps): WebRouteLike['han
     // retries are spent, so the answer asks for a rebuild. A page that never
     // streamed and does not claim a prior stream is still connecting, or was
     // never able to, and is not asked here.
-    const page = deps.registry.get(pageId)
+    const page = deps.registry.reportTransport(pageId)
     const reconnect =
-      page?.streams === 0 && (page.hasStreamed || report.resume === true)
+      page?.attached === false && (page.hasStreamed || report.resume === true)
         ? { stream: 'reconnect' as const }
         : {}
     if (!result.accepted) {
@@ -113,6 +118,6 @@ export function createPageReportHandler(deps: PageReportDeps): WebRouteLike['han
           }),
     }
     sendJson(res, 200, response)
-    if (page !== undefined && page.streams > 0) deps.onAttachedReport?.()
+    if (page?.attached === true) deps.onAttachedReport?.()
   }
 }

@@ -36,7 +36,6 @@ export interface PageState {
   readonly focused: boolean
   readonly visibility: PageVisibility
   readonly sessionId: string | null
-  readonly path: string
   readonly runtime: Runtime
   readonly permission: PagePermission
   readonly browserReady: boolean
@@ -60,7 +59,6 @@ interface MutablePage {
   focused: boolean
   visibility: PageVisibility
   sessionId: string | null
-  path: string
   runtime: Runtime
   permission: PagePermission
   browserReady: boolean
@@ -75,6 +73,10 @@ interface MutablePage {
   attentionMs: number | null
   streams: number
   hasStreamed: boolean
+  /** An attached transport must not revive the previous registration. */
+  awaitingReport: boolean
+  /** Report sequence already sent when the current stream started connecting. */
+  reportAfter: number
 }
 
 /** Outcome of one page report. */
@@ -91,10 +93,15 @@ export interface PageRegistryOptions {
 }
 
 function pageState(
-  { focusGateOverride, ...page }: MutablePage,
+  { focusGateOverride, awaitingReport, reportAfter: _reportAfter, ...page }: MutablePage,
   defaultFocusGateEnabled: boolean,
 ): PageState {
-  return { ...page, focusGateEnabled: focusGateOverride ?? defaultFocusGateEnabled }
+  return {
+    ...page,
+    focused: !awaitingReport && page.focused,
+    browserReady: !awaitingReport && page.browserReady,
+    focusGateEnabled: focusGateOverride ?? defaultFocusGateEnabled,
+  }
 }
 
 /** Upper bound on remembered pages. */
@@ -108,6 +115,9 @@ export class PageRegistry {
   private readonly maxPages: number
   private readonly idleMs: number
   private sawRemote = false
+  private deliveryCache?:
+    | { readonly defaultFocusGateEnabled: boolean; readonly pages: readonly DeliveryPage[] }
+    | undefined
 
   constructor(options: PageRegistryOptions) {
     this.now = options.now
@@ -147,7 +157,6 @@ export class PageRegistry {
         focused: update.focused && update.visibility === 'visible',
         visibility: update.visibility,
         sessionId: update.sessionId,
-        path: update.path,
         runtime: update.runtime,
         permission: update.permission ?? 'granted',
         browserReady: update.browserReady ?? true,
@@ -163,17 +172,24 @@ export class PageRegistry {
         attentionMs: update.beat === true ? null : timestamp,
         streams: 0,
         hasStreamed: false,
+        awaitingReport: false,
+        reportAfter: -1,
       })
+      this.deliveryCache = undefined
       return { accepted: true, inconsistent }
     }
 
-    if (update.seq <= existing.seq) return { accepted: false, reason: 'stale' }
+    if (update.seq <= Math.max(existing.seq, existing.reportAfter)) {
+      return { accepted: false, reason: 'stale' }
+    }
     const inconsistent = update.focused && update.visibility !== 'visible'
+    const changedReceiver = existing.access !== access || existing.receiverId !== update.receiverId
+    const waitingForStream = existing.hasStreamed && existing.streams === 0
     existing.seq = update.seq
+    existing.awaitingReport = waitingForStream
     existing.focused = update.focused && update.visibility === 'visible'
     existing.visibility = update.visibility
     existing.sessionId = update.sessionId
-    existing.path = update.path
     existing.runtime = update.runtime
     existing.permission = update.permission ?? 'granted'
     existing.browserReady = update.browserReady ?? true
@@ -184,22 +200,32 @@ export class PageRegistry {
     existing.access = access
     existing.hostDesktop = hostDesktop
     existing.lastSeenMs = timestamp
-    // A beat proves the page is alive, not that someone is looking at it.
-    if (update.beat !== true) existing.attentionMs = timestamp
+    // A beat cannot transfer attention into a new receiver group or revive
+    // attention gathered before the previous transport ended.
+    if (!waitingForStream && update.beat !== true) existing.attentionMs = timestamp
+    else if (changedReceiver || waitingForStream) existing.attentionMs = null
+    this.deliveryCache = undefined
     return { accepted: true, inconsistent }
   }
 
   /** Add a stream; creates a placeholder page when the report raced the stream. */
-  attach(pageId: PageId, local = false): boolean {
+  attach(pageId: PageId, local = false, reportAfter = -1): boolean {
     if (!local) this.sawRemote = true
     const existing = this.pages.get(pageId)
     if (existing !== undefined) {
-      if (!local) {
+      const changedAccess = !local && existing.access === 'local'
+      if (changedAccess) {
         existing.access = 'remote'
         existing.hostDesktop = false
       }
+      existing.reportAfter = Math.max(existing.reportAfter, reportAfter)
+      if (changedAccess || existing.hasStreamed || existing.seq <= existing.reportAfter) {
+        existing.attentionMs = null
+        existing.awaitingReport = true
+      }
       existing.streams += 1
       existing.hasStreamed = true
+      this.deliveryCache = undefined
       return true
     }
     if (!this.makeRoom()) return false
@@ -210,7 +236,6 @@ export class PageRegistry {
       focused: false,
       visibility: 'hidden',
       sessionId: null,
-      path: '',
       runtime: 'web',
       permission: 'unsupported',
       browserReady: false,
@@ -226,21 +251,40 @@ export class PageRegistry {
       attentionMs: null,
       streams: 1,
       hasStreamed: true,
+      awaitingReport: true,
+      reportAfter,
     })
+    this.deliveryCache = undefined
     return true
   }
 
   /** Remove one stream, never going below zero. */
   detach(pageId: PageId): void {
     const existing = this.pages.get(pageId)
-    if (existing === undefined) return
-    existing.streams = Math.max(0, existing.streams - 1)
+    if (existing === undefined || existing.streams === 0) return
+    existing.streams -= 1
+    if (existing.streams === 0) {
+      existing.attentionMs = null
+      existing.awaitingReport = true
+    }
+    this.deliveryCache = undefined
   }
 
   /** Read one page. */
   get(pageId: PageId): PageState | undefined {
     const page = this.pages.get(pageId)
     return page === undefined ? undefined : pageState(page, this.defaultFocusGateEnabled)
+  }
+
+  /** Transport facts used by the report acknowledgment, without copying the page. */
+  reportTransport(
+    pageId: PageId,
+  ):
+    | { readonly access: PageAccess; readonly attached: boolean; readonly hasStreamed: boolean }
+    | undefined {
+    const page = this.pages.get(pageId)
+    if (page === undefined) return undefined
+    return { access: page.access, attached: page.streams > 0, hasStreamed: page.hasStreamed }
   }
 
   /** All pages, ordered by id so status output is stable. */
@@ -251,25 +295,40 @@ export class PageRegistry {
       .sort((left, right) => (left.pageId < right.pageId ? -1 : left.pageId > right.pageId ? 1 : 0))
   }
 
-  /** The registry's view of the pages delivery may choose from. */
+  /** Reuse a read-only page projection; liveness is recalculated at decision time. */
   deliveryPages(): readonly DeliveryPage[] {
     const defaultFocusGateEnabled = this.defaultFocusGateEnabled
-    return [...this.pages.values()].map((page) => ({
-      pageId: page.pageId,
-      receiverId: page.receiverId,
-      access: page.access,
-      hostDesktop: page.hostDesktop,
-      focused: page.focused,
-      sessionId: page.sessionId,
-      lastSeenMs: page.lastSeenMs,
-      attentionMs: page.attentionMs,
-      streams: page.streams,
-      permission: page.permission,
-      browserReady: page.browserReady,
-      browserEnabled: page.browserEnabled,
-      focusGateEnabled: page.focusGateOverride ?? defaultFocusGateEnabled,
-      clickReady: page.clickReady,
-    }))
+    const cached = this.deliveryCache
+    if (cached?.defaultFocusGateEnabled === defaultFocusGateEnabled) return cached.pages
+    const pages = Object.freeze(
+      Array.from(this.pages.values(), (page) =>
+        Object.freeze({
+          pageId: page.pageId,
+          receiverId: page.receiverId,
+          access: page.access,
+          hostDesktop: page.hostDesktop,
+          focused: !page.awaitingReport && page.focused,
+          sessionId: page.sessionId,
+          lastSeenMs: page.lastSeenMs,
+          attentionMs: page.attentionMs,
+          streams: page.streams,
+          permission: page.permission,
+          browserReady: !page.awaitingReport && page.browserReady,
+          browserEnabled: page.browserEnabled,
+          focusGateEnabled: page.focusGateOverride ?? defaultFocusGateEnabled,
+          clickReady: page.clickReady,
+        }),
+      ),
+    )
+    this.deliveryCache = { defaultFocusGateEnabled, pages }
+    return pages
+  }
+
+  hasAttachedDesktopPage(): boolean {
+    for (const page of this.pages.values()) {
+      if (page.hostDesktop && page.streams > 0) return true
+    }
+    return false
   }
 
   /** Only the local Desktop renderer is available to a native click. */
@@ -292,6 +351,7 @@ export class PageRegistry {
         removed += 1
       }
     }
+    if (removed > 0) this.deliveryCache = undefined
     return removed
   }
 
@@ -311,6 +371,7 @@ export class PageRegistry {
     }
     if (victim === undefined) return false
     this.pages.delete(victim.pageId)
+    this.deliveryCache = undefined
     return true
   }
 }

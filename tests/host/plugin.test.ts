@@ -12,7 +12,7 @@ import type { NotificationBackend } from '../../src/host/native/backend.ts'
 import { selectBackend } from '../../src/host/native/select.ts'
 import { apply } from '../../src/host/plugin.ts'
 import { NOTIFY_API_VERSION } from '../../src/shared/api.ts'
-import type { PageReport, PageReportResponse } from '../../src/shared/contract.ts'
+import type { PageReport, PageReportResponse, StatusSnapshot } from '../../src/shared/contract.ts'
 import { NOTIFICATION_KINDS } from '../../src/shared/kinds.ts'
 import { FakeResponse, fakeRequest } from './fake-http.ts'
 
@@ -22,14 +22,17 @@ beforeEach(() => {
   vi.mocked(selectBackend).mockReset().mockReturnValue(null)
 })
 
-function mockNativeBackend() {
+function mockNativeBackend(
+  kind: NotificationBackend['kind'] = 'linux-dbus',
+  probeReason = 'backend-internal-failure',
+) {
   const probe = vi.fn<NotificationBackend['probe']>().mockResolvedValue(true)
   const show = vi.fn<NotificationBackend['show']>().mockResolvedValue({ ok: true })
   vi.mocked(selectBackend).mockReturnValue({
-    kind: 'linux-dbus',
+    kind,
     probe,
     show,
-    unavailable: () => 'backend-internal-failure',
+    unavailable: () => probeReason,
     dispose: async () => undefined,
   })
   return { probe, show }
@@ -146,6 +149,26 @@ async function reportPage(
   expect(response.statusCode).toBe(200)
   return JSON.parse(response.body) as PageReportResponse
 }
+
+async function statusOf(test: Harness): Promise<StatusSnapshot> {
+  const route = test.routes.find(({ path }) => path === '/dnotify/status')
+  if (route === undefined) throw new Error('status route not registered')
+  const response = new FakeResponse()
+  await route.handler(
+    fakeRequest({ url: route.path, headers: { host: 'localhost' } }),
+    response.asResponse(),
+    { id: 'owner-peer', principal: { kind: 'owner' } },
+  )
+  expect(response.statusCode).toBe(200)
+  return JSON.parse(response.body) as StatusSnapshot
+}
+
+const NATIVE_INTENT = {
+  kind: 'turn-end',
+  target: { kind: 'none' },
+  title: 'Fake notification',
+  body: '',
+} as const
 
 const homes: string[] = []
 
@@ -376,27 +399,23 @@ describe('composition', () => {
   it.each([
     { guard: 'advertised entry', advertised: 'https://dsh.example.test/' },
     { guard: 'listener', advertised: 'http://localhost', bind: 'http://0.0.0.0:1' },
+    {
+      guard: 'remote authority capability',
+      advertised: 'http://localhost',
+      connection: { allowsRemoteAuthorities: true },
+    },
   ])(
-    'blocks host-native fallback for a non-loopback $guard before any page opens',
+    'blocks host-native fallback for a remote-capable $guard before any page opens',
     async (entry) => {
-      const { probe } = mockNativeBackend()
-      const dir = await home()
-      const test = harness(dir, { webStartup: { publicUrl: entry.advertised } }, entry.bind)
+      const { probe, show } = mockNativeBackend()
+      const test = harness(
+        await home(),
+        { webStartup: { publicUrl: entry.advertised }, connection: entry.connection },
+        entry.bind,
+      )
       const composition = await compose(test.ctx, parseConfig({ browser: false }))
       try {
-        const route = test.routes.find(({ path }) => path === '/dnotify/status')
-        if (route === undefined) throw new Error('status route not registered')
-        const response = new FakeResponse()
-        await route.handler(
-          fakeRequest({ url: route.path, headers: { host: 'localhost' } }),
-          response.asResponse(),
-          {
-            id: 'owner-peer',
-            principal: { kind: 'owner' },
-          },
-        )
-        expect(response.statusCode).toBe(200)
-        expect(JSON.parse(response.body)).toMatchObject({ pages: [], nativeFallbackBlocked: true })
+        expect(await statusOf(test)).toMatchObject({ pages: [], nativeFallbackBlocked: true })
         expect(composition.api.notify({ title: 'No local destination' })).toMatchObject({
           queued: false,
           reason: 'dropped',
@@ -407,12 +426,39 @@ describe('composition', () => {
         })
         expect(composition.registry.remoteObserved).toBe(false)
         expect(probe).not.toHaveBeenCalled()
+        expect(show).not.toHaveBeenCalled()
       } finally {
         await composition.dispose()
         test.disposeAll()
       }
     },
   )
+
+  it('rechecks the live remote authority capability after an in-flight native probe', async () => {
+    const { probe, show } = mockNativeBackend()
+    const settled = Promise.withResolvers<boolean>()
+    probe.mockReturnValueOnce(settled.promise)
+    const connection = { allowsRemoteAuthorities: false }
+    const test = harness(await home(), { connection })
+    const composition = await compose(test.ctx, parseConfig({ browser: false }))
+    try {
+      const delivery = composition.notifier.notify(NATIVE_INTENT)
+      expect(probe).toHaveBeenCalledTimes(1)
+      connection.allowsRemoteAuthorities = true
+      settled.resolve(true)
+      expect(await delivery).toMatchObject({ delivered: false, reason: 'remote-native-blocked' })
+      expect(await statusOf(test)).toMatchObject({ nativeFallbackBlocked: true })
+      expect((await reportPage(test)).diagnostics).toMatchObject({
+        access: 'local',
+        native: 'blocked',
+      })
+      expect(show).not.toHaveBeenCalled()
+    } finally {
+      settled.resolve(false)
+      await composition.dispose()
+      test.disposeAll()
+    }
+  })
 
   it('blocks fallback for a local page after remote access without relabeling the page', async () => {
     const { probe } = mockNativeBackend()
@@ -472,12 +518,7 @@ describe('composition', () => {
           diagnostics: { access: 'local', native: 'unchecked', defaultFocusGateEnabled: true },
         })
         expect(probe).not.toHaveBeenCalled()
-        const delivery = composition.notifier.notify({
-          kind: 'turn-end',
-          target: { kind: 'none' },
-          title: 'Fake notification',
-          body: '',
-        })
+        const delivery = composition.notifier.notify(NATIVE_INTENT)
         expect(await reportPage(test, { seq: 2 })).toEqual({
           accepted: true,
           diagnostics: { access: 'local', native: 'unchecked', defaultFocusGateEnabled: true },
@@ -499,6 +540,55 @@ describe('composition', () => {
       }
     },
   )
+
+  it('reports a successful Windows show even when its availability probe was inconclusive', async () => {
+    const { probe, show } = mockNativeBackend('win32-toast', 'probe-failed')
+    probe.mockResolvedValueOnce(false)
+    const test = harness(await home())
+    const composition = await compose(test.ctx, parseConfig({ browser: false }))
+    try {
+      expect((await reportPage(test)).diagnostics?.native).toBe('unchecked')
+      expect((await statusOf(test)).native.available).toBe(false)
+      expect(probe).not.toHaveBeenCalled()
+      expect(await composition.notifier.notify(NATIVE_INTENT)).toEqual({
+        lane: 'native',
+        delivered: true,
+      })
+      expect((await reportPage(test, { seq: 2 })).diagnostics?.native).toBe('ready')
+      expect((await statusOf(test)).native).toMatchObject({ available: true, reason: null })
+      expect(probe).toHaveBeenCalledTimes(1)
+      expect(show).toHaveBeenCalledTimes(1)
+    } finally {
+      await composition.dispose()
+      test.disposeAll()
+    }
+  })
+
+  it('reflects a later backend-wide show failure even after a successful cached probe', async () => {
+    const { probe, show } = mockNativeBackend()
+    show
+      .mockResolvedValueOnce({ ok: true })
+      .mockResolvedValueOnce({ ok: false, reason: 'bus-unavailable' })
+    const test = harness(await home())
+    const composition = await compose(test.ctx, parseConfig({ browser: false }))
+    try {
+      expect((await composition.notifier.notify(NATIVE_INTENT)).delivered).toBe(true)
+      expect((await reportPage(test)).diagnostics?.native).toBe('ready')
+      expect((await composition.notifier.notify(NATIVE_INTENT)).delivered).toBe(false)
+      expect((await reportPage(test, { seq: 2 })).diagnostics?.native).toBe('unavailable')
+      expect((await statusOf(test)).native).toMatchObject({
+        available: false,
+        reason: 'bus-unavailable',
+      })
+      expect((await composition.notifier.notify(NATIVE_INTENT)).delivered).toBe(true)
+      expect((await reportPage(test, { seq: 3 })).diagnostics?.native).toBe('ready')
+      expect(probe).toHaveBeenCalledTimes(1)
+      expect(show).toHaveBeenCalledTimes(3)
+    } finally {
+      await composition.dispose()
+      test.disposeAll()
+    }
+  })
 
   it('writes the token key under the harness home', async () => {
     const dir = await home()

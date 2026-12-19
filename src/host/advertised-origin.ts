@@ -36,10 +36,28 @@ export function isLoopbackHttpOrigin(value: string): boolean {
   }
 }
 
-/** Native fallback requires a known local listener and local advertised entry. */
-export function isLocalOnlyDeployment(bind: () => string, advertised: () => string): boolean {
+function allowsRemoteAuthorities(connection: unknown): boolean {
+  return (
+    typeof connection === 'object' &&
+    connection !== null &&
+    'allowsRemoteAuthorities' in connection &&
+    connection.allowsRemoteAuthorities === true
+  )
+}
+
+/** Native fallback requires loopback origins and no declared remote authorities. */
+export function isLocalOnlyDeployment(
+  bind: () => string,
+  advertised: () => string,
+  connection?: () => unknown,
+): boolean {
   try {
-    return isLoopbackHttpOrigin(bind()) && isLoopbackHttpOrigin(advertised())
+    // Older hosts omit this optional capability. Only an explicit true blocks.
+    return (
+      !allowsRemoteAuthorities(connection?.()) &&
+      isLoopbackHttpOrigin(bind()) &&
+      isLoopbackHttpOrigin(advertised())
+    )
   } catch {
     // Before the listener binds, absence of pages establishes nothing.
     return false

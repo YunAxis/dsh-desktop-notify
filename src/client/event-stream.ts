@@ -15,6 +15,7 @@ import {
   type Delivery,
   type HelloData,
   type NavigateCommand,
+  REPORT_AFTER_QUERY,
 } from '../shared/contract.ts'
 import { isClickId, isDeliveryId } from '../shared/ids.ts'
 import {
@@ -131,6 +132,8 @@ function parseHello(value: unknown, expectedPageId: string): HelloData | null {
 /** Options for one page's stream. */
 export interface EventStreamOptions {
   readonly pageId: string
+  /** Highest report sequence already sent when a new stream is requested. */
+  readonly getReportSeq?: () => number
   readonly endpoint?: string
   readonly fetchImpl?: typeof fetch
   readonly document: Document
@@ -324,10 +327,14 @@ export function createEventStream(options: EventStreamOptions): EventStream {
     }
     active = run
     connectSeq += 1
-    const optIn = options.onChatGptCheck === undefined ? '' : `&${CHATGPT_CHECK_QUERY}=1`
-    const url = `${endpoint}?pageId=${encodeURIComponent(options.pageId)}&seq=${String(connectSeq)}${optIn}`
     resetTimeout(run, STREAM_START_TIMEOUT_MS)
     try {
+      const optIn = options.onChatGptCheck === undefined ? '' : `&${CHATGPT_CHECK_QUERY}=1`
+      const reportAfter =
+        options.getReportSeq === undefined
+          ? ''
+          : `&${REPORT_AFTER_QUERY}=${String(options.getReportSeq())}`
+      const url = `${endpoint}?pageId=${encodeURIComponent(options.pageId)}&seq=${String(connectSeq)}${optIn}${reportAfter}`
       const response = await fetchImpl(url, {
         method: 'GET',
         headers: { [CLIENT_HEADER]: CLIENT_HEADER_VALUE, accept: SSE_MEDIA_TYPE },

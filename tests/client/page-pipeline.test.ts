@@ -3,70 +3,128 @@
 
 import { describe, expect, it, vi } from 'vitest'
 import { createPagePipeline } from '../../src/client/page-pipeline.ts'
+import type { ReportResult } from '../../src/client/report.ts'
+
+const local = {
+  status: 'accepted',
+  diagnostics: { access: 'local', native: 'ready', defaultFocusGateEnabled: true },
+  reconnect: false,
+} as const satisfies ReportResult
+const remote = {
+  status: 'accepted',
+  diagnostics: { access: 'remote', native: 'blocked' },
+  reconnect: false,
+} as const satisfies ReportResult
+const failed = { status: 'failed', reconnect: false } as const satisfies ReportResult
+const stale = { status: 'stale', reconnect: false } as const satisfies ReportResult
 
 describe('one page’s notification snapshot', () => {
-  it('rejects out-of-order reports and emits only when visible facts change', () => {
+  it('requires an accepted report sent after hello and emits only visible changes', () => {
     const pipeline = createPagePipeline()
     const onChange = vi.fn()
     const unsubscribe = pipeline.subscribe(onChange)
     expect(pipeline.get()).toEqual({ host: null, connection: 'checking', browserReady: true })
-    pipeline.receive(2, { access: 'remote', native: 'blocked' })
-    pipeline.receive(1, { access: 'local', native: 'ready' })
-    pipeline.receive(3, { access: 'remote', native: 'blocked' })
-    pipeline.receive(3, null)
-    expect(onChange).toHaveBeenCalledTimes(1)
-    expect(pipeline.get().host).toEqual({ access: 'remote', native: 'blocked' })
-    pipeline.setConnection('online')
-    pipeline.setBrowserReady(false)
-    pipeline.receive(4, null)
+    pipeline.receive(1, remote)
+    pipeline.hello(2)
+    pipeline.receive(2, local)
     expect(pipeline.get()).toEqual({
-      host: { access: 'remote', native: null },
-      connection: 'online',
-      browserReady: false,
+      host: remote.diagnostics,
+      connection: 'checking',
+      browserReady: true,
     })
-    expect(onChange).toHaveBeenCalledTimes(4)
+    pipeline.receive(3, remote)
+    pipeline.receive(4, remote)
+    pipeline.receive(5, stale)
+    pipeline.receive(4, failed)
+    expect(pipeline.get().connection).toBe('online')
+    pipeline.setBrowserReady(false)
+    expect(onChange).toHaveBeenCalledTimes(3)
     unsubscribe()
-    pipeline.setConnection('offline')
-    expect(onChange).toHaveBeenCalledTimes(4)
+    pipeline.close(6)
+    expect(onChange).toHaveBeenCalledTimes(3)
   })
 
-  it('publishes a changed host default and retains it when the next report fails or the stream closes', () => {
+  it('retains access and the latest host default but invalidates readiness on a failed report', () => {
     const pipeline = createPagePipeline()
-    const host = { access: 'local', native: 'ready', defaultFocusGateEnabled: true } as const
-    pipeline.setConnection('online')
-    pipeline.receive(1, host)
+    pipeline.hello(0)
+    pipeline.receive(1, local)
     const changed = vi.fn()
     const stop = pipeline.subscribe(changed)
-    pipeline.receive(3, { ...host, defaultFocusGateEnabled: false })
-    pipeline.receive(2, host)
+    const host = { ...local.diagnostics, defaultFocusGateEnabled: false }
+    pipeline.receive(3, { ...local, diagnostics: host })
+    pipeline.receive(2, local)
     expect(changed).toHaveBeenCalledOnce()
-    pipeline.receive(4, null)
-    pipeline.setConnection('offline')
-    expect(pipeline.get().host).toEqual({ ...host, defaultFocusGateEnabled: false, native: null })
+    pipeline.receive(4, failed)
+    expect(pipeline.get()).toMatchObject({
+      host: { ...host, native: null },
+      connection: 'unconfirmed',
+    })
+    pipeline.receive(5, stale)
+    expect(pipeline.get().connection).toBe('unconfirmed')
+    pipeline.receive(6, { ...local, diagnostics: host })
+    expect(pipeline.get()).toMatchObject({ host, connection: 'online' })
     stop()
   })
 
-  it('does not let a pre-disconnect reply certify native on a new connection', () => {
+  it('waits for confirmation after regaining eligibility, but not on ordinary beats', () => {
     const pipeline = createPagePipeline()
-    const host = { access: 'local', native: 'ready' } as const
-    pipeline.setConnection('online')
-    pipeline.receive(3, host)
-    pipeline.setConnection('offline', 5)
-    pipeline.receive(5, host)
-    pipeline.setConnection('online')
-    expect(pipeline.get().host).toEqual({ access: 'local', native: null })
-    pipeline.receive(6, host)
-    expect(pipeline.get().host).toEqual(host)
+    pipeline.hello(0)
+    pipeline.sent({ seq: 1, browserEnabled: false, permission: 'granted' })
+    pipeline.receive(1, remote)
+    pipeline.sent({ seq: 2, browserEnabled: false, permission: 'granted' })
+    expect(pipeline.get().connection).toBe('online')
+    pipeline.sent({ seq: 3, permission: 'granted' })
+    expect(pipeline.get().connection).toBe('checking')
+    expect(pipeline.receive(2, { ...remote, reconnect: true })).toBe(false)
+    expect(pipeline.get().connection).toBe('checking')
+    pipeline.receive(3, failed)
+    expect(pipeline.get().connection).toBe('unconfirmed')
+    pipeline.sent({ seq: 4, permission: 'granted' })
+    pipeline.receive(4, remote)
+    expect(pipeline.get().connection).toBe('online')
+    pipeline.sent({ seq: 5, permission: 'granted' })
+    expect(pipeline.get().connection).toBe('online')
+  })
+
+  it('rejects reconnect hints and diagnostics from before a disconnect or new hello', () => {
+    const pipeline = createPagePipeline()
+    pipeline.hello(1)
+    pipeline.receive(2, local)
+    pipeline.close(4)
+    expect(pipeline.receive(4, { ...local, reconnect: true })).toBe(false)
+    expect(pipeline.receive(5, { ...stale, reconnect: true })).toBe(true)
+    pipeline.hello(6)
+    expect(pipeline.receive(5, { ...stale, reconnect: true })).toBe(false)
+    expect(pipeline.receive(6, { ...local, reconnect: true })).toBe(false)
+    expect(pipeline.get()).toMatchObject({ connection: 'checking', host: { native: null } })
+    expect(pipeline.receive(7, { ...local, reconnect: true })).toBe(true)
+    expect(pipeline.get().connection).toBe('unconfirmed')
+    pipeline.receive(8, local)
+    expect(pipeline.get()).toMatchObject({ connection: 'online', host: local.diagnostics })
+  })
+
+  it('does not need a stream or a new protocol to observe independent host facts', () => {
+    const pipeline = createPagePipeline()
+    pipeline.close(1)
+    pipeline.receive(2, local)
+    expect(pipeline.get()).toMatchObject({ host: local.diagnostics, connection: 'offline' })
+    pipeline.hello(2)
+    pipeline.receive(3, { status: 'accepted', reconnect: false })
+    expect(pipeline.get()).toMatchObject({
+      host: { ...local.diagnostics, native: null },
+      connection: 'online',
+    })
   })
 
   it('never shares a remote status with another instance', () => {
-    const local = createPagePipeline()
-    const remote = createPagePipeline()
-    local.receive(1, { access: 'local', native: 'blocked' })
-    remote.receive(4, { access: 'remote', native: 'blocked' })
-    remote.setConnection('offline')
-    expect(local.get()).toEqual({
-      host: { access: 'local', native: 'blocked' },
+    const localPage = createPagePipeline()
+    const remotePage = createPagePipeline()
+    localPage.receive(1, local)
+    remotePage.hello(0)
+    remotePage.receive(1, remote)
+    remotePage.close(2)
+    expect(localPage.get()).toEqual({
+      host: local.diagnostics,
       connection: 'checking',
       browserReady: true,
     })

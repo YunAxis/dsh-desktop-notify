@@ -17,7 +17,7 @@ export const DESKTOP_OPEN_URL = 'dsh://open'
 
 /** Fallback for hosts that do not publish their profile runtime. */
 export function currentRuntime(registry: PageRegistry): Runtime {
-  return registry.nativeDesktopPages().some((page) => page.streams > 0) ? 'desktop' : 'web'
+  return registry.hasAttachedDesktopPage() ? 'desktop' : 'web'
 }
 
 /**

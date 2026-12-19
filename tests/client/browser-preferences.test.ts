@@ -22,7 +22,7 @@ function makeTab(values = new Map<string, string>()) {
       Object.assign(new Event('storage'), { key, storageArea, newValue: 'true' }),
     )
   }
-  return { window: window as unknown as PreferenceWindow, notify }
+  return { window: window as unknown as PreferenceWindow & EventTarget, notify }
 }
 
 describe('browser notification choices', () => {
@@ -110,6 +110,26 @@ describe('browser notification choices', () => {
     tab.notify(BROWSER_KEY)
     expect(listener).toHaveBeenCalledOnce()
     expect(prefs.get().browserEnabled).toBe(true)
+  })
+
+  it('reconciles committed choices on cached page restore without discarding a page-only choice', () => {
+    const values = new Map<string, string>()
+    const tab = makeTab(values)
+    const prefs = createBrowserPreferences(tab.window)
+    const write = vi.spyOn(tab.window.localStorage, 'setItem').mockImplementationOnce(() => {
+      throw new Error('not writable')
+    })
+    expect(prefs.set('focusGateEnabled', false)).toBe('page-only')
+    values.set(BROWSER_KEY, 'false')
+    values.set(FOCUS_KEY, 'true')
+    tab.window.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: true }))
+    expect(prefs.get()).toEqual({ browserEnabled: false, focusGateEnabled: false })
+    expect(prefs.getPageOnly().focusGateEnabled).toBe(true)
+    tab.notify(FOCUS_KEY)
+    expect(prefs.get().focusGateEnabled).toBe(true)
+    expect(prefs.getPageOnly().focusGateEnabled).toBe(false)
+    write.mockRestore()
+    prefs.dispose()
   })
 
   it('keeps an in-memory choice without claiming it was saved when storage is denied', () => {

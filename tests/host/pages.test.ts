@@ -271,6 +271,90 @@ describe('PageRegistry', () => {
     expect(registry.get(pageA)?.attentionMs).toBe(times.now())
   })
 
+  it('separates current delivery and attention from a previous stream', () => {
+    const times = clock()
+    const registry = new PageRegistry({ now: times.now })
+    // A report before the first connection remains useful on first attach.
+    registry.report(pageA, report(1, { focused: true, visibility: 'visible' }), true)
+    registry.attach(pageA, true)
+    expect(registry.bestPage()?.pageId).toBe(pageA)
+    registry.detach(pageA)
+    registry.report(pageA, report(2, { focused: true, visibility: 'visible' }), true)
+    registry.attach(pageA, true)
+    expect(registry.bestPage()).toBeUndefined()
+    expect(registry.get(pageA)).toMatchObject({
+      focused: false,
+      browserReady: false,
+      attentionMs: null,
+    })
+    expect(registry.report(pageA, report(1), true).accepted).toBe(false)
+    expect(registry.bestPage()).toBeUndefined()
+    registry.report(pageA, report(3, { focused: true, visibility: 'visible', beat: true }), true)
+    expect(registry.bestPage()?.pageId).toBe(pageA)
+    expect(registry.get(pageA)?.attentionMs).toBeNull()
+  })
+
+  it('does not re-admit in-flight reports from before a replacement stream', () => {
+    const registry = new PageRegistry({ now: clock().now })
+    registry.attach(pageA, true, 0)
+    registry.report(pageA, report(1, { focused: true, visibility: 'visible' }), true)
+    expect(registry.bestPage()?.pageId).toBe(pageA)
+    registry.attach(pageA, true, 3)
+    // The replacement is attached before the old socket closes.
+    registry.detach(pageA)
+    expect(registry.get(pageA)).toMatchObject({ streams: 1, focused: false, attentionMs: null })
+    expect(registry.report(pageA, report(3), true)).toEqual({ accepted: false, reason: 'stale' })
+    expect(registry.bestPage()).toBeUndefined()
+    expect(registry.report(pageA, report(4, { beat: true }), true).accepted).toBe(true)
+    expect(registry.bestPage()?.pageId).toBe(pageA)
+  })
+
+  it('never carries earlier attention into a new receiver group', () => {
+    const times = clock()
+    const registry = new PageRegistry({ now: times.now })
+    const receiver = (byte: string) => `r_${byte.repeat(16)}`
+    registry.attach(pageA, true)
+    registry.report(pageA, report(1, { receiverId: receiver('11') }), true)
+    expect(registry.get(pageA)?.attentionMs).toBe(BASE)
+    times.advance(1)
+    registry.report(pageA, report(2, { receiverId: receiver('22'), beat: true }), true)
+    expect(registry.get(pageA)).toMatchObject({ receiverId: receiver('22'), attentionMs: null })
+    registry.report(pageA, report(3, { receiverId: receiver('22') }), true)
+    expect(registry.get(pageA)?.attentionMs).toBe(times.now())
+    registry.attach(pageA, false)
+    expect(registry.get(pageA)).toMatchObject({
+      access: 'remote',
+      attentionMs: null,
+      browserReady: false,
+    })
+  })
+
+  it('reuses immutable delivery facts but not delivery age or stale defaults', () => {
+    const times = clock()
+    let enabled = true
+    const registry = new PageRegistry({ now: times.now, getDefaultFocusGateEnabled: () => enabled })
+    registry.attach(pageA, true)
+    registry.report(pageA, report(1), true)
+    const first = registry.deliveryPages()
+    expect(registry.deliveryPages()).toBe(first)
+    expect(Object.isFrozen(first)).toBe(true)
+    expect(Object.isFrozen(first[0])).toBe(true)
+    times.advance(11 * 60 * 1000)
+    expect(registry.deliveryPages()).toBe(first)
+    expect(registry.bestPage()).toBeUndefined()
+    enabled = false
+    const revised = registry.deliveryPages()
+    expect(revised).not.toBe(first)
+    expect(revised[0]?.focusGateEnabled).toBe(false)
+    registry.report(pageA, report(2), true)
+    expect(registry.bestPage()?.pageId).toBe(pageA)
+    registry.detach(pageA)
+    expect(registry.deliveryPages()[0]?.streams).toBe(0)
+    times.advance(11 * 60 * 1000)
+    expect(registry.prune()).toBe(1)
+    expect(registry.deliveryPages()).toEqual([])
+  })
+
   it('remembers whether a page ever held a stream', () => {
     const times = clock()
     const registry = new PageRegistry({ now: times.now })
