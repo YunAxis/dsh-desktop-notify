@@ -104,7 +104,13 @@ export function createPageReportHandler(deps: PageReportDeps): WebRouteLike['han
       ...reconnect,
       ...(access === undefined
         ? {}
-        : { diagnostics: { access, native: deps.nativeState(access) } }),
+        : {
+            diagnostics: {
+              access,
+              native: deps.nativeState(access),
+              defaultFocusGateEnabled: deps.registry.defaultFocusGateEnabled,
+            },
+          }),
     }
     sendJson(res, 200, response)
     if (page !== undefined && page.streams > 0) deps.onAttachedReport?.()

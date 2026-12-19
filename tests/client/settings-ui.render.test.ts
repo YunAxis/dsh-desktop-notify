@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type {
   BrowserPreferences,
   BrowserPreferencesStore,
+  PageOnlyPreferences,
 } from '../../src/client/browser-preferences.ts'
 import type {
   ClientContext,
@@ -204,13 +205,13 @@ function rowLabels(tree: unknown): string[] {
 }
 
 function browserPreferencesFixture() {
-  let value: BrowserPreferences = { browserEnabled: true, focusGateEnabled: true }
-  let pageOnly: BrowserPreferences = { browserEnabled: false, focusGateEnabled: false }
+  let value: BrowserPreferences = { browserEnabled: true, focusGateEnabled: undefined }
+  let pageOnly: PageOnlyPreferences = { browserEnabled: false, focusGateEnabled: false }
   let result: ReturnType<BrowserPreferencesStore['set']> = 'saved'
   const listeners = new Set<(next: BrowserPreferences) => void>()
   const update = (
     next: BrowserPreferences,
-    unsaved: BrowserPreferences = { browserEnabled: false, focusGateEnabled: false },
+    unsaved: PageOnlyPreferences = { browserEnabled: false, focusGateEnabled: false },
   ): void => {
     value = next
     pageOnly = unsaved
@@ -221,6 +222,13 @@ function browserPreferencesFixture() {
     getPageOnly: () => pageOnly,
     set: vi.fn<BrowserPreferencesStore['set']>((field, next) => {
       update({ ...value, [field]: next }, { ...pageOnly, [field]: result === 'page-only' })
+      return result
+    }),
+    resetFocusGate: vi.fn<BrowserPreferencesStore['resetFocusGate']>(() => {
+      update(
+        { ...value, focusGateEnabled: undefined },
+        { ...pageOnly, focusGateEnabled: result === 'page-only' },
+      )
       return result
     }),
     subscribe(listener) {
@@ -375,10 +383,22 @@ describe('settings form rendering', () => {
     expect(
       collect(tree, (element) => /ddn-(?:row__|card__)?hint/.test(String(element.props.className))),
     ).toEqual([])
-    expect(switchFields(host)).toEqual(['browser', 'native', 'debug', 'api', 'activeIntegrations'])
-    expect(rowLabels(browser)).toEqual(['通知权限追踪', '当前浏览器通知开关'])
-    expect(switchFields(browser)).toEqual(['browserEnabled'])
-    expect(switchFields(kinds).slice(0, 2)).toEqual(['focusGateEnabled', 'types.startup.enabled'])
+    expect(switchFields(host)).toEqual([
+      'browser',
+      'native',
+      'defaultFocusGateEnabled',
+      'debug',
+      'api',
+      'activeIntegrations',
+    ])
+    expect(rowLabels(browser)).toEqual([
+      '通知权限追踪',
+      '当前浏览器通知开关',
+      '当前浏览器总聚焦门控开关',
+    ])
+    expect(switchFields(browser)).toEqual(['browserEnabled', 'focusGateEnabled'])
+    expect(switchFields(kinds)[0]).toBe('types.startup.enabled')
+    expect(switchFields(kinds)).not.toContain('focusGateEnabled')
   })
 
   it('does not label a local page as remote when another page blocks native fallback', () => {
@@ -818,6 +838,90 @@ describe('settings form rendering', () => {
     })
     expect(statusTexts(unavailable.tree)).toContain('宿主通知配置尚未确认')
     expect(switchFields(unavailable.tree)).toEqual(['browserEnabled', 'focusGateEnabled'])
+  })
+
+  it('inherits only committed host defaults, overrides them locally and restores inheritance', async () => {
+    const test = setupPermissionSettings({
+      isSecureContext: true,
+      permission: 'granted',
+      snapshot: {
+        status: 'ready',
+        revision: 1,
+        writable: true,
+        value: { defaultFocusGateEnabled: false },
+      },
+    })
+    const field = (name: string) => setting(test.rerender(), name)?.props
+    const press = (action: unknown) => {
+      expect(action).toBeTypeOf('function')
+      if (typeof action === 'function') action()
+    }
+    const restore = () =>
+      collect(
+        test.rerender(),
+        (element) => element.type === 'button' && childText(element) === '恢复宿主默认',
+      )[0]
+    expect(field('defaultFocusGateEnabled')?.['aria-checked']).toBe('false')
+    expect(field('focusGateEnabled')?.['aria-checked']).toBe('false')
+    expect(buttonLabels(test.rerender())).toContain('跟随宿主')
+    press(field('focusGateEnabled')?.onClick)
+    expect(field('focusGateEnabled')?.['aria-checked']).toBe('true')
+    expect(test.preferences.store.set).toHaveBeenCalledExactlyOnceWith('focusGateEnabled', true)
+    expect(test.set).not.toHaveBeenCalled()
+    press(field('defaultFocusGateEnabled')?.onClick)
+    expect(test.set).toHaveBeenCalledExactlyOnceWith('defaultFocusGateEnabled', true)
+    expect(field('defaultFocusGateEnabled')?.['aria-checked']).toBe('true')
+    expect(field('focusGateEnabled')?.['aria-checked']).toBe('true')
+    press(restore()?.props.onClick)
+    expect(test.preferences.store.resetFocusGate).toHaveBeenCalledOnce()
+    expect(field('focusGateEnabled')?.['aria-checked']).toBe('false')
+    await Promise.resolve()
+    test.update({
+      status: 'ready',
+      revision: 2,
+      writable: true,
+      value: { defaultFocusGateEnabled: true },
+    })
+    expect(field('focusGateEnabled')?.['aria-checked']).toBe('true')
+    expect(buttonLabels(test.rerender())).toContain('跟随宿主')
+    expect(test.preferences.store.set).toHaveBeenCalledOnce()
+  })
+
+  it('uses the report default without a form and lets a failed reset be retried', () => {
+    const test = setupPermissionSettings({
+      isSecureContext: true,
+      permission: 'granted',
+      snapshot: { status: 'unavailable', writable: false },
+    })
+    const focus = () => setting(test.rerender(), 'focusGateEnabled')?.props
+    const restore = () =>
+      collect(
+        test.rerender(),
+        (element) => element.type === 'button' && childText(element) === '恢复宿主默认',
+      )[0]
+    const press = (action: unknown) => {
+      expect(action).toBeTypeOf('function')
+      if (typeof action === 'function') action()
+    }
+    test.pipeline.receive(1, { access: 'local', native: 'ready', defaultFocusGateEnabled: false })
+    expect(focus()).toMatchObject({ 'aria-checked': 'false', disabled: false })
+    test.pipeline.receive(2, null)
+    expect(focus()?.['aria-checked']).toBe('false')
+    press(focus()?.onClick)
+    expect(focus()?.['aria-checked']).toBe('true')
+    test.preferences.setSaveResult('page-only')
+    press(restore()?.props.onClick)
+    expect(focus()?.['aria-checked']).toBe('false')
+    expect(
+      collect(test.rerender(), (element) => element.props.className === 'ddn-warning').map(
+        childText,
+      ),
+    ).toEqual(['未保存，仅本页生效'])
+    test.preferences.setSaveResult('saved')
+    press(restore()?.props.onClick)
+    expect(buttonLabels(test.rerender())).toContain('跟随宿主')
+    expect(restore()).toBeUndefined()
+    expect(test.set).not.toHaveBeenCalled()
   })
 
   it('shows page-only save warnings near failed switches without changing host configuration', () => {

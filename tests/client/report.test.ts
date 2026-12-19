@@ -44,12 +44,17 @@ describe('postPageReport', () => {
       response({
         accepted: true,
         stream: 'reconnect',
-        diagnostics: { access: 'local', native: 'blocked', ignored: 'extra' },
+        diagnostics: {
+          access: 'local',
+          native: 'blocked',
+          defaultFocusGateEnabled: false,
+          ignored: 'extra',
+        },
       }),
     )
     expect(await postPageReport(report, { fetchImpl })).toEqual({
       reconnect: true,
-      diagnostics: { access: 'local', native: 'blocked' },
+      diagnostics: { access: 'local', native: 'blocked', defaultFocusGateEnabled: false },
     })
   })
 
@@ -61,6 +66,18 @@ describe('postPageReport', () => {
   ])('does not use refused or unrecognized diagnostics', async (body) => {
     expect(await postPageReport(report, { fetchImpl: async () => response(body) })).toEqual({
       reconnect: false,
+    })
+  })
+
+  it('ignores unrecognized focus defaults without losing valid pipeline diagnostics', async () => {
+    const fetchImpl = async () =>
+      response({
+        accepted: true,
+        diagnostics: { access: 'local', native: 'ready', defaultFocusGateEnabled: 'false' },
+      })
+    expect(await postPageReport(report, { fetchImpl })).toEqual({
+      reconnect: false,
+      diagnostics: { access: 'local', native: 'ready' },
     })
   })
 

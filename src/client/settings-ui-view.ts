@@ -15,7 +15,7 @@ import {
   type NotificationKind,
   type SilenceMode,
 } from '../shared/kinds.ts'
-import type { BrowserPreferences } from './browser-preferences.ts'
+import type { BrowserPreferences, PageOnlyPreferences } from './browser-preferences.ts'
 import type { LocalizedText } from './dsh-ctx.ts'
 import type { PagePipelineSnapshot } from './page-pipeline.ts'
 import type { PermissionState } from './permission-state.ts'
@@ -41,7 +41,8 @@ export interface SettingsRenderInput {
   readonly permission: PermissionState
   readonly permissionBusy: boolean
   readonly browserPreferences: BrowserPreferences
-  readonly pageOnly: Readonly<Record<keyof BrowserPreferences, boolean>>
+  readonly pageOnly: PageOnlyPreferences
+  readonly defaultFocusGateEnabled: boolean
   readonly host: SettingsViewState | null
   readonly hostSwitches: PipelineIndicatorInput['switches']
   readonly pipeline: PagePipelineSnapshot
@@ -55,6 +56,7 @@ export interface SettingsRenderInput {
   readonly firefoxStatus: { readonly label: string; readonly tone: 'ok' | 'warn' | 'error' }
   readonly onRequestPermission: () => void
   readonly onBrowserPreference: (field: keyof BrowserPreferences, next: boolean) => void
+  readonly onResetFocusGate: () => void
   readonly onSwitch: (field: string, next: boolean) => void
   readonly onKind: (kind: NotificationKind, patch: Partial<Omit<KindSetting, 'kind'>>) => void
   readonly onToggleFirefox: () => void
@@ -204,26 +206,55 @@ function renderIndicator(input: SettingsRenderInput): unknown {
   )
 }
 
+function renderRestoreDefault(input: SettingsRenderInput): unknown {
+  const { react, resolveText } = input
+  const canRestore =
+    input.browserPreferences.focusGateEnabled !== undefined || input.pageOnly.focusGateEnabled
+  return react.createElement(
+    'button',
+    {
+      type: 'button',
+      className: 'ddn-btn ddn-btn--sm ddn-follow-host',
+      'aria-disabled': canRestore ? undefined : true,
+      tabIndex: canRestore ? undefined : -1,
+      onClick: () => {
+        if (canRestore) input.onResetFocusGate()
+      },
+    },
+    resolveText(canRestore ? SETTINGS_COPY.restoreHostDefault : SETTINGS_COPY.followHost),
+  )
+}
+
 function renderBrowserPreference(
   input: SettingsRenderInput,
   field: keyof BrowserPreferences,
 ): unknown {
   const { react, resolveText } = input
+  const unsaved = input.pageOnly[field]
+  const focusGate = field === 'focusGateEnabled'
   return renderSwitchRow({
     react,
     field,
     label: resolveText(SETTINGS_COPY[field]),
-    checked: input.browserPreferences[field],
+    checked: input.browserPreferences[field] ?? input.defaultFocusGateEnabled,
     writable: true,
     disabled: false,
     busy: null,
-    right: input.pageOnly[field]
-      ? react.createElement(
-          'span',
-          { className: 'ddn-warning', role: 'alert' },
-          resolveText(SETTINGS_COPY.pageOnly),
-        )
-      : null,
+    right:
+      focusGate || unsaved
+        ? react.createElement(
+            'div',
+            { className: 'ddn-pref-actions' },
+            unsaved
+              ? react.createElement(
+                  'span',
+                  { className: 'ddn-warning', role: 'alert' },
+                  resolveText(SETTINGS_COPY.pageOnly),
+                )
+              : null,
+            focusGate ? renderRestoreDefault(input) : null,
+          )
+        : null,
     onChange: (next) => input.onBrowserPreference(field, next),
   })
 }
@@ -238,6 +269,7 @@ function renderBrowserCard(input: SettingsRenderInput): unknown {
     renderFirefoxRow(input),
     renderError(react, input.firefoxError),
     renderBrowserPreference(input, 'browserEnabled'),
+    renderBrowserPreference(input, 'focusGateEnabled'),
   )
 }
 
@@ -250,6 +282,11 @@ function renderHostCard(input: SettingsRenderInput): unknown {
           [
             ['browser', resolveText(SETTINGS_COPY.hostBrowser), host.browserOn],
             ['native', resolveText(SETTINGS_COPY.hostNative), host.nativeOn],
+            [
+              'defaultFocusGateEnabled',
+              resolveText(SETTINGS_COPY.defaultFocusGateEnabled),
+              host.defaultFocusGateOn,
+            ],
             ['debug', resolveText(SETTINGS_COPY.debug), host.debugOn],
             ['api', resolveText(SETTINGS_COPY.api), host.apiOn],
             [
@@ -333,7 +370,6 @@ function renderKindCard(input: SettingsRenderInput): unknown {
     'section',
     { className: 'ddn-card' },
     renderCardHead(react, resolveText(SETTINGS_COPY.kindTitle)),
-    renderBrowserPreference(input, 'focusGateEnabled'),
     renderError(react, input.kindError),
     host === null
       ? null

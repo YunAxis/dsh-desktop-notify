@@ -479,7 +479,7 @@ describe('page reports and acknowledgements', () => {
     expect(await first.json()).toEqual({
       accepted: true,
       stream: 'reconnect',
-      diagnostics: { access: 'local', native: 'unchecked' },
+      diagnostics: { access: 'local', native: 'unchecked', defaultFocusGateEnabled: true },
     })
     expect(w.registry.size).toBe(1)
 
@@ -503,7 +503,7 @@ describe('page reports and acknowledgements', () => {
     })
     expect(await response.json()).toEqual({
       accepted: true,
-      diagnostics: { access: 'local', native: 'unchecked' },
+      diagnostics: { access: 'local', native: 'unchecked', defaultFocusGateEnabled: true },
     })
   })
 
@@ -525,7 +525,11 @@ describe('page reports and acknowledgements', () => {
       const access = forwarded ? 'remote' : 'local'
       expect(await response.json()).toEqual({
         accepted: true,
-        diagnostics: { access, native: forwarded ? 'blocked' : 'unchecked' },
+        diagnostics: {
+          access,
+          native: forwarded ? 'blocked' : 'unchecked',
+          defaultFocusGateEnabled: true,
+        },
       })
       expect(w.registry.deliveryPages().find((page) => page.pageId === pageId)).toMatchObject({
         access,
@@ -550,7 +554,7 @@ describe('page reports and acknowledgements', () => {
       expect(response.status).toBe(200)
       expect(await response.json()).toEqual({
         accepted: true,
-        diagnostics: { access: 'remote', native: 'blocked' },
+        diagnostics: { access: 'remote', native: 'blocked', defaultFocusGateEnabled: true },
       })
     } finally {
       await stream.body?.cancel()
@@ -566,7 +570,7 @@ describe('page reports and acknowledgements', () => {
     })
     expect(await response.json()).toEqual({
       accepted: true,
-      diagnostics: { access: 'local', native: 'unchecked' },
+      diagnostics: { access: 'local', native: 'unchecked', defaultFocusGateEnabled: true },
     })
   })
 

@@ -12,6 +12,9 @@ function makeTab(values = new Map<string, string>()) {
   const storage = {
     getItem: (key: string) => values.get(key) ?? null,
     setItem: (key: string, value: string) => values.set(key, value),
+    removeItem: (key: string) => {
+      values.delete(key)
+    },
   }
   const window = Object.assign(new EventTarget(), { localStorage: storage })
   const notify = (key: string | null, storageArea: unknown = storage) => {
@@ -31,24 +34,60 @@ describe('browser notification choices', () => {
     const independent = createBrowserPreferences(makeTab().window)
     const listener = vi.fn()
     const off = first.subscribe(listener)
-    expect(first.get()).toEqual({ browserEnabled: true, focusGateEnabled: true })
+    expect(first.get()).toEqual({ browserEnabled: true, focusGateEnabled: undefined })
     expect(first.set('browserEnabled', false)).toBe('saved')
     expect(listener).toHaveBeenCalledExactlyOnceWith({
       browserEnabled: false,
-      focusGateEnabled: true,
+      focusGateEnabled: undefined,
     })
     expect(sibling.set('focusGateEnabled', false)).toBe('saved')
     siblingTab.notify(BROWSER_KEY, {})
     expect(sibling.get()).toEqual({ browserEnabled: true, focusGateEnabled: false })
     siblingTab.notify(BROWSER_KEY)
     expect(sibling.get()).toEqual({ browserEnabled: false, focusGateEnabled: false })
-    expect(independent.get()).toEqual({ browserEnabled: true, focusGateEnabled: true })
+    expect(independent.get()).toEqual({ browserEnabled: true, focusGateEnabled: undefined })
     const reloaded = createBrowserPreferences(makeTab(values).window)
     expect(reloaded.get()).toEqual(sibling.get())
     off()
     first.set('browserEnabled', true)
     expect(listener).toHaveBeenCalledOnce()
     for (const prefs of [first, sibling, independent, reloaded]) prefs.dispose()
+  })
+
+  it('preserves an existing explicit on choice and clears only the focus field on reset', () => {
+    const values = new Map([
+      [BROWSER_KEY, 'false'],
+      [FOCUS_KEY, 'true'],
+    ])
+    const first = createBrowserPreferences(makeTab(values).window)
+    const otherTab = makeTab(values)
+    const second = createBrowserPreferences(otherTab.window)
+    expect(first.get()).toEqual({ browserEnabled: false, focusGateEnabled: true })
+    expect(first.resetFocusGate()).toBe('saved')
+    expect(values.has(FOCUS_KEY)).toBe(false)
+    expect(first.get()).toEqual({ browserEnabled: false, focusGateEnabled: undefined })
+    otherTab.notify(FOCUS_KEY)
+    expect(second.get()).toEqual(first.get())
+    first.dispose()
+    second.dispose()
+  })
+
+  it('allows a failed reset to apply on this page and be retried', () => {
+    const values = new Map([[FOCUS_KEY, 'false']])
+    const { window } = makeTab(values)
+    const remove = vi.spyOn(window.localStorage, 'removeItem').mockImplementationOnce(() => {
+      throw new Error('failed')
+    })
+    const preferences = createBrowserPreferences(window)
+    expect(preferences.resetFocusGate()).toBe('page-only')
+    expect(preferences.get().focusGateEnabled).toBeUndefined()
+    expect(preferences.getPageOnly().focusGateEnabled).toBe(true)
+    expect(values.get(FOCUS_KEY)).toBe('false')
+    expect(preferences.resetFocusGate()).toBe('saved')
+    expect(preferences.getPageOnly().focusGateEnabled).toBe(false)
+    expect(values.has(FOCUS_KEY)).toBe(false)
+    remove.mockRestore()
+    preferences.dispose()
   })
 
   it('reads committed values, resets on clearing storage, and detaches on disposal', () => {
@@ -64,7 +103,7 @@ describe('browser notification choices', () => {
     tab.notify(null)
     expect(listener).toHaveBeenCalledExactlyOnceWith({
       browserEnabled: true,
-      focusGateEnabled: true,
+      focusGateEnabled: undefined,
     })
     prefs.dispose()
     values.set(BROWSER_KEY, 'false')
@@ -81,7 +120,7 @@ describe('browser notification choices', () => {
     }) as unknown as PreferenceWindow
     const prefs = createBrowserPreferences(disabled)
     expect(prefs.set('browserEnabled', false)).toBe('page-only')
-    expect(prefs.get()).toEqual({ browserEnabled: false, focusGateEnabled: true })
+    expect(prefs.get()).toEqual({ browserEnabled: false, focusGateEnabled: undefined })
     expect(prefs.getPageOnly()).toEqual({ browserEnabled: true, focusGateEnabled: false })
     const reset = createBrowserPreferences(disabled)
     expect(reset.get().browserEnabled).toBe(true)

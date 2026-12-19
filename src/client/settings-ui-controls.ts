@@ -116,8 +116,8 @@ export function Row(props: RowProps): unknown {
     React.createElement(
       'div',
       { className: 'ddn-row__control' },
-      props.control ?? null,
       props.right ?? null,
+      props.control ?? null,
     ),
   )
 }

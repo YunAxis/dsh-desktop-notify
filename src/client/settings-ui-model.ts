@@ -43,6 +43,8 @@ export function hostValueOf(field: string, value: Readonly<Record<string, unknow
       return value.browser !== false
     case 'native':
       return value.native !== false
+    case 'defaultFocusGateEnabled':
+      return value.defaultFocusGateEnabled !== false
     case 'debug':
       return value.debug === true
     case 'activeIntegrations':
@@ -105,6 +107,7 @@ export interface SettingsViewState {
   readonly types: readonly KindSetting[]
   readonly browserOn: boolean
   readonly nativeOn: boolean
+  readonly defaultFocusGateOn: boolean
   readonly debugOn: boolean
   readonly apiOn: boolean
   readonly activeIntegrationsOn: boolean
@@ -129,6 +132,7 @@ export function deriveSettingsView(input: SettingsViewInput): SettingsViewState 
     types: (optimistic.types as readonly KindSetting[] | undefined) ?? normalizedTypes(value),
     browserOn: flag('browser'),
     nativeOn: flag('native'),
+    defaultFocusGateOn: flag('defaultFocusGateEnabled'),
     debugOn: flag('debug'),
     apiOn: flag('api'),
     activeIntegrationsOn: flag('activeIntegrations'),

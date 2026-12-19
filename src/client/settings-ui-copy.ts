@@ -17,6 +17,12 @@ export const SETTINGS_COPY = {
   hostTitle: { zh: '宿主配置', en: 'Host settings' },
   hostBrowser: { zh: '浏览器通知管线总开关', en: 'Browser notification pipeline' },
   hostNative: { zh: '原生通知管线总开关', en: 'Native notification pipeline' },
+  defaultFocusGateEnabled: {
+    zh: '聚焦门控默认开启',
+    en: 'Enable focus-based silencing by default',
+  },
+  followHost: { zh: '跟随宿主', en: 'Following host' },
+  restoreHostDefault: { zh: '恢复宿主默认', en: 'Restore host default' },
   debug: { zh: '调试日志', en: 'Debug logging' },
   api: { zh: '对外 API', en: 'External API' },
   browserTitle: { zh: '当前浏览器配置', en: 'Current browser settings' },

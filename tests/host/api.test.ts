@@ -35,6 +35,7 @@ function setup(apiEnabled = true) {
     debug: false,
     api: apiEnabled,
     activeIntegrations: false,
+    defaultFocusGateEnabled: true,
     kindSettings: normalizeKindSettings(undefined),
   }
   const api = createNotifyApi({ config, notifier, now: () => now })
@@ -301,6 +302,7 @@ describe('desktopNotify service', () => {
       native: true,
       debug: false,
       activeIntegrations: true,
+      defaultFocusGateEnabled: true,
       kindSettings: normalizeKindSettings(undefined),
     } satisfies PluginConfig
     const api = createNotifyApi({

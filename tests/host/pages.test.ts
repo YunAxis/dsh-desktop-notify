@@ -168,6 +168,38 @@ describe('PageRegistry', () => {
     })
   })
 
+  it('projects a live host default without overwriting explicit focus gate choices', () => {
+    let enabled = false
+    const registry = new PageRegistry({
+      now: clock().now,
+      getDefaultFocusGateEnabled: () => enabled,
+    })
+    registry.attach(pageA)
+    expect(registry.get(pageA)?.focusGateEnabled).toBe(false)
+    registry.report(pageA, report(1))
+    registry.report(pageB, report(1, { focusGateEnabled: true }))
+    registry.report(pageC, report(1, { focusGateEnabled: false }))
+
+    const expectGates = (a: boolean, b: boolean, c: boolean) => {
+      expect([pageA, pageB, pageC].map((id) => registry.get(id)?.focusGateEnabled)).toEqual([
+        a,
+        b,
+        c,
+      ])
+      expect(registry.snapshot().map((page) => page.focusGateEnabled)).toEqual([a, b, c])
+      expect(registry.deliveryPages().map((page) => page.focusGateEnabled)).toEqual([a, b, c])
+    }
+    expectGates(false, true, false)
+    enabled = true
+    expectGates(true, true, false)
+    expect(registry.report(pageC, report(1)).accepted).toBe(false)
+    expectGates(true, true, false)
+    registry.report(pageC, report(2))
+    expectGates(true, true, true)
+    enabled = false
+    expectGates(false, true, false)
+  })
+
   it('recognizes a Desktop renderer only with local transport', () => {
     const times = clock()
     const registry = new PageRegistry({ now: times.now })

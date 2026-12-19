@@ -89,6 +89,9 @@ function useBrowserPreferences(React: ReactLike, store: BrowserPreferencesStore,
     set(field: keyof BrowserPreferences, next: boolean): void {
       store.set(field, next)
     },
+    resetFocusGate(): void {
+      store.resetFocusGate()
+    },
   }
 }
 
@@ -135,19 +138,29 @@ export function createSettingsPage(
             incoming: form.incoming,
             optimistic: writer.optimistic,
           })
+    // An optimistic host switch is not yet the default that delivery uses.
+    const committed =
+      form.incoming?.status === 'unavailable' || form.snapshot === null
+        ? null
+        : (form.snapshot.value ?? {})
+    const defaultFocusGateEnabled =
+      committed === null
+        ? (pipelineSnapshot.host?.defaultFocusGateEnabled ?? true)
+        : hostValueOf('defaultFocusGateEnabled', committed) === true
     return renderSettingsView({
       react: React,
       permission: permission.state,
       permissionBusy: permission.busy,
       browserPreferences: preferences.value,
       pageOnly: preferences.pageOnly,
+      defaultFocusGateEnabled,
       host,
       hostSwitches:
-        form.snapshot === null || form.incoming?.status === 'unavailable'
+        committed === null
           ? null
           : {
-              browserOn: hostValueOf('browser', form.snapshot.value ?? {}) === true,
-              nativeOn: hostValueOf('native', form.snapshot.value ?? {}) === true,
+              browserOn: hostValueOf('browser', committed) === true,
+              nativeOn: hostValueOf('native', committed) === true,
             },
       pipeline: pipelineSnapshot,
       resolveText: (text) => locale?.resolveText?.(text) ?? text.zh,
@@ -160,6 +173,7 @@ export function createSettingsPage(
       firefoxStatus: firefoxStatus(firefox.firefox),
       onRequestPermission: permission.request,
       onBrowserPreference: preferences.set,
+      onResetFocusGate: preferences.resetFocusGate,
       onSwitch: writer.setSwitch,
       onKind: writer.setKind,
       onToggleFirefox: firefox.toggle,

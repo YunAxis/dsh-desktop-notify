@@ -109,6 +109,8 @@ function harness(
   }
 }
 
+const REPORT_PAGE_ID = 'p_0123456789abcdef'
+
 async function reportPage(
   test: Harness,
   report: Partial<PageReport> = {},
@@ -128,7 +130,7 @@ async function reportPage(
         ...headers,
       },
       body: JSON.stringify({
-        pageId: 'p_0123456789abcdef',
+        pageId: REPORT_PAGE_ID,
         seq: 1,
         focused: true,
         visibility: 'visible',
@@ -309,6 +311,68 @@ describe('plugin load', () => {
 })
 
 describe('composition', () => {
+  it('uses the live focus gate default for report acknowledgements and focused delivery', async () => {
+    const { probe, show } = mockNativeBackend()
+    const test = harness(await home())
+    let enabled = true
+    const composition = await compose(
+      test.ctx,
+      parseConfig({ defaultFocusGateEnabled: { get: () => enabled } }),
+    )
+    try {
+      const events = test.routes.find(({ path }) => path === '/dnotify/events')
+      if (events === undefined) throw new Error('events route not registered')
+      const stream = new FakeResponse()
+      await events.handler(
+        fakeRequest({
+          url: `${events.path}?pageId=${REPORT_PAGE_ID}`,
+          headers: { host: 'localhost', 'x-ddn-client': '1' },
+        }),
+        stream.asResponse(),
+        { id: 'owner-peer', principal: { kind: 'owner' } },
+      )
+      expect(stream.statusCode).toBe(200)
+      expect(stream.body).toContain('event: hello')
+
+      const ack = (defaultFocusGateEnabled: boolean) => ({
+        accepted: true,
+        diagnostics: { access: 'local', native: 'unchecked', defaultFocusGateEnabled },
+      })
+      const deliver = () =>
+        composition.notifier.notify({
+          kind: 'turn-end',
+          target: { kind: 'session', sessionId: 'session-a' },
+          title: 'Fake notification',
+          body: '',
+        })
+      const silenced = { lane: 'silent', delivered: false, reason: 'watching-session' }
+      const delivered = { lane: 'browser', delivered: true }
+
+      expect(await reportPage(test)).toEqual(ack(true))
+      expect(await deliver()).toEqual(silenced)
+      enabled = false
+      expect(await deliver()).toEqual(delivered)
+      expect(await reportPage(test)).toEqual({ accepted: false, reason: 'stale' })
+
+      expect(await reportPage(test, { seq: 2, focusGateEnabled: true })).toEqual(ack(false))
+      expect(await deliver()).toEqual(silenced)
+      expect(await reportPage(test, { seq: 3, focusGateEnabled: false })).toEqual(ack(false))
+      enabled = true
+      expect(await deliver()).toEqual(delivered)
+
+      expect(await reportPage(test, { seq: 4 })).toEqual(ack(true))
+      expect(await deliver()).toEqual(silenced)
+      enabled = false
+      expect(await deliver()).toEqual(delivered)
+      expect(stream.body.match(/^event: deliver$/gm)).toHaveLength(3)
+      expect(probe).not.toHaveBeenCalled()
+      expect(show).not.toHaveBeenCalled()
+    } finally {
+      await composition.dispose()
+      test.disposeAll()
+    }
+  })
+
   it.each([
     { guard: 'advertised entry', advertised: 'https://dsh.example.test/' },
     { guard: 'listener', advertised: 'http://localhost', bind: 'http://0.0.0.0:1' },
@@ -339,7 +403,7 @@ describe('composition', () => {
         })
         expect(await reportPage(test)).toEqual({
           accepted: true,
-          diagnostics: { access: 'local', native: 'blocked' },
+          diagnostics: { access: 'local', native: 'blocked', defaultFocusGateEnabled: true },
         })
         expect(composition.registry.remoteObserved).toBe(false)
         expect(probe).not.toHaveBeenCalled()
@@ -357,18 +421,18 @@ describe('composition', () => {
     try {
       expect(await reportPage(test, { runtime: 'desktop' })).toEqual({
         accepted: true,
-        diagnostics: { access: 'local', native: 'unchecked' },
+        diagnostics: { access: 'local', native: 'unchecked', defaultFocusGateEnabled: true },
       })
       // A stale forwarded report is observed without changing the registered access of the page.
       const forwarded = { 'x-forwarded-for': '192.0.2.9' }
       expect(await reportPage(test, {}, forwarded)).toEqual({ accepted: false, reason: 'stale' })
       expect(await reportPage(test, { seq: 2, runtime: 'desktop' })).toEqual({
         accepted: true,
-        diagnostics: { access: 'local', native: 'blocked' },
+        diagnostics: { access: 'local', native: 'blocked', defaultFocusGateEnabled: true },
       })
       expect(await reportPage(test, { pageId: 'p_fedcba9876543210' }, forwarded)).toEqual({
         accepted: true,
-        diagnostics: { access: 'remote', native: 'blocked' },
+        diagnostics: { access: 'remote', native: 'blocked', defaultFocusGateEnabled: true },
       })
       expect(probe).not.toHaveBeenCalled()
     } finally {
@@ -383,7 +447,7 @@ describe('composition', () => {
     try {
       expect(await reportPage(test)).toEqual({
         accepted: true,
-        diagnostics: { access: 'local', native: 'unavailable' },
+        diagnostics: { access: 'local', native: 'unavailable', defaultFocusGateEnabled: true },
       })
     } finally {
       await composition.dispose()
@@ -405,7 +469,7 @@ describe('composition', () => {
       try {
         expect(await reportPage(test)).toEqual({
           accepted: true,
-          diagnostics: { access: 'local', native: 'unchecked' },
+          diagnostics: { access: 'local', native: 'unchecked', defaultFocusGateEnabled: true },
         })
         expect(probe).not.toHaveBeenCalled()
         const delivery = composition.notifier.notify({
@@ -416,7 +480,7 @@ describe('composition', () => {
         })
         expect(await reportPage(test, { seq: 2 })).toEqual({
           accepted: true,
-          diagnostics: { access: 'local', native: 'unchecked' },
+          diagnostics: { access: 'local', native: 'unchecked', defaultFocusGateEnabled: true },
         })
         expect(probe).toHaveBeenCalledTimes(1)
         expect(show).not.toHaveBeenCalled()
@@ -424,7 +488,7 @@ describe('composition', () => {
         expect(await delivery).toMatchObject({ lane: 'native', delivered: available })
         expect(await reportPage(test, { seq: 3 })).toEqual({
           accepted: true,
-          diagnostics: { access: 'local', native },
+          diagnostics: { access: 'local', native, defaultFocusGateEnabled: true },
         })
         expect(probe).toHaveBeenCalledTimes(1)
         expect(show).toHaveBeenCalledTimes(available ? 1 : 0)
