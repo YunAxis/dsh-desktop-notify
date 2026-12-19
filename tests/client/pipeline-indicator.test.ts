@@ -31,8 +31,8 @@ const localNative = (native: NativePipelineState): PipelineIndicatorInput['page'
 })
 
 function state(overrides: Partial<PipelineIndicatorInput>) {
-  const { tone, label, detail } = pipelineIndicator({ ...base, ...overrides })
-  return { tone, label: label.zh, detail: detail?.zh }
+  const { tone, label } = pipelineIndicator({ ...base, ...overrides })
+  return { tone, label: label.zh }
 }
 
 describe('overall notification pipeline indicator', () => {
@@ -53,7 +53,6 @@ describe('overall notification pipeline indicator', () => {
     expect(state({ page: localNative('unchecked') })).toEqual({
       tone: 'ok',
       label: '浏览器通知管线运行正常',
-      detail: '原生后备在首次使用时才会检查系统通知能力。',
     })
     expect(
       state({ page: localNative('unchecked'), switches: { ...bothOn, browserOn: false } }),
@@ -105,8 +104,6 @@ describe('overall notification pipeline indicator', () => {
         tone: 'error',
         label: '识别为远程访问但缺少浏览器通知权限，通知受限',
       })
-      expect(result.detail).toContain('不会回退到宿主原生通知')
-      expect(result.detail).toContain(permission === 'default' ? '申请通知权限' : '站点权限')
       expect(state({ page: remote, permission, switches: null })).toEqual(result)
     },
   )
@@ -127,7 +124,6 @@ describe('overall notification pipeline indicator', () => {
     ).toMatchObject({
       tone: 'error',
       label: '识别为远程访问，浏览器通知管线关闭',
-      detail: '不会回退到宿主原生通知。',
     })
   })
 
@@ -144,7 +140,6 @@ describe('overall notification pipeline indicator', () => {
       expect(state({ page: remote, ...overrides })).toEqual({
         tone,
         label: `识别为远程访问，${label}`,
-        detail: '不会回退到宿主原生通知。',
       })
     },
   )
@@ -162,12 +157,12 @@ describe('overall notification pipeline indicator', () => {
   })
 
   it('keeps Firefox click compatibility separate from being able to display a notification', () => {
-    const result = state({ firefoxClickUnverified: true })
-    expect(result).toMatchObject({
+    expect(state({ firefoxClickUnverified: true })).toEqual({
       tone: 'warn',
-      label: '浏览器和原生通知均可用',
-      detail: 'Windows Firefox 通知点击跳转尚未验证。',
+      label: '浏览器和原生通知均可用，Firefox 点击跳转尚未验证',
     })
-    expect(state({ firefoxClickUnverified: true, permission: 'denied' }).detail).toBeUndefined()
+    expect(state({ firefoxClickUnverified: true, permission: 'denied' }).label).not.toContain(
+      'Firefox',
+    )
   })
 })

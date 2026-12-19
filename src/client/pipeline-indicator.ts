@@ -52,10 +52,6 @@ const COPY = {
     zh: '仅原生通知，尚未确认可用',
     en: 'Native notifications only, not yet checked',
   },
-  nativeCheckHint: {
-    zh: '原生后备在首次使用时才会检查系统通知能力。',
-    en: 'The host checks system notification capability on the first use of native fallback.',
-  },
   nativeOff: { zh: '原生通知管线关闭', en: 'The native notification pipeline is off' },
   nativeBlocked: { zh: '宿主原生后备受限', en: 'Host-native fallback is restricted' },
   nativeUnavailable: {
@@ -66,27 +62,14 @@ const COPY = {
     zh: '原生后备状态尚未确认',
     en: 'Native fallback has not been confirmed',
   },
-  nativeBlockedHint: {
-    zh: '宿主只有在确认仅本机访问时才允许原生后备。',
-    en: 'Native fallback is allowed only when the host confirms local-only access.',
-  },
   remote: { zh: '识别为远程访问', en: 'Remote access detected' },
   remoteNoPermission: {
     zh: '识别为远程访问但缺少浏览器通知权限，通知受限',
     en: 'Remote access detected, but browser notification permission is missing',
   },
-  noNativeFallback: {
-    zh: '不会回退到宿主原生通知。',
-    en: 'No fallback to native notifications on the host.',
-  },
-  applyPermission: { zh: '可在下方申请通知权限。', en: 'Request notification permission below.' },
-  unblockPermission: {
-    zh: '通知权限已被拒绝，可在浏览器的站点权限中调整。',
-    en: 'Permission was denied. It can be changed in your browser’s site settings.',
-  },
   firefox: {
-    zh: 'Windows Firefox 通知点击跳转尚未验证。',
-    en: 'Notification click navigation in Firefox on Windows has not been verified.',
+    zh: 'Firefox 点击跳转尚未验证',
+    en: 'Firefox click navigation unverified',
   },
 } satisfies Record<string, LocalizedText>
 
@@ -101,15 +84,10 @@ export interface PipelineIndicatorInput {
 interface Indicator {
   readonly tone: Tone
   readonly label: LocalizedText
-  readonly detail?: LocalizedText
 }
 
 function join(first: LocalizedText, second: LocalizedText): LocalizedText {
   return { zh: `${first.zh}，${second.zh}`, en: `${first.en}, ${second.en}` }
-}
-
-function joinSentences(first: LocalizedText, second: LocalizedText): LocalizedText {
-  return { zh: `${first.zh}${second.zh}`, en: `${first.en} ${second.en}` }
 }
 
 function browserLimit(state: PipelineIndicatorInput, browserOn: boolean): BrowserLimit | null {
@@ -126,16 +104,11 @@ function remoteIndicator(limit: BrowserLimit | null): Indicator {
     return {
       tone: 'error',
       label: COPY.remoteNoPermission,
-      detail: joinSentences(
-        COPY.noNativeFallback,
-        limit === 'default' ? COPY.applyPermission : COPY.unblockPermission,
-      ),
     }
   }
   return {
     tone: limit === 'checking' ? 'warn' : 'error',
     label: join(COPY.remote, BROWSER_LIMITS[limit]),
-    detail: COPY.noNativeFallback,
   }
 }
 
@@ -157,12 +130,11 @@ function localOrUnknownIndicator(limit: BrowserLimit | null, native: NativeLane)
           BROWSER_LIMITS[limit],
           native === 'ready' ? COPY.nativeOnly : COPY.nativeOnlyUnchecked,
         ),
-        ...(native === 'unchecked' ? { detail: COPY.nativeCheckHint } : {}),
       }
     }
     return native === 'ready'
       ? { tone: 'ok', label: COPY.dual }
-      : { tone: 'ok', label: COPY.browserReady, detail: COPY.nativeCheckHint }
+      : { tone: 'ok', label: COPY.browserReady }
   }
   const reason = NATIVE_LIMITS[native]
   const headline =
@@ -174,7 +146,6 @@ function localOrUnknownIndicator(limit: BrowserLimit | null, native: NativeLane)
   return {
     tone: limit === null || limit === 'checking' || native === 'unknown' ? 'warn' : 'error',
     label: join(headline, reason),
-    ...(native === 'blocked' ? { detail: COPY.nativeBlockedHint } : {}),
   }
 }
 
@@ -197,10 +168,10 @@ export function pipelineIndicator(state: PipelineIndicatorInput): Indicator {
       : localOrUnknownIndicator(limit, switches.nativeOn ? (page.host?.native ?? 'unknown') : 'off')
   if (limit !== null || !state.firefoxClickUnverified) return indicator
   return {
-    ...indicator,
     tone: 'warn',
-    label: indicator.label === COPY.dual ? COPY.dualCanDisplay : indicator.label,
-    detail:
-      indicator.detail === undefined ? COPY.firefox : joinSentences(indicator.detail, COPY.firefox),
+    label: join(
+      indicator.label === COPY.dual ? COPY.dualCanDisplay : indicator.label,
+      COPY.firefox,
+    ),
   }
 }

@@ -189,10 +189,6 @@ function statusTexts(tree: unknown): string[] {
   return collect(tree, (element) => element.props.className === 'ddn-status__text').map(childText)
 }
 
-function hintTexts(tree: unknown): string[] {
-  return collect(tree, (element) => element.props.className === 'ddn-row__hint').map(childText)
-}
-
 function setting(tree: unknown, field: string): HostElement | undefined {
   return collect(tree, (element) => element.props['data-ddn-setting'] === field)[0]
 }
@@ -368,19 +364,17 @@ describe('settings form rendering', () => {
     expect(
       collect(summary, (element) => element.props.className === 'ddn-status__dot')[0]?.props,
     ).toMatchObject({ 'data-tone': 'ok', 'aria-hidden': true })
-    const heading = (section: unknown) => {
-      const head = collect(section, (element) => element.props.className === 'ddn-card__head')[0]
-      return head?.children.filter(isElement).map((element) => [element.type, childText(element)])
-    }
-    expect(heading(host)).toEqual([
-      ['h3', '宿主配置'],
-      ['p', expect.stringContaining('远程浏览器通知失败不会回退到宿主原生通知')],
-    ])
-    expect(heading(browser)).toEqual([
-      ['h3', '当前浏览器配置'],
-      ['p', expect.stringContaining('当前浏览器的此站点')],
-    ])
-    expect(heading(kinds)).toEqual([['h3', '逐项通知配置']])
+    const headings = (section: unknown) =>
+      collect(section, (element) => element.type === 'h3').map(childText)
+    expect(headings(host)).toEqual(['宿主配置'])
+    expect(headings(browser)).toEqual(['当前浏览器配置'])
+    expect(headings(kinds)).toEqual(['逐项通知配置'])
+    expect(
+      collect(tree, (element) => element.type === 'p').map((element) => element.props.className),
+    ).toEqual(['ddn-summary__heading'])
+    expect(
+      collect(tree, (element) => /ddn-(?:row__|card__)?hint/.test(String(element.props.className))),
+    ).toEqual([])
     expect(switchFields(host)).toEqual(['browser', 'native', 'debug', 'api', 'activeIntegrations'])
     expect(rowLabels(browser)).toEqual(['通知权限追踪', '当前浏览器通知开关'])
     expect(switchFields(browser)).toEqual(['browserEnabled'])
@@ -581,20 +575,32 @@ describe('settings form rendering', () => {
         : collect(status, (element) => element.props.className === 'ddn-status__dot')[0]
     expect(dot?.props['data-tone']).toBe('warn')
 
-    const hints = hintTexts(tree)
-    expect(hints.some((hint) => hint.includes('SSH'))).toBe(true)
-    expect(hints.some((hint) => hint.includes('受信任的 HTTPS'))).toBe(true)
-    expect(hints.some((hint) => hint.includes('站点权限'))).toBe(true)
+    expect(status?.props.title).toContain('站点权限')
   })
 
-  it('keeps the site-permission instruction for a denied permission', () => {
-    const { tree } = setupPermissionSettings({ isSecureContext: true, permission: 'denied' })
+  it('opens permission recovery help without adding a description row or requesting access', () => {
+    const { tree, window, notification } = setupPermissionSettings({
+      isSecureContext: true,
+      permission: 'denied',
+    })
+    const alert = vi.fn()
+    Object.assign(window, { alert })
+    const help = collect(
+      tree,
+      (element) => element.type === 'button' && childText(element) === '处理方法',
+    )[0]
+    const click = help?.props.onClick
+    expect(click).toBeTypeOf('function')
+    if (typeof click === 'function') click()
+    expect(alert).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('站点权限'))
+    expect(notification.requestPermission).not.toHaveBeenCalled()
+    expect(collect(tree, (element) => element.type === 'p')).toHaveLength(1)
 
     expect(buttonLabels(tree)).not.toContain('申请授权')
     expect(statusTexts(tree)).toContain('已被拒绝')
     expect(statusTexts(tree)).not.toContain('不安全上下文')
     expect(statusTexts(tree)).toContain('浏览器通知权限已被拒绝，仅原生通知')
-    expect(hintTexts(tree).some((hint) => hint.includes('站点权限'))).toBe(true)
+    expect(permissionStatus(tree)?.props.title).toContain('站点权限')
     const browserSwitch = collect(
       tree,
       (element) => element.props['data-ddn-setting'] === 'browser',
@@ -629,9 +635,9 @@ describe('settings form rendering', () => {
     expect(native?.props['aria-checked']).toBe('false')
     expect(statusTexts(tree)).toContain('已授权')
     expect(statusTexts(tree)).toContain('仅浏览器通知，原生通知管线关闭')
-    const words = collect(tree, () => true).map(childText)
-    expect(words.some((text) => text.includes('须保留 DSH 页面'))).toBe(true)
-    expect(words.some((text) => text.includes('不保证实际弹出、跳转或窗口置前'))).toBe(true)
+    expect(
+      collect(tree, (element) => element.props.role === 'status').flatMap(statusTexts),
+    ).toEqual(['仅浏览器通知，原生通知管线关闭'])
   })
 
   it('allows an owner to change the host switch without requesting local permission', () => {
@@ -666,7 +672,6 @@ describe('settings form rendering', () => {
       disabled: false,
     })
     expect(integrationSwitch(test.tree)?.props['aria-describedby']).toBeUndefined()
-    expect(hintTexts(test.tree).some((hint) => hint.includes('其他插件的可选联动'))).toBe(false)
     const click = integrationSwitch(test.tree)?.props.onClick
     if (typeof click === 'function') click()
     expect(test.set).toHaveBeenCalledExactlyOnceWith('activeIntegrations', false)
@@ -777,7 +782,7 @@ describe('settings form rendering', () => {
     expect(setting(tree, 'types.ralph.enabled')?.props['aria-checked']).toBe('true')
   })
 
-  it('still shows browser help with a read-only or unavailable host form', () => {
+  it('keeps browser controls independent of a read-only or unavailable host form', () => {
     const locked = setupPermissionSettings({
       isSecureContext: true,
       permission: 'default',
@@ -791,11 +796,7 @@ describe('settings form rendering', () => {
     expect(buttonLabels(locked.tree)).toContain('申请授权')
     expect(setting(locked.tree, 'types.startup.enabled')?.props.disabled).toBe(true)
     expect(setting(locked.tree, 'types.ralph.silence')?.props.disabled).toBe(true)
-    const hints = collect(locked.tree, (element) => element.props.className === 'ddn-hint').map(
-      childText,
-    )
-    expect(hints).toContain('当前无法编辑逐项设置。')
-    expect(hints).toContain('下方逐项设置保存在当前 DSH 配置档案，换用浏览器仍然生效。')
+    expect(collect(locked.tree, (element) => element.type === 'p')).toHaveLength(1)
     for (const field of ['browserEnabled', 'focusGateEnabled']) {
       expect(setting(locked.tree, field)?.props.disabled).toBe(false)
       const click = setting(locked.tree, field)?.props.onClick
@@ -827,7 +828,7 @@ describe('settings form rendering', () => {
       const click = setting(test.rerender(), field)?.props.onClick
       if (typeof click === 'function') click()
     }
-    const warningText = '浏览器未能保存；本次更改仅在当前页面生效。'
+    const warningText = '未保存，仅本页生效'
     expect(warnings(test.tree)).toEqual([])
     test.preferences.setSaveResult('page-only')
     toggle('browserEnabled')
@@ -883,7 +884,7 @@ describe('settings form rendering', () => {
     vi.stubGlobal('fetch', fetch)
     const test = setupPermissionSettings({ isSecureContext: true, permission: 'granted' })
     await vi.waitFor(() =>
-      expect(hintTexts(test.rerender()).some((hint) => hint.includes('about:config'))).toBe(true),
+      expect(statusTexts(test.rerender())).toContain('当前连接不能管理宿主 Firefox'),
     )
     const tree = test.rerender()
     expect(buttonLabels(tree)).not.toContain('设置并重启')
@@ -893,14 +894,18 @@ describe('settings form rendering', () => {
       '当前浏览器通知开关',
       '当前浏览器总聚焦门控开关',
     ])
-    expect(
-      collect(tree, (element) =>
-        childText(element).includes('Windows Firefox 通知点击跳转尚未验证。'),
-      ),
-    ).toHaveLength(1)
-    expect(hintTexts(tree).join('\n')).toContain(
-      'alerts.useSystemBackend.windows.notificationserver.enabled',
-    )
+    expect(statusTexts(tree)).toContain('浏览器和原生通知均可用，Firefox 点击跳转尚未验证')
+    expect(collect(tree, (element) => element.type === 'p')).toHaveLength(1)
+    const alert = vi.fn()
+    Object.assign(test.window, { alert })
+    const help = collect(
+      tree,
+      (element) => element.type === 'button' && childText(element) === '手动设置方法',
+    )[0]
+    const click = help?.props.onClick
+    expect(click).toBeTypeOf('function')
+    if (typeof click === 'function') click()
+    expect(alert).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('about:config'))
     expect(fetch).toHaveBeenCalledTimes(1)
   })
 

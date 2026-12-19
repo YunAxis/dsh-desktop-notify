@@ -125,7 +125,7 @@ export function createSettingsPage(
     })
 
     if (props.view === 'summary') {
-      return React.createElement('span', { className: 'ddn-hint' }, '桌面通知设置')
+      return React.createElement('span', null, '桌面通知设置')
     }
     const host =
       form.snapshot === null
@@ -135,15 +135,6 @@ export function createSettingsPage(
             incoming: form.incoming,
             optimistic: writer.optimistic,
           })
-    const hostMessage =
-      form.incoming?.status === 'unavailable'
-        ? '宿主配置暂不可写。'
-        : host === null
-          ? '尚未读到宿主配置；稍后重新打开插件页。'
-          : host.writable
-            ? null
-            : '当前宿主配置只读。'
-
     return renderSettingsView({
       react: React,
       permission: permission.state,
@@ -160,7 +151,6 @@ export function createSettingsPage(
             },
       pipeline: pipelineSnapshot,
       resolveText: (text) => locale?.resolveText?.(text) ?? text.zh,
-      hostMessage,
       busy: writer.busy,
       hostError: writer.error?.field === 'types' ? null : (writer.error?.message ?? null),
       kindError: writer.error?.field === 'types' ? writer.error.message : null,
