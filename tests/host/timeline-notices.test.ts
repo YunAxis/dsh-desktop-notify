@@ -139,8 +139,8 @@ describe('live Timeline notices', () => {
     ['blocked', 'pending', '已解除阻塞', 'neutral'],
     ['blocked', 'active', '已解除阻塞', 'neutral'],
     ['active', 'paused', '已暂停', 'pending'],
-    ['paused', 'active', '已继续', 'neutral'],
-    ['paused', 'pending', '已继续', 'neutral'],
+    ['paused', 'active', '已恢复', 'neutral'],
+    ['paused', 'pending', '已恢复', 'neutral'],
   ] as const)(
     'reports a leaf changing from %s to %s once the tool succeeds',
     async (before, after, text, variant) => {
@@ -160,12 +160,30 @@ describe('live Timeline notices', () => {
       h.result(exec)
       h.result(exec)
       expect(h.send.mock.calls).toEqual([
-        [target, { kind: 'timeline', detail: `「计划」：「one」${text}`, variant }],
+        [target, { kind: 'timeline', detail: `「计划」中的「one」${text}`, variant }],
       ])
     },
   )
 
-  it('coalesces whole-tree completion with its last real leaf completion', async () => {
+  it('coalesces mixed task updates under one plan name without calling the plan blocked', async () => {
+    const h = fixture()
+    const first = task('one', 'active', null, '核对清单')
+    const second = task('two', 'pending', null, '等待评审')
+    const other = task('remaining', 'pending')
+    const plan = (tasks: Tree['tasks']) => tree(tasks, 'release', '发布准备')
+    const target = session(plan([first, second, other]))
+    await h.edit(
+      target,
+      plan([{ ...first, status: 'done' }, { ...second, status: 'blocked' }, other]),
+    )
+    expect(h.send).toHaveBeenCalledExactlyOnceWith(target, {
+      kind: 'timeline',
+      detail: '「发布准备」中的「核对清单」已完成；「等待评审」已阻塞',
+      variant: 'failure',
+    })
+  })
+
+  it('reports whole-tree completion instead of repeating the last leaf completion', async () => {
     const h = fixture()
     const target = session(
       tree([task('group', 'active'), task('phase', 'active', 'group'), task('removed', 'retired')]),
@@ -180,7 +198,7 @@ describe('live Timeline notices', () => {
         {
           kind: 'timeline',
           variant: 'success',
-          detail: '「计划」：任务树已完成；「phase」已完成',
+          detail: '「计划」任务树已完成',
         },
       ],
     ])
@@ -195,13 +213,13 @@ describe('live Timeline notices', () => {
     await h.edit(target, tree([blocked, paused]))
     await h.edit(target, tree([{ ...blocked, note: 'edited note' }, paused]))
     expect(h.send.mock.calls).toEqual([
-      [target, { kind: 'timeline', variant: 'failure', detail: '「计划」：「one」已阻塞' }],
+      [target, { kind: 'timeline', variant: 'failure', detail: '「计划」中的「one」已阻塞' }],
       [
         target,
         {
           kind: 'timeline',
           variant: 'failure',
-          detail: '「计划」：任务树已阻塞（无可执行任务）；「two」已暂停',
+          detail: '「计划」任务树已阻塞，暂无可执行任务；「two」已暂停',
         },
       ],
     ])
@@ -267,8 +285,8 @@ describe('live Timeline notices', () => {
     h.result(a)
     expect(h.snapshots).toHaveBeenCalledTimes(1)
     expect(h.send.mock.calls.map(([, notice]) => notice.detail)).toEqual([
-      '「计划」：「one」已解除阻塞',
-      '「计划」：「one」已阻塞',
+      '「计划」中的「one」已解除阻塞',
+      '「计划」中的「one」已阻塞',
     ])
   })
 
@@ -369,7 +387,7 @@ describe('live Timeline notices', () => {
     h.result(exec)
     expect(h.send).toHaveBeenCalledExactlyOnceWith(
       target,
-      expect.objectContaining({ detail: '「计划」：「restored」已解除阻塞' }),
+      expect.objectContaining({ detail: '「计划」中的「restored」已解除阻塞' }),
     )
   })
 
@@ -427,18 +445,19 @@ describe('live Timeline notices', () => {
     const before = Array.from({ length: 7 }, (_, index) =>
       task(`id-${index}`, 'active', null, `${index} ${title}`),
     )
-    const target = session(tree(before, 'plans', title))
+    const remaining = task('remaining', 'pending')
+    const target = session(tree([...before, remaining], 'plans', title))
     await h.edit(
       target,
       tree(
-        before.map((row) => ({ ...row, status: 'done' })),
+        [...before.map((row) => ({ ...row, status: 'done' }) as const), remaining],
         'plans',
         title,
       ),
     )
     const detail = h.send.mock.calls[0]?.[1].detail ?? ''
     expect(h.send).toHaveBeenCalledTimes(1)
-    expect(detail).toContain('任务树已完成')
+    expect(detail).toMatch(/^「任务 [^」]+」中的「0 任务 [^」]+」已完成；/u)
     expect(detail).toContain('另有 4 项状态变化')
     expect(detail).toContain('…')
     expect(detail).not.toMatch(/private|[\r\n]|\uFFFD/u)

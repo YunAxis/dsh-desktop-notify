@@ -70,6 +70,34 @@ describe('buildNotification', () => {
     expect(locationPrefix('demo', null)).toBe('demo')
   })
 
+  it.each([
+    '「整理发布历史」任务树已完成',
+    '「整理发布历史」中的「补齐提交说明」已完成',
+    '「整理发布历史」中的「补齐提交说明」已阻塞',
+  ])('keeps the workspace and session prefix on a Timeline update: %s', (detail) => {
+    const intent = buildNotification({
+      ...base,
+      kind: 'timeline',
+      workspace: ' demo-project ',
+      sessionTitle: '整理记录',
+      detail,
+    })
+    expect(intent.body).toBe(`demo-project/整理记录:${detail}`)
+    expect(intent.title).toBe('📋 DSH 时间线')
+    expect(intent.target).toEqual({ kind: 'session', sessionId: 'session-a' })
+  })
+
+  it.each([
+    [null, '整理记录', '整理记录:'],
+    ['demo-project', null, 'demo-project:'],
+    [null, ' \t\n ', ''],
+  ])('omits unavailable Timeline location names (%s, %s)', (workspace, sessionTitle, prefix) => {
+    const detail = '「整理发布历史」任务树已完成'
+    expect(
+      buildNotification({ ...base, kind: 'timeline', workspace, sessionTitle, detail }).body,
+    ).toBe(`${prefix}${detail}`)
+  })
+
   it('uses the kind fallback when the host has no detail', () => {
     expect(buildNotification(base).body).toBe('重构通知链:任务已完成')
     expect(buildNotification({ ...base, kind: 'job-settled' }).body).toBe(

@@ -191,7 +191,7 @@ const LEAF_CHANGE = {
   blocked: { text: '已阻塞', variant: 'failure' },
   paused: { text: '已暂停', variant: 'pending' },
   unblocked: { text: '已解除阻塞', variant: 'neutral' },
-  resumed: { text: '已继续', variant: 'neutral' },
+  resumed: { text: '已恢复', variant: 'neutral' },
 } as const
 
 function leafChange(
@@ -214,13 +214,18 @@ function noticeOf(
   leaves: readonly Leaf[],
   after: Statuses,
 ): Notice | undefined {
-  const parts: string[] = []
   const state = overall(after)
-  let variant: NotificationVariant | undefined
-  if (state !== undefined && state !== overall(before)) {
-    parts.push(state === 'done' ? '任务树已完成' : '任务树已阻塞（无可执行任务）')
-    variant = LEAF_CHANGE[state].variant
+  const planChange = state !== undefined && state !== overall(before) ? state : undefined
+  // Plan completion already covers the final leaf completions in this update.
+  if (planChange === 'done') {
+    return {
+      kind: 'timeline',
+      detail: `${quotedTitle(tree.title, '时间线')}任务树已完成`,
+      variant: 'success',
+    }
   }
+  const parts: string[] = []
+  let variant: NotificationVariant | undefined = planChange === 'blocked' ? 'failure' : undefined
   let count = 0
   for (const leaf of leaves) {
     const change = leafChange(before.get(leaf.id), leaf.status)
@@ -232,9 +237,12 @@ function noticeOf(
   }
   if (variant === undefined) return
   if (count > MAX_SHOWN_CHANGES) parts.push(`另有 ${count - MAX_SHOWN_CHANGES} 项状态变化`)
+  const plan = quotedTitle(tree.title, '时间线')
+  if (planChange === 'blocked') parts.unshift(`${plan}任务树已阻塞，暂无可执行任务`)
+  const changes = parts.join('；')
   return {
     kind: 'timeline',
-    detail: `${quotedTitle(tree.title, '时间线')}：${parts.join('；')}`,
+    detail: planChange === 'blocked' ? changes : `${plan}中的${changes}`,
     variant,
   }
 }
