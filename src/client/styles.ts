@@ -89,19 +89,9 @@ body[data-ds-dark-theme] [data-ddn-ui] {
   background: transparent;
 }
 
-[data-ddn-ui] .ddn-card__head {
-  display: flex;
-  flex-direction: column;
-  gap: 0.125rem;
-  padding: 1.5rem 0 0.25rem;
-}
-
-[data-ddn-ui] .ddn-card:first-of-type .ddn-card__head {
-  padding-block-start: 0;
-}
-
 [data-ddn-ui] .ddn-card__title {
   margin: 0;
+  padding: 1.5rem 0 0.25rem;
   color: var(--ddn-text-2);
   font-size: 0.75rem;
   font-weight: 600;
@@ -109,21 +99,11 @@ body[data-ds-dark-theme] [data-ddn-ui] {
   letter-spacing: 0.04em;
 }
 
-[data-ddn-ui] .ddn-card__hint,
-[data-ddn-ui] .ddn-hint {
-  margin: 0;
-  color: var(--ddn-text-2);
-  font-size: 0.75rem;
-  line-height: 1.125rem;
+[data-ddn-ui] .ddn-card:first-of-type .ddn-card__title {
+  padding-block-start: 0;
 }
 
-[data-ddn-ui] .ddn-summary {
-  display: flex;
-  flex-direction: column;
-  gap: 0.25rem;
-}
-
-[data-ddn-ui] .ddn-summary .ddn-status {
+[data-ddn-ui] .ddn-status.ddn-summary {
   align-items: flex-start;
   gap: 0.5rem;
 }
@@ -133,13 +113,8 @@ body[data-ds-dark-theme] [data-ddn-ui] {
   box-shadow: 0 0 0 1px var(--ddn-text-2);
 }
 
-[data-ddn-ui] .ddn-summary__content {
-  display: grid;
-  min-inline-size: 0;
-  gap: 0.125rem;
-}
-
 [data-ddn-ui] .ddn-summary__heading {
+  min-inline-size: 0;
   margin: 0;
 }
 
@@ -168,35 +143,23 @@ body[data-ds-dark-theme] [data-ddn-ui] {
   border-block-start: 0.5px solid var(--ddn-border-strong);
 }
 
-[data-ddn-ui] .ddn-card__head + .ddn-row {
+[data-ddn-ui] .ddn-card__title + .ddn-row {
   border-block-start: none;
 }
 
-[data-ddn-ui] .ddn-row__text {
-  display: flex;
-  flex: 1 1 8.75rem;
-  flex-direction: column;
-  gap: 0.25rem;
-  min-inline-size: 0;
-  padding-inline-end: 3rem;
-}
-
 [data-ddn-ui] .ddn-row__label {
+  flex: 1 1 8.75rem;
+  min-inline-size: 0;
   color: var(--ddn-text);
   font-size: 0.8125rem;
   font-weight: 500;
   line-height: 1.5;
 }
 
-[data-ddn-ui] .ddn-row__hint {
-  color: var(--ddn-text-2);
-  font-size: 0.75rem;
-  line-height: 1.5;
-}
-
 [data-ddn-ui] .ddn-row__control {
   display: flex;
-  flex: none;
+  flex-wrap: wrap;
+  min-inline-size: 0;
   align-items: center;
   gap: 0.5rem;
 }

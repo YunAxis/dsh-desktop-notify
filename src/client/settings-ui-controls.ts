@@ -15,7 +15,6 @@ export interface SwitchProps {
   readonly react: ReactLike
   readonly field: string
   readonly label: string
-  readonly descriptionId?: string
   readonly checked: boolean
   readonly busyKey?: string
   readonly writable: boolean
@@ -26,8 +25,6 @@ export interface SwitchProps {
 export interface RowProps {
   readonly react: ReactLike
   readonly label: string
-  readonly hint?: string
-  readonly hintId?: string
   readonly control?: unknown
   readonly right?: unknown
   readonly disabled: boolean
@@ -94,7 +91,6 @@ export function Switch(props: SwitchProps): unknown {
       role: 'switch',
       'aria-checked': on ? 'true' : 'false',
       'aria-label': props.label,
-      'aria-describedby': props.descriptionId,
       'aria-busy': saving || undefined,
       'aria-disabled': saving || undefined,
       'data-ddn-setting': props.field,
@@ -116,14 +112,7 @@ export function Row(props: RowProps): unknown {
       className: 'ddn-row',
       'data-ddn-disabled': props.disabled ? 'true' : 'false',
     },
-    React.createElement(
-      'div',
-      { className: 'ddn-row__text' },
-      React.createElement('span', { className: 'ddn-row__label' }, props.label),
-      props.hint === undefined
-        ? null
-        : React.createElement('span', { className: 'ddn-row__hint', id: props.hintId }, props.hint),
-    ),
+    React.createElement('span', { className: 'ddn-row__label' }, props.label),
     React.createElement(
       'div',
       { className: 'ddn-row__control' },

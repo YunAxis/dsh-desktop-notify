@@ -14,44 +14,19 @@ export const ACTIVE_INTEGRATIONS_LABEL: LocalizedText = {
 }
 
 export const SETTINGS_COPY = {
-  indicatorHint: {
-    zh: '仅显示当前访问的通知条件，不保证实际弹出、跳转或窗口置前。',
-    en: 'Shows notification conditions for this connection, not whether an alert appeared, opened its target, or brought a window to the front.',
-  },
   hostTitle: { zh: '宿主配置', en: 'Host settings' },
-  hostHint: {
-    zh: '管线开关对整个 DSH 宿主生效。原生后备仅用于本机部署；远程浏览器通知失败不会回退到宿主原生通知，即使本机也有页面。',
-    en: 'The pipeline switches apply to the entire DSH host. Native fallback is only for local deployments. Remote browser failures never fall back to host notifications, even if a local page is open.',
-  },
   hostBrowser: { zh: '浏览器通知管线总开关', en: 'Browser notification pipeline' },
   hostNative: { zh: '原生通知管线总开关', en: 'Native notification pipeline' },
   debug: { zh: '调试日志', en: 'Debug logging' },
   api: { zh: '对外 API', en: 'External API' },
   browserTitle: { zh: '当前浏览器配置', en: 'Current browser settings' },
-  browserHint: {
-    zh: '浏览器开关仅作用于当前浏览器的此站点。浏览器接收新提醒时须保留 DSH 页面。',
-    en: 'Browser switches apply only to this site in this browser. Keep a DSH page open to receive new notifications here.',
-  },
   permission: { zh: '通知权限追踪', en: 'Notification permission' },
+  permissionHelp: { zh: '处理方法', en: 'How to fix' },
+  firefoxHelp: { zh: '手动设置方法', en: 'Manual setup help' },
   browserEnabled: { zh: '当前浏览器通知开关', en: 'Notifications in this browser' },
   kindTitle: { zh: '逐项通知配置', en: 'Per-notification settings' },
-  kindScope: {
-    zh: '下方逐项设置保存在当前 DSH 配置档案，换用浏览器仍然生效。',
-    en: 'The settings below are saved in this DSH profile and apply when you switch browsers.',
-  },
-  kindReadOnly: {
-    zh: '当前无法编辑逐项设置。',
-    en: 'Per-notification settings cannot be edited here right now.',
-  },
   focusGateEnabled: { zh: '当前浏览器总聚焦门控开关', en: 'Focus-based silencing in this browser' },
-  focusGateHint: {
-    zh: '开启时按逐项静默档判断聚焦时是否静默；关闭后，此浏览器的聚焦状态不再触发静默。',
-    en: 'When on, each notification type’s silence mode determines whether focus silences it. When off, focus in this browser no longer silences notifications.',
-  },
-  pageOnly: {
-    zh: '浏览器未能保存；本次更改仅在当前页面生效。',
-    en: 'Could not save in this browser. This change only applies to the current page.',
-  },
+  pageOnly: { zh: '未保存，仅本页生效', en: 'Not saved, applies to this page only' },
 } satisfies Record<string, LocalizedText>
 
 type KindText = string | LocalizedText
@@ -142,7 +117,4 @@ export const PERMISSION_STATUS: Record<
   },
 }
 
-export const FIREFOX_MANAGED_HELP =
-  '修改宿主选定的 Firefox 配置（通常是默认配置，不一定是当前配置）。只请求关闭 Firefox 窗口并尝试重开一个 DSH 入口；其他网页由 Firefox 按自身设置恢复。'
-
-export const FIREFOX_MANUAL_HELP = `宿主无法管理此 Firefox。若通知点击无法返回 DSH，可在当前 Firefox 配置的 about:config 中将 ${FIREFOX_NOTIFICATION_PREF} 设为 false 后重启。此设置用于修复跳转，不保证窗口置前。`
+export const FIREFOX_MANUAL_HELP = `在当前 Firefox 的 about:config 中将 ${FIREFOX_NOTIFICATION_PREF} 设为 false 后重启。`

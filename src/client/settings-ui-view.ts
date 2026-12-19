@@ -27,7 +27,6 @@ import {
 import { Row, SelectMenu, Switch } from './settings-ui-controls.ts'
 import {
   ACTIVE_INTEGRATIONS_LABEL,
-  FIREFOX_MANAGED_HELP,
   FIREFOX_MANUAL_HELP,
   KIND_HINTS,
   KIND_LABELS,
@@ -47,7 +46,6 @@ export interface SettingsRenderInput {
   readonly hostSwitches: PipelineIndicatorInput['switches']
   readonly pipeline: PagePipelineSnapshot
   readonly resolveText: (text: LocalizedText) => string
-  readonly hostMessage: string | null
   readonly busy: string | null
   readonly hostError: string | null
   readonly kindError: string | null
@@ -66,7 +64,7 @@ interface SwitchRowOptions {
   readonly react: ReactLike
   readonly field: string
   readonly label: string
-  readonly hint?: string
+  readonly right?: unknown
   readonly checked: boolean
   readonly writable: boolean
   readonly disabled: boolean
@@ -75,26 +73,31 @@ interface SwitchRowOptions {
 }
 
 function renderSwitchRow(options: SwitchRowOptions): unknown {
-  const { react, field, hint } = options
-  const hintId = hint === undefined ? undefined : `ddn-hint-${field}`
+  const { react, field } = options
   return react.createElement(Row, {
     key: field,
     react,
     label: options.label,
-    hint,
-    hintId,
+    right: options.right,
     disabled: options.disabled,
     control: react.createElement(Switch, {
       react,
       field,
       label: options.label,
-      descriptionId: hintId,
       checked: options.checked,
       writable: options.writable,
       busy: options.busy,
       onChange: options.onChange,
     }),
   })
+}
+
+function renderHelpButton(react: ReactLike, label: string, message: string): unknown {
+  return react.createElement(
+    'button',
+    { type: 'button', className: 'ddn-btn ddn-btn--sm', onClick: () => window.alert(message) },
+    label,
+  )
 }
 
 function renderPermissionRow(input: SettingsRenderInput): unknown {
@@ -104,7 +107,6 @@ function renderPermissionRow(input: SettingsRenderInput): unknown {
     react,
     label: resolveText(SETTINGS_COPY.permission),
     disabled: false,
-    hint: status.hint,
     right: react.createElement(
       'div',
       { className: 'ddn-status', title: status.hint },
@@ -119,7 +121,9 @@ function renderPermissionRow(input: SettingsRenderInput): unknown {
             },
             input.permissionBusy ? '等待浏览器授权…' : '申请授权',
           )
-        : null,
+        : permission === 'denied' || permission === 'insecure'
+          ? renderHelpButton(react, resolveText(SETTINGS_COPY.permissionHelp), status.hint)
+          : null,
       react.createElement('span', { className: 'ddn-status__dot', 'data-tone': status.tone }),
       react.createElement(
         'span',
@@ -131,7 +135,7 @@ function renderPermissionRow(input: SettingsRenderInput): unknown {
 }
 
 function renderFirefoxRow(input: SettingsRenderInput): unknown {
-  const { react, firefox } = input
+  const { react, firefox, resolveText } = input
   if (firefox === 'not-applicable') return null
   const managed = firefox === 'configured' || firefox === 'needs-setup'
   const action = managed
@@ -145,19 +149,16 @@ function renderFirefoxRow(input: SettingsRenderInput): unknown {
         },
         firefox === 'configured' ? '撤回并重启' : '设置并重启',
       )
-    : null
+    : firefox === 'manual'
+      ? renderHelpButton(react, resolveText(SETTINGS_COPY.firefoxHelp), FIREFOX_MANUAL_HELP)
+      : null
   return react.createElement(Row, {
     react,
     label: 'Windows Firefox 兼容性',
     disabled: false,
-    hint: managed
-      ? FIREFOX_MANAGED_HELP
-      : firefox === 'manual'
-        ? FIREFOX_MANUAL_HELP
-        : '正在确认宿主能否管理 Firefox 配置。',
     right: react.createElement(
       'div',
-      { className: 'ddn-status' },
+      { className: 'ddn-status', title: firefox === 'manual' ? FIREFOX_MANUAL_HELP : undefined },
       action,
       react.createElement('span', {
         className: 'ddn-status__dot',
@@ -168,13 +169,8 @@ function renderFirefoxRow(input: SettingsRenderInput): unknown {
   })
 }
 
-function renderCardHead(react: ReactLike, title: string, hint?: string): unknown {
-  return react.createElement(
-    'div',
-    { className: 'ddn-card__head' },
-    react.createElement('h3', { className: 'ddn-card__title' }, title),
-    hint === undefined ? null : react.createElement('p', { className: 'ddn-card__hint' }, hint),
-  )
+function renderCardHead(react: ReactLike, title: string): unknown {
+  return react.createElement('h3', { className: 'ddn-card__title' }, title)
 }
 
 function renderIndicator(input: SettingsRenderInput): unknown {
@@ -189,65 +185,47 @@ function renderIndicator(input: SettingsRenderInput): unknown {
   })
   return react.createElement(
     'div',
-    { className: 'ddn-summary' },
+    { className: 'ddn-status ddn-summary', role: 'status' },
+    react.createElement('span', {
+      className: 'ddn-status__dot',
+      'aria-hidden': true,
+      'data-tone': status.tone,
+    }),
     react.createElement(
-      'div',
-      { className: 'ddn-status', role: 'status' },
-      react.createElement('span', {
-        className: 'ddn-status__dot',
-        'aria-hidden': true,
-        'data-tone': status.tone,
-      }),
+      'p',
+      { className: 'ddn-summary__heading' },
       react.createElement(
-        'div',
-        { className: 'ddn-summary__content' },
-        react.createElement(
-          'p',
-          { className: 'ddn-summary__heading' },
-          react.createElement(
-            'strong',
-            { className: 'ddn-summary__severity' },
-            `${resolveText(PIPELINE_TONE_LABELS[status.tone])} · `,
-          ),
-          react.createElement('span', { className: 'ddn-status__text' }, resolveText(status.label)),
-        ),
-        status.detail === undefined
-          ? null
-          : react.createElement('p', { className: 'ddn-hint' }, resolveText(status.detail)),
+        'strong',
+        { className: 'ddn-summary__severity' },
+        `${resolveText(PIPELINE_TONE_LABELS[status.tone])} · `,
       ),
+      react.createElement('span', { className: 'ddn-status__text' }, resolveText(status.label)),
     ),
-    react.createElement('p', { className: 'ddn-hint' }, resolveText(SETTINGS_COPY.indicatorHint)),
   )
 }
 
 function renderBrowserPreference(
   input: SettingsRenderInput,
   field: keyof BrowserPreferences,
-  hint?: string,
 ): unknown {
+  const { react, resolveText } = input
   return renderSwitchRow({
-    react: input.react,
+    react,
     field,
-    label: input.resolveText(SETTINGS_COPY[field]),
-    ...(hint === undefined ? {} : { hint }),
+    label: resolveText(SETTINGS_COPY[field]),
     checked: input.browserPreferences[field],
     writable: true,
     disabled: false,
     busy: null,
+    right: input.pageOnly[field]
+      ? react.createElement(
+          'span',
+          { className: 'ddn-warning', role: 'alert' },
+          resolveText(SETTINGS_COPY.pageOnly),
+        )
+      : null,
     onChange: (next) => input.onBrowserPreference(field, next),
   })
-}
-
-function renderPageOnlyWarning(
-  input: SettingsRenderInput,
-  field: keyof BrowserPreferences,
-): unknown {
-  if (!input.pageOnly[field]) return null
-  return input.react.createElement(
-    'p',
-    { className: 'ddn-warning', role: 'alert' },
-    input.resolveText(SETTINGS_COPY.pageOnly),
-  )
 }
 
 function renderBrowserCard(input: SettingsRenderInput): unknown {
@@ -255,16 +233,11 @@ function renderBrowserCard(input: SettingsRenderInput): unknown {
   return react.createElement(
     'section',
     { className: 'ddn-card' },
-    renderCardHead(
-      react,
-      resolveText(SETTINGS_COPY.browserTitle),
-      resolveText(SETTINGS_COPY.browserHint),
-    ),
+    renderCardHead(react, resolveText(SETTINGS_COPY.browserTitle)),
     renderPermissionRow(input),
     renderFirefoxRow(input),
     renderError(react, input.firefoxError),
     renderBrowserPreference(input, 'browserEnabled'),
-    renderPageOnlyWarning(input, 'browserEnabled'),
   )
 }
 
@@ -300,14 +273,7 @@ function renderHostCard(input: SettingsRenderInput): unknown {
   return react.createElement(
     'section',
     { className: 'ddn-card' },
-    renderCardHead(
-      react,
-      resolveText(SETTINGS_COPY.hostTitle),
-      resolveText(SETTINGS_COPY.hostHint),
-    ),
-    input.hostMessage === null
-      ? null
-      : react.createElement('p', { className: 'ddn-hint' }, input.hostMessage),
+    renderCardHead(react, resolveText(SETTINGS_COPY.hostTitle)),
     ...switches,
     renderError(react, input.hostError),
   )
@@ -367,12 +333,7 @@ function renderKindCard(input: SettingsRenderInput): unknown {
     'section',
     { className: 'ddn-card' },
     renderCardHead(react, resolveText(SETTINGS_COPY.kindTitle)),
-    renderBrowserPreference(input, 'focusGateEnabled', resolveText(SETTINGS_COPY.focusGateHint)),
-    renderPageOnlyWarning(input, 'focusGateEnabled'),
-    react.createElement('p', { className: 'ddn-hint' }, resolveText(SETTINGS_COPY.kindScope)),
-    host?.writable !== true
-      ? react.createElement('p', { className: 'ddn-hint' }, resolveText(SETTINGS_COPY.kindReadOnly))
-      : null,
+    renderBrowserPreference(input, 'focusGateEnabled'),
     renderError(react, input.kindError),
     host === null
       ? null
