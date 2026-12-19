@@ -58,18 +58,23 @@ export function createBrowserPreferences(window: PreferenceWindow): BrowserPrefe
     pageOnly = unsaved
     for (const listener of listeners) listener(value)
   }
-  const sync = (event: StorageEvent): void => {
+  const sync = (event?: StorageEvent): void => {
+    const key = event?.key ?? null
+    if (key !== null && key !== KEYS.browserEnabled && key !== KEYS.focusGateEnabled) return
     try {
       const storage = window.localStorage
-      if (event.storageArea !== storage) return
-      // Independent keys prevent tabs from overwriting unrelated choices.
+      if (event !== undefined && event.storageArea !== storage) return
+      // A restored page rereads committed settings without overwriting the
+      // page-only choices it still owns. A specific storage event can replace them.
+      const readKey = (field: keyof BrowserPreferences): boolean =>
+        (key === KEYS[field] || key === null) && (event !== undefined || !pageOnly[field])
       const next = { ...value }
       const unsaved = { ...pageOnly }
-      if (event.key === KEYS.browserEnabled || event.key === null) {
+      if (readKey('browserEnabled')) {
         next.browserEnabled = storedBoolean(storage.getItem(KEYS.browserEnabled)) ?? true
         unsaved.browserEnabled = false
       }
-      if (event.key === KEYS.focusGateEnabled || event.key === null) {
+      if (readKey('focusGateEnabled')) {
         next.focusGateEnabled = storedBoolean(storage.getItem(KEYS.focusGateEnabled))
         unsaved.focusGateEnabled = false
       }
@@ -77,6 +82,9 @@ export function createBrowserPreferences(window: PreferenceWindow): BrowserPrefe
     } catch {
       // A denied read does not replace an existing page-only choice.
     }
+  }
+  const restore = (event: PageTransitionEvent): void => {
+    if (event.persisted) sync()
   }
   const save = (field: keyof BrowserPreferences, next: boolean | undefined): SaveResult => {
     let result: SaveResult = 'saved'
@@ -95,6 +103,7 @@ export function createBrowserPreferences(window: PreferenceWindow): BrowserPrefe
     return result
   }
   window.addEventListener('storage', sync)
+  window.addEventListener('pageshow', restore)
   return {
     get: () => value,
     getPageOnly: () => pageOnly,
@@ -106,6 +115,7 @@ export function createBrowserPreferences(window: PreferenceWindow): BrowserPrefe
     },
     dispose() {
       window.removeEventListener('storage', sync)
+      window.removeEventListener('pageshow', restore)
       listeners.clear()
     },
   }

@@ -462,6 +462,35 @@ describe('route table admission policy', () => {
 })
 
 describe('page reports and acknowledgements', () => {
+  it('does not admit a report after its owner scope is revoked during the body read', async () => {
+    const registry = new PageRegistry({ now: () => 100 })
+    const take = vi.fn(() => ({ allowed: true, retryAfterSec: 0 }))
+    const handle = createPageReportHandler({
+      registry,
+      limiter: { take, size: 0 },
+      now: () => 100,
+      logger: silentLogger,
+      nativeState: () => 'unchecked',
+    })
+    const lifetime = new AbortController()
+    const response = new FakeResponse()
+    const pending = handle(
+      fakeRequest({
+        url: '/dnotify/pages/report',
+        method: 'POST',
+        headers: { 'content-type': 'application/json', host: 'localhost:1' },
+        body: reportBody(),
+      }),
+      response.asResponse(),
+      { id: 'fixture-owner', principal: { kind: 'owner' }, signal: lifetime.signal },
+    )
+    lifetime.abort()
+    await pending
+    expect(response.statusCode).toBe(403)
+    expect(take).not.toHaveBeenCalled()
+    expect(registry.size).toBe(0)
+  })
+
   it('accepts a report, records the page, and refuses a stale sequence', async () => {
     const w = await world()
     const pageId = asPageId('p_0123456789abcdef')
@@ -629,6 +658,29 @@ describe('service worker and event stream', () => {
       headers: { 'if-none-match': '"test-etag"' },
     })
     expect(cached.status).toBe(304)
+  })
+
+  it('checks the report floor before accepting presence on a new stream', async () => {
+    const w = await world()
+    const url = `${w.base}/dnotify/events?pageId=p_0123456789abcdef&reportAfter=`
+    expect((await fetch(`${url}9007199254740992`, { headers: ownerClient })).status).toBe(400)
+    const response = await fetch(`${url}3`, { headers: ownerClient })
+    expect(response.status).toBe(200)
+    const report = (seq: number) =>
+      fetch(`${w.base}/dnotify/pages/report`, {
+        method: 'POST',
+        headers: { ...ownerClient, 'content-type': 'application/json' },
+        body: reportBody({ seq }),
+      })
+    try {
+      expect(await (await report(3)).json()).toEqual({ accepted: false, reason: 'stale' })
+      expect(w.registry.bestPage()).toBeUndefined()
+      const accepted = await (await report(4)).json()
+      expect(accepted).toMatchObject({ accepted: true })
+      expect(w.registry.bestPage()?.pageId).toBe('p_0123456789abcdef')
+    } finally {
+      await response.body?.cancel()
+    }
   })
 
   it('opens an authenticated SSE stream and detaches on cancel', async () => {

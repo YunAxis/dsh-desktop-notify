@@ -14,6 +14,14 @@ function resolve(services: Record<string, unknown>): string {
 }
 
 describe('native deployment boundary', () => {
+  it('blocks explicit remote authorities without treating older hosts as remote', () => {
+    const bind = () => BIND
+    expect(isLocalOnlyDeployment(bind, bind, () => ({ allowsRemoteAuthorities: true }))).toBe(false)
+    for (const service of [undefined, {}, { allowsRemoteAuthorities: false }]) {
+      expect(isLocalOnlyDeployment(bind, bind, () => service)).toBe(true)
+    }
+  })
+
   it('allows only known loopback listener and browser origins', () => {
     expect(
       isLocalOnlyDeployment(

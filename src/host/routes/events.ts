@@ -9,7 +9,7 @@
  * connection is the hub's job.
  */
 
-import { CHATGPT_CHECK_QUERY } from '../../shared/contract.ts'
+import { CHATGPT_CHECK_QUERY, REPORT_AFTER_QUERY } from '../../shared/contract.ts'
 import type { WebRouteLike } from '../dsh.ts'
 import { type PageRegistry, parsePageId } from '../page-registry.ts'
 import type { SseHub } from '../sse-channel.ts'
@@ -43,7 +43,13 @@ export function createEventsHandler(
       sendProblem(res, 'body-invalid', 'seq 必须是非负整数。', '/dnotify/events')
       return
     }
-    if (!registry.attach(pageId, isDirectHostRequest(req))) {
+    const reportAfter = url.searchParams.get(REPORT_AFTER_QUERY)
+    const floor = reportAfter === null ? undefined : Number(reportAfter)
+    if (reportAfter !== null && (!SEQ_PATTERN.test(reportAfter) || !Number.isSafeInteger(floor))) {
+      sendProblem(res, 'body-invalid', 'reportAfter 必须是非负安全整数。', '/dnotify/events')
+      return
+    }
+    if (!registry.attach(pageId, isDirectHostRequest(req), floor)) {
       sendProblem(res, 'server-busy', '页面数量已达上限，请关闭闲置标签后重试。', '/dnotify/events')
       return
     }

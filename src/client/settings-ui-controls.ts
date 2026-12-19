@@ -15,6 +15,7 @@ export interface SwitchProps {
   readonly react: ReactLike
   readonly field: string
   readonly label: string
+  readonly descriptionId?: string
   readonly checked: boolean
   readonly busyKey?: string
   readonly writable: boolean
@@ -34,6 +35,7 @@ export interface SelectMenuProps {
   readonly react: ReactLike
   readonly field: string
   readonly label: string
+  readonly descriptionId?: string
   readonly value: SilenceMode
   readonly busyKey?: string
   readonly writable: boolean
@@ -50,6 +52,7 @@ interface SelectMenuState {
   readonly trigger: { current: HTMLButtonElement | null }
   readonly items: { current: (HTMLButtonElement | null)[] }
   readonly locked: boolean
+  readonly pending: boolean
   readonly saving: boolean
   readonly choose: (next: SilenceMode) => void
   readonly move: (delta: number) => void
@@ -82,6 +85,7 @@ export function Switch(props: SwitchProps): unknown {
   const on = props.checked === true
   const key = props.busyKey ?? props.field
   const locked = !props.writable
+  const pending = props.busy !== null
   const saving = props.busy === key
   return React.createElement(
     'button',
@@ -91,12 +95,13 @@ export function Switch(props: SwitchProps): unknown {
       role: 'switch',
       'aria-checked': on ? 'true' : 'false',
       'aria-label': props.label,
+      'aria-describedby': props.descriptionId,
       'aria-busy': saving || undefined,
-      'aria-disabled': saving || undefined,
+      'aria-disabled': pending || undefined,
       'data-ddn-setting': props.field,
       disabled: locked,
       onClick: () => {
-        if (locked || saving) return
+        if (locked || pending) return
         props.onChange(!on)
       },
     },
@@ -134,6 +139,7 @@ function useSelectMenuState(React: ReactLike, props: SelectMenuProps): SelectMen
   const trigger = React.useRef<HTMLButtonElement | null>(null)
   const items = React.useRef<(HTMLButtonElement | null)[]>([])
   const locked = !props.writable
+  const pending = props.busy !== null
   const saving = props.busy === (props.busyKey ?? props.field)
 
   React.useEffect(() => {
@@ -167,7 +173,7 @@ function useSelectMenuState(React: ReactLike, props: SelectMenuProps): SelectMen
   const choose = (next: SilenceMode): void => {
     setOpen(false)
     trigger.current?.focus()
-    if (next !== props.value) props.onChange(next)
+    if (!locked && !pending && next !== props.value) props.onChange(next)
   }
 
   const move = (delta: number): void => {
@@ -186,6 +192,7 @@ function useSelectMenuState(React: ReactLike, props: SelectMenuProps): SelectMen
     trigger,
     items,
     locked,
+    pending,
     saving,
     choose,
     move,
@@ -198,6 +205,7 @@ function renderSelectTrigger(
   props: SelectMenuProps,
   state: SelectMenuState,
 ): unknown {
+  const valueId = `${state.menuId}-value`
   return React.createElement(
     'button',
     {
@@ -206,16 +214,24 @@ function renderSelectTrigger(
       className: 'ddn-select',
       'data-ddn-setting': props.field,
       'aria-label': props.label,
+      'aria-describedby':
+        props.descriptionId === undefined ? valueId : `${valueId} ${props.descriptionId}`,
       'aria-haspopup': 'listbox',
       'aria-expanded': state.open ? 'true' : 'false',
       'aria-controls': state.menuId,
+      'aria-busy': state.saving || undefined,
+      'aria-disabled': state.pending || undefined,
       disabled: state.locked,
       onClick: () => {
-        if (state.locked || state.saving) return
+        if (state.locked || state.pending) return
         state.setOpen((current) => !current)
       },
       onKeyDown: (event: KeyboardEvent) => {
-        if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+        if (
+          !state.locked &&
+          !state.pending &&
+          (event.key === 'ArrowDown' || event.key === 'ArrowUp')
+        ) {
           event.preventDefault()
           state.setOpen(true)
         } else if (event.key === 'Escape') {
@@ -223,7 +239,11 @@ function renderSelectTrigger(
         }
       },
     },
-    React.createElement('span', { className: 'ddn-select__value' }, SILENCE_LABELS[props.value]),
+    React.createElement(
+      'span',
+      { id: valueId, className: 'ddn-select__value' },
+      SILENCE_LABELS[props.value],
+    ),
     renderChevron(React),
   )
 }
@@ -246,6 +266,7 @@ function renderSelectOption(
       className: 'ddn-menu__item',
       role: 'option',
       'aria-selected': option.value === props.value ? 'true' : 'false',
+      'aria-disabled': state.locked || state.pending || undefined,
       tabIndex: index === state.active ? 0 : -1,
       onClick: () => state.choose(option.value),
       onKeyDown: (event: KeyboardEvent) => {

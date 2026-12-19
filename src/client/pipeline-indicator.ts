@@ -29,6 +29,10 @@ const BROWSER_LIMITS = {
   unsupported: { zh: '当前浏览器不支持通知', en: 'This browser does not support notifications' },
   checking: { zh: '正在连接浏览器通知管线', en: 'Connecting the browser notification pipeline' },
   offline: { zh: '浏览器通知连接中断', en: 'The browser notification stream is disconnected' },
+  unconfirmed: {
+    zh: '浏览器通知就绪状态尚未确认',
+    en: 'Browser notification readiness has not been confirmed',
+  },
   'not-ready': {
     zh: '当前浏览器暂时无法显示通知',
     en: 'This browser temporarily cannot show notifications',
@@ -98,6 +102,10 @@ function browserLimit(state: PipelineIndicatorInput, browserOn: boolean): Browse
   return state.page.connection === 'online' ? null : state.page.connection
 }
 
+function isPending(limit: BrowserLimit | null): boolean {
+  return limit === 'checking' || limit === 'unconfirmed'
+}
+
 function remoteIndicator(limit: BrowserLimit | null): Indicator {
   if (limit === null) return { tone: 'ok', label: join(COPY.remote, COPY.browserReady) }
   if (limit === 'default' || limit === 'denied') {
@@ -107,7 +115,7 @@ function remoteIndicator(limit: BrowserLimit | null): Indicator {
     }
   }
   return {
-    tone: limit === 'checking' ? 'warn' : 'error',
+    tone: isPending(limit) ? 'warn' : 'error',
     label: join(COPY.remote, BROWSER_LIMITS[limit]),
   }
 }
@@ -144,7 +152,7 @@ function localOrUnknownIndicator(limit: BrowserLimit | null, native: NativeLane)
         : COPY.browserOnly
       : BROWSER_LIMITS[limit]
   return {
-    tone: limit === null || limit === 'checking' || native === 'unknown' ? 'warn' : 'error',
+    tone: limit === null || isPending(limit) || native === 'unknown' ? 'warn' : 'error',
     label: join(headline, reason),
   }
 }

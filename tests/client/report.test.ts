@@ -2,7 +2,7 @@
 // Copyright (C) 2026 苏拾柒 and 沐云Mvyvn
 
 import { describe, expect, it, vi } from 'vitest'
-import { postPageReport, reconnectRequested } from '../../src/client/report.ts'
+import { postPageReport } from '../../src/client/report.ts'
 import { CLIENT_HEADER, CLIENT_HEADER_VALUE, type PageReport } from '../../src/shared/contract.ts'
 
 const report: PageReport = {
@@ -17,6 +17,8 @@ const report: PageReport = {
   browserReady: true,
 }
 
+const unconfirmed = { status: 'failed', reconnect: false }
+
 function response(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
     status,
@@ -26,21 +28,19 @@ function response(body: unknown, status = 200): Response {
 
 describe('postPageReport', () => {
   it('sends the client header and asks for a reconnect when the host does', async () => {
-    const fetchImpl = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) =>
+    const fetchImpl = vi.fn<typeof fetch>(async () =>
       response({ accepted: true, stream: 'reconnect' }),
     )
-    const result = await postPageReport(report, {
-      fetchImpl: fetchImpl as unknown as typeof fetch,
-    })
-    expect(result).toEqual({ reconnect: true })
-    const init = fetchImpl.mock.calls[0]?.[1] as RequestInit
-    expect(init.method).toBe('POST')
-    expect((init.headers as Record<string, string>)[CLIENT_HEADER]).toBe(CLIENT_HEADER_VALUE)
-    expect(init.keepalive).toBeFalsy()
+    const result = await postPageReport(report, { fetchImpl })
+    expect(result).toEqual({ status: 'accepted', reconnect: true })
+    const init = fetchImpl.mock.calls[0]?.[1]
+    expect(init?.method).toBe('POST')
+    expect(new Headers(init?.headers).get(CLIENT_HEADER)).toBe(CLIENT_HEADER_VALUE)
+    expect(init?.keepalive).toBeFalsy()
   })
 
-  it('keeps only bounded diagnostics on an accepted report and preserves reconnect', async () => {
-    const fetchImpl = vi.fn(async () =>
+  it('keeps only bounded diagnostics from an accepted report', async () => {
+    const fetchImpl = async () =>
       response({
         accepted: true,
         stream: 'reconnect',
@@ -50,101 +50,82 @@ describe('postPageReport', () => {
           defaultFocusGateEnabled: false,
           ignored: 'extra',
         },
-      }),
-    )
+      })
     expect(await postPageReport(report, { fetchImpl })).toEqual({
+      status: 'accepted',
       reconnect: true,
       diagnostics: { access: 'local', native: 'blocked', defaultFocusGateEnabled: false },
     })
   })
 
-  it.each([
-    { accepted: false, diagnostics: { access: 'local', native: 'ready' } },
-    { accepted: true, diagnostics: { access: 'other', native: 'ready' } },
-    { accepted: true, diagnostics: { access: 'remote', native: 'other' } },
-    { accepted: true, diagnostics: { access: 'remote' } },
-  ])('does not use refused or unrecognized diagnostics', async (body) => {
-    expect(await postPageReport(report, { fetchImpl: async () => response(body) })).toEqual({
+  it('distinguishes the normal stale response from an unsuccessful report', async () => {
+    const fresh = async () => response({ accepted: true })
+    const stale = async () =>
+      response({
+        accepted: false,
+        reason: 'stale',
+        stream: 'reconnect',
+        diagnostics: { access: 'local', native: 'ready' },
+      })
+    const full = async () => response({ accepted: false, reason: 'capacity' })
+    expect(await postPageReport(report, { fetchImpl: fresh })).toEqual({
+      status: 'accepted',
       reconnect: false,
     })
+    expect(await postPageReport(report, { fetchImpl: stale })).toEqual({
+      status: 'stale',
+      reconnect: true,
+    })
+    expect(await postPageReport(report, { fetchImpl: full })).toEqual(unconfirmed)
+  })
+
+  it.each([
+    { access: 'other', native: 'ready' },
+    { access: 'remote', native: 'other' },
+    { access: 'remote' },
+  ])('ignores unrecognized diagnostics without discarding an accepted response', async (body) => {
+    expect(
+      await postPageReport(report, {
+        fetchImpl: async () => response({ accepted: true, diagnostics: body }),
+      }),
+    ).toEqual({ status: 'accepted', reconnect: false })
   })
 
   it('ignores unrecognized focus defaults without losing valid pipeline diagnostics', async () => {
     const fetchImpl = async () =>
       response({
         accepted: true,
-        diagnostics: { access: 'local', native: 'ready', defaultFocusGateEnabled: 'false' },
+        diagnostics: { access: 'remote', native: 'blocked', defaultFocusGateEnabled: 'false' },
       })
     expect(await postPageReport(report, { fetchImpl })).toEqual({
+      status: 'accepted',
       reconnect: false,
-      diagnostics: { access: 'local', native: 'ready' },
+      diagnostics: { access: 'remote', native: 'blocked' },
     })
   })
 
-  it('treats a plain acknowledgement as no request', async () => {
-    const fetchImpl = vi.fn(async () => response({ accepted: true }))
-    expect(
-      await postPageReport(report, { fetchImpl: fetchImpl as unknown as typeof fetch }),
-    ).toEqual({ reconnect: false })
-  })
-
-  it('never asks for a reconnect on a failed or unreadable answer', async () => {
-    const failed = vi.fn(async () => response({ stream: 'reconnect' }, 500))
-    expect(await postPageReport(report, { fetchImpl: failed as unknown as typeof fetch })).toEqual({
-      reconnect: false,
-    })
-    const garbage = vi.fn(async () => new Response('nope', { status: 200 }))
-    expect(await postPageReport(report, { fetchImpl: garbage as unknown as typeof fetch })).toEqual(
-      {
-        reconnect: false,
-      },
-    )
-    const thrown = vi.fn(async () => {
+  it('does not reconnect on failed or unreadable answers or an unknown acknowledgement', async () => {
+    const failed = async () => response({ stream: 'reconnect' }, 500)
+    const garbage = async () => new Response('nope', { status: 200 })
+    const unknown = async () => response({ stream: 'reconnect' })
+    const thrown = async () => {
       throw new Error('offline')
-    })
-    expect(await postPageReport(report, { fetchImpl: thrown as unknown as typeof fetch })).toEqual({
-      reconnect: false,
-    })
+    }
+    for (const fetchImpl of [failed, garbage, unknown, thrown]) {
+      expect(await postPageReport(report, { fetchImpl })).toEqual(unconfirmed)
+    }
   })
 
-  it('keeps a keepalive report independent of a timeout timer', async () => {
-    const fetchImpl = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) =>
-      response({ accepted: true }),
-    )
-    await postPageReport(report, {
-      keepalive: true,
-      fetchImpl: fetchImpl as unknown as typeof fetch,
-    })
-    const init = fetchImpl.mock.calls[0]?.[1] as RequestInit
-    expect(init.keepalive).toBe(true)
-    expect(init.signal).toBeUndefined()
-  })
-
-  it('does not read the body of an unload report', async () => {
+  it('does not read the body or allocate a timeout for an unload report', async () => {
     const json = vi.fn(async () => ({ accepted: true, stream: 'reconnect' }))
-    const fetchImpl = vi.fn(async () => {
+    const fetchImpl = vi.fn<typeof fetch>(async () => {
       const answer = response({ accepted: true, stream: 'reconnect' })
-      Object.assign(answer, { json })
-      return answer
+      return Object.assign(answer, { json })
     })
-    // There is no page left to reconnect, so the answer is not parsed.
-    expect(
-      await postPageReport(report, {
-        keepalive: true,
-        fetchImpl: fetchImpl as unknown as typeof fetch,
-      }),
-    ).toEqual({ reconnect: false })
+    expect(await postPageReport(report, { fetchImpl, keepalive: true })).toEqual(unconfirmed)
+    const init = fetchImpl.mock.calls[0]?.[1]
+    expect(init?.keepalive).toBe(true)
+    expect(init?.signal).toBeUndefined()
     expect(json).not.toHaveBeenCalled()
-  })
-})
-
-describe('reconnectRequested', () => {
-  it('accepts only the explicit request', () => {
-    expect(reconnectRequested({ stream: 'reconnect' })).toBe(true)
-    expect(reconnectRequested({ accepted: true })).toBe(false)
-    expect(reconnectRequested({ stream: 'other' })).toBe(false)
-    expect(reconnectRequested(null)).toBe(false)
-    expect(reconnectRequested('reconnect')).toBe(false)
-    expect(reconnectRequested(undefined)).toBe(false)
   })
 })

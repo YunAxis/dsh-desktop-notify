@@ -25,7 +25,7 @@ function makeTab(values: Map<string, string>, byte: number) {
     })
     window.dispatchEvent(event)
   }
-  return { window: window as unknown as ReceiverWindow, notify }
+  return { window: window as unknown as ReceiverWindow & EventTarget, notify }
 }
 
 describe('browser receiver scope', () => {
@@ -64,6 +64,33 @@ describe('browser receiver scope', () => {
     values.set(key, replacement)
     tab.notify(key)
     expect(onChange).toHaveBeenCalledTimes(2)
+  })
+
+  it('recovers a committed group after an initial write fails and rereads it on cached page restore', () => {
+    const values = new Map<string, string>()
+    const tab = makeTab(values, 1)
+    const set = vi.spyOn(tab.window.localStorage, 'setItem').mockImplementationOnce(() => {
+      throw new Error('not writable yet')
+    })
+    const onChange = vi.fn()
+    const receiver = createReceiver(tab.window, onChange)
+    expect(receiver.current()).toBeUndefined()
+    const id = `r_${'02'.repeat(16)}`
+    values.set(key, id)
+    tab.notify(key)
+    expect(receiver.current()).toBe(id)
+    expect(onChange).toHaveBeenCalledOnce()
+    values.clear()
+    const restore = () =>
+      tab.window.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: true }))
+    restore()
+    expect(receiver.current()).toBeUndefined()
+    expect(set).toHaveBeenCalledOnce()
+    receiver.dispose()
+    values.set(key, id)
+    restore()
+    expect(onChange).toHaveBeenCalledTimes(2)
+    set.mockRestore()
   })
 
   it('falls back to page-local grouping if site storage is denied', () => {

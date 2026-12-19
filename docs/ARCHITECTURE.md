@@ -72,7 +72,7 @@ Windows Firefox 的已验证组合中，`alerts.useSystemBackend.windows.notific
 
 一条事件不会跨 lane 补发。浏览器线写入 SSE 成功即视为送达；写入失败按 `dropped` 计数并记日志，不用第二条原生通知掩盖。
 
-Web 的服务工作线程后备使用 `/dnotify/` 专用作用域，不接管 DSH 根页面。页面只接收经当前注册确认的工作线程消息；旧版根作用域注册不会被新版自动修改或移除。所有标签页关闭后没有 SSE，工作线程不接收新通知；若已显示的持久通知还收到 `notificationclick`，可尝试 `Clients.openWindow` 打开一个 DSH 目标，不能恢复完整浏览器会话。页面上报的地址只包含 pathname，不上传查询串和片段。
+Web 的服务工作线程后备使用 `/dnotify/` 专用作用域，不接管 DSH 根页面。页面只接收经当前注册确认的工作线程消息；旧版根作用域注册不会被新版自动修改或移除。所有标签页关闭后没有 SSE，工作线程不接收新通知；若已显示的持久通知还收到 `notificationclick`，可尝试 `Clients.openWindow` 打开一个 DSH 目标，不能恢复完整浏览器会话。上报协议为兼容旧宿主保留 pathname，不上传查询串和片段。新宿主不保存 pathname。
 
 ### 点击结果的归属
 
@@ -91,7 +91,8 @@ Web 的服务工作线程后备使用 `/dnotify/` 专用作用域，不接管 DS
 - 数据路由要求有效的 DSH owner Peer、同源来源与路由规定的客户端头；Peer 撤销会关闭已有 SSE。同源比较接受宿主监听 origin 与 DSH WebApp 对外公告的 origin（`webApp.getAdvertisedUrl`，回退 `webStartup.publicUrl` 或绑定 origin）；反向代理必须保留 Host，或用 DSH 的 `--public-url`/`--trusted-host` 配置公开 origin。本机写路由把任何 `Forwarded`/`X-Real-IP`/`X-Forwarded-*` 头都视为远程；SSH 隧道与不写头的最小代理在协议层仍是本机等价，需要在部署上限制。所有 `/dnotify` 路由与客户端端点都按 origin 根路径注册和请求；DSH Web 必须直接挂在根路径，带前缀的反向代理部署不在支持范围内（挂载前缀会让 SSE、ack、report、SW 一起 404）。DSH 0.2.2-rc.2 起路由的 `auth` 由宿主的 `webserver/authorize` 在 handler 之前裁决；0.2.2-rc.1 没有该参数，因此兼容下限是 `0.2.2-rc.2`。适配版本 `0.3.0-rc.4` 保留 `webserver/authorize`、路由 `auth` 和传给处理器的可选 `PeerScope`，兼容上界仍为 `0.3.1`；自检按 `includePrerelease` 接受预发布版本。guard 另外拒绝“required 但没有 Peer”的请求。
 - 令牌密钥只存在宿主状态目录，权限 0600；不写入日志、通知或账本。读取时先 `lstat` 拒绝符号链接与非普通文件，再按描述符比对设备/文件标识与硬链接数；POSIX 上校验属主与 0600 权限，状态目录先校验，暴露给组或其他用户的旧密钥直接轮换，不能通过收权限恢复可信状态。
 - 所有内部目标都使用同一个无状态的深链构造器：保留 DSH 对外公告的 origin（回退监听 origin）和目标片段，不保留查询串、旧片段或用户信息。已认证页面仍可通过 SSE 切换；新标签或系统启动的浏览器没有有效会话时，由 DSH 认证，不自动登录。`/status.entryUrl` 保留为 `false` 以兼容旧读者，`selfCheck` 的 `entry-url` 检查报告可用的浏览器 origin。
-- 页面上报回执包含本页 `diagnostics.access`、`diagnostics.native` 和宿主默认 `diagnostics.defaultFocusGateEnabled`，不含地址或其他页的信息。宿主按本页请求判定来源，按部署策略与探测缓存判定原生后备。其他页面可限制原生后备，不改变本页来源。客户端忽略旧回执，断流或丢失回执时保留来源并清除原生可用性。
+- SSE 重连使旧登记失效，客户端以 `reportAfter` 标明连接前已发出的上报序号。宿主忽略不高于该序号的上报。分组改变时心跳不继承旧接收端的焦点。宿主复用只读投递快照，登记、连接或默认值变化时失效，在线和焦点时效按每次投递计算。
+- 页面上报回执返回本页来源、原生后备状态和宿主默认门控，不含地址或其他页的信息。新连接或页面恢复接收资格后，收到有效登记回执才显示浏览器就绪。断流或丢失回执保留来源和宿主默认，清除原生可用性。原生状态查询只读最近探测与显示结果，不运行平台后端。
 
 协议细节在实现阶段进入 `src/shared` 与路由测试，本文只固定边界。
 

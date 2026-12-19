@@ -34,7 +34,11 @@ import {
 } from './page-notify.ts'
 import { createPagePipeline } from './page-pipeline.ts'
 import { installPermissionPrompt } from './permission-prompt.ts'
-import { readPermissionState, watchPermission } from './permission-state.ts'
+import {
+  readPermissionState,
+  requestNotificationPermission,
+  watchPermission,
+} from './permission-state.ts'
 import { createPresence, type Presence } from './presence.ts'
 import { raiseDesktopWindow } from './raise.ts'
 import { createReceiver } from './receiver.ts'
@@ -118,15 +122,33 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
     // The beat keeps the delivery window open on the web host and carries
     // input for the silence decision in both runtimes.
     send: (report, keepalive) => {
+      if (!keepalive) pipeline.sent(report)
       void postPageReport(report, { keepalive }).then((result) => {
         if (disposed || keepalive) return
-        pipeline.receive(report.seq, result.diagnostics ?? null)
-        if (result.reconnect) requestReconnect()
+        if (pipeline.receive(report.seq, result)) requestReconnect()
       })
     },
   })
   refreshPresence = presence.refresh
-  const stopPreferenceReporting = browserPreferences.subscribe(presence.refresh)
+  let desktopPermissionRequested = false
+  const prepareDesktopPermission = (): void => {
+    if (
+      runtime !== 'desktop' ||
+      desktopPermissionRequested ||
+      !browserPreferences.get().browserEnabled ||
+      readPermissionState() !== 'default'
+    ) {
+      return
+    }
+    // Electron can grant this without a gesture. Run once at load or first opt-in.
+    desktopPermissionRequested = true
+    void requestNotificationPermission().then(presence.refresh, presence.refresh)
+  }
+  const stopPreferenceReporting = browserPreferences.subscribe(() => {
+    presence.refresh()
+    prepareDesktopPermission()
+  })
+  prepareDesktopPermission()
 
   const retirePageLane = (reason: PageNotificationFailure): void => {
     // A surface that cannot construct a notification would swallow every
@@ -143,20 +165,6 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
       pipeline.setBrowserReady(true)
       refreshPresence()
     }, PAGE_LANE_RETRY_MS)
-  }
-
-  if (
-    runtime === 'desktop' &&
-    browserPreferences.get().browserEnabled &&
-    typeof Notification !== 'undefined' &&
-    Notification.permission === 'default'
-  ) {
-    // Electron's permission handler grants non-media permissions, but the
-    // renderer still starts at `default`. One request at load makes the
-    // page-level notification lane usable without a polling loop.
-    void Notification.requestPermission().then(() => {
-      refreshPresence()
-    })
   }
 
   const pageNotifier: PageNotifier = createPageNotifier({
@@ -236,16 +244,17 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
 
   const stream = createEventStream({
     pageId,
+    getReportSeq: () => presence.seq,
     document,
     window,
     onChatGptCheck: (check, signal) => {
       void confirmChatGptRelogin(check, pageId, signal)
     },
     onState: (state) => {
-      if (state === 'closed') pipeline.setConnection('offline', presence.seq)
+      if (state === 'closed') pipeline.close(presence.seq)
     },
     onHello: (hello) => {
-      pipeline.setConnection('online')
+      pipeline.hello(presence.seq)
       // Re-announce after a reconnect: a delivery decision must not depend on
       // a report that only happened before the connection dropped.
       if (helloCount === 0) presence.reportNow()
@@ -336,9 +345,9 @@ export async function presentDelivery(
   // Notification, but the click stays in the page and can switch the session.
   const pageResult = pageNotifier.show(delivery)
   if (pageResult.shown) return
-  if (runtime === 'web' && pageResult.reason === 'show-failed' && worker !== null) {
-    const fallback = await worker.show(delivery, enabled)
-    if (fallback.shown) return
-  }
-  if (enabled()) onUnavailable(pageResult.reason)
+  const result =
+    runtime === 'web' && pageResult.reason === 'show-failed' && worker !== null
+      ? await worker.show(delivery, enabled)
+      : pageResult
+  if (!result.shown && enabled()) onUnavailable(result.reason)
 }

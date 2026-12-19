@@ -261,6 +261,36 @@ describe('createEventStream', () => {
     }
   })
 
+  it('takes a fresh report sequence once per connection attempt', async () => {
+    vi.useFakeTimers()
+    let reportSeq = 2
+    const getReportSeq = vi.fn(() => reportSeq)
+    const fetchImpl = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response(null, { status: 503 }))
+      .mockResolvedValueOnce(new Response(null, { status: 401 }))
+    const stream = createEventStream({
+      pageId: 'p_0123456789abcdef',
+      getReportSeq,
+      fetchImpl,
+      document: new FakeDocument() as unknown as Document,
+      window: new FakeWindow() as unknown as Window,
+      onDelivery: vi.fn(),
+    })
+    stream.start()
+    try {
+      expect(getReportSeq).toHaveBeenCalledOnce()
+      expect(String(fetchImpl.mock.calls[0]?.[0])).toContain('&seq=1&reportAfter=2')
+      reportSeq = 9
+      await vi.advanceTimersByTimeAsync(1_000)
+      expect(getReportSeq).toHaveBeenCalledTimes(2)
+      expect(String(fetchImpl.mock.calls[1]?.[0])).toContain('&seq=2&reportAfter=9')
+    } finally {
+      stream.dispose()
+      vi.useRealTimers()
+    }
+  })
+
   it.each(['headers', 'first bytes'] as const)(
     'bounds the wait for %s and reconnects',
     async (stall) => {

@@ -210,7 +210,7 @@ describe('decideLane', () => {
     const local = page({ pageId: 'p_local', permission: 'denied' })
     for (const pages of [[], [local]]) {
       expect(
-        decideLane({ ...base, runtime: 'web', pages, nativeFallbackBlocked: true }),
+        decideLane({ ...base, runtime: 'web', pages, nativeFallbackBlocked: () => true }),
       ).toMatchObject({
         kind: 'blocked',
         reason: 'remote-native-blocked',
@@ -274,6 +274,43 @@ describe('decideLane', () => {
       kind: 'silent',
       reason: 'watching-tab',
     })
+  })
+
+  it.each(['session', 'tab'] as const)(
+    'honors a page-only opt-out inside one receiver in %s mode',
+    (mode) => {
+      const watcher = { ...focused, receiverId: 'r_shared', sessionId: 'session-target' }
+      const other = page({
+        pageId: 'p_other',
+        receiverId: watcher.receiverId,
+        focusGateEnabled: false,
+      })
+      const input = { ...base, runtime: 'web' as const, mode }
+      expect(decideLane({ ...input, pages: [watcher, other] })).toEqual({
+        kind: 'browser',
+        pageId: 'p_other',
+      })
+      expect(
+        decideLane({ ...input, pages: [watcher, { ...other, focusGateEnabled: true }] }),
+      ).toEqual({
+        kind: 'silent',
+        reason: mode === 'tab' ? 'watching-tab' : 'watching-session',
+      })
+    },
+  )
+
+  it('does not read deployment facts for a browser delivery or browser silence', () => {
+    let reads = 0
+    const nativeFallbackBlocked = () => {
+      reads += 1
+      return true
+    }
+    const input = { ...base, runtime: 'web' as const, nativeFallbackBlocked }
+    expect(decideLane({ ...input, mode: 'never' }).kind).toBe('browser')
+    expect(decideLane({ ...input, mode: 'tab' }).kind).toBe('silent')
+    expect(reads).toBe(0)
+    expect(decideLane({ ...input, pages: [] }).kind).toBe('blocked')
+    expect(reads).toBe(1)
   })
 
   it('never silences in never mode', () => {

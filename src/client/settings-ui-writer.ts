@@ -1,24 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 苏拾柒 and 沐云Mvyvn
 
-/**
- * Optimistic write state for the settings form.
- *
- * A switch stays optimistic only while the form still reports the value the
- * write started from. When the host snapshot moves, the snapshot is the
- * authority and the override is removed; otherwise a successful write would
- * mask every later change for the rest of the page's life.
- */
-
 import type { KindSetting, NotificationKind } from '../shared/kinds.ts'
 import type { ConfigFormLike, ConfigFormSnapshotLike } from './dsh-ctx.ts'
-import {
-  applyKindPatch,
-  hostValueOf,
-  normalizedTypes,
-  sameSetting,
-  withoutSettings,
-} from './settings-ui-model.ts'
+import { applyKindPatch, hostValueOf, normalizedTypes, sameSetting } from './settings-ui-model.ts'
 import type { PageFormLike, ReactLike } from './settings-ui-types.ts'
 
 interface SettingsWriteError {
@@ -40,127 +25,140 @@ export interface SettingsWriterOptions {
   readonly snapshot: ConfigFormSnapshotLike | null
 }
 
-interface WriteSettingOptions {
-  readonly form: PageFormLike | undefined
-  readonly fullForm: ConfigFormLike | null
+const SNAPSHOT_WAIT_MS = 5_000
+
+interface PendingWrite {
   readonly field: string
+  readonly key: string
+  readonly before: unknown
   readonly next: unknown
-  readonly busyKey: string
-  readonly optimisticKey: string
-  readonly baseline: { readonly current: Record<string, unknown> }
-  readonly setBusy: (value: string | null | ((current: string | null) => string | null)) => void
-  readonly setError: (value: string | null) => void
-  readonly setOptimistic: (
-    value:
-      | Record<string, unknown>
-      | ((current: Record<string, unknown>) => Record<string, unknown>),
-  ) => void
+  readonly revision: number | undefined
+  snapshotTimer?: ReturnType<typeof setTimeout>
 }
 
-function writeSetting(options: WriteSettingOptions): void {
-  options.setBusy(options.busyKey)
-  options.setError(null)
-  const clear = (): void => {
-    options.setBusy((current) => (current === options.busyKey ? null : current))
-  }
-  const revert = (): void => {
-    delete options.baseline.current[options.optimisticKey]
-    options.setOptimistic((current) => {
-      if (!(options.optimisticKey in current)) return current
-      const copy = { ...current }
-      delete copy[options.optimisticKey]
-      return copy
-    })
-  }
-  const operation =
-    options.form === undefined
-      ? options.fullForm?.set(options.field, options.next)
-      : options.form.mutate(
-          [{ op: 'set', path: [options.field], value: options.next }],
-          options.form.state.revision,
-        )
-  if (operation === undefined) {
-    clear()
-    revert()
-    options.setError('配置服务尚未就绪。')
-    return
-  }
-  void operation.then(
-    (ok) => {
-      clear()
-      if (!ok) {
-        revert()
-        options.setError('保存被宿主拒绝，请重试。')
-      }
-    },
-    () => {
-      clear()
-      revert()
-      options.setError('保存失败，请检查插件状态。')
-    },
+function stillAtWriteRevision(
+  write: PendingWrite,
+  state: PageFormLike['state'] | undefined,
+): boolean {
+  return (
+    write.revision !== undefined &&
+    state?.status !== 'unavailable' &&
+    state?.revision === write.revision
   )
 }
 
-/** Hold the optimistic overrides and expose one switch/kind write path. */
+/** One pending host mutation, independent of the browser preference store. */
 export function useSettingsWriter(
   React: ReactLike,
   options: SettingsWriterOptions,
 ): SettingsWriter {
-  const [busy, setBusy] = React.useState<string | null>(null)
+  const [write, setWrite] = React.useState<PendingWrite | null>(null)
   const [error, setError] = React.useState<SettingsWriteError | null>(null)
-  const [optimistic, setOptimistic] = React.useState<Record<string, unknown>>({})
-  const baseline = React.useRef<Record<string, unknown>>({})
-  const { form, fullForm, snapshot } = options
+  const inFlight = React.useRef<PendingWrite | null>(null)
+  const current = React.useRef(options)
+  current.current = options
+  const mounted = React.useRef(true)
+  const pageState = options.form?.state
 
   React.useEffect(() => {
-    if (snapshot === null || snapshot === undefined || snapshot.status !== 'ready') return
-    const known = baseline.current
-    const keys = Object.keys(known)
-    if (keys.length === 0) return
-    const host = snapshot.value ?? {}
-    const stale = keys.filter(
-      (key) => !(key in optimistic) || !sameSetting(hostValueOf(key, host), known[key]),
-    )
-    if (stale.length === 0) return
-    for (const key of stale) delete known[key]
-    setOptimistic((current) => withoutSettings(current, stale))
-  }, [snapshot, optimistic])
+    mounted.current = true
+    return () => {
+      mounted.current = false
+      clearTimeout(inFlight.current?.snapshotTimer)
+      inFlight.current = null
+    }
+  }, [])
 
-  const value = snapshot?.value ?? {}
-  const types = (optimistic.types as readonly KindSetting[] | undefined) ?? normalizedTypes(value)
+  React.useEffect(() => {
+    const pending = inFlight.current
+    if (pending?.snapshotTimer !== undefined && !stillAtWriteRevision(pending, pageState)) {
+      clearTimeout(pending.snapshotTimer)
+      inFlight.current = null
+      setWrite(null)
+    }
+  }, [pageState])
 
-  const write = (
+  const submit = (
     field: string,
-    next: unknown,
-    busyKey: string = field,
-    optimisticKey: string = field,
+    key: string,
+    update: (value: Readonly<Record<string, unknown>>) => unknown,
   ): void => {
-    writeSetting({
-      form,
-      fullForm,
-      field,
-      next,
-      busyKey,
-      optimisticKey,
-      baseline,
-      setBusy,
-      setError: (message) => setError(message === null ? null : { field, message }),
-      setOptimistic,
-    })
+    // Guard synchronously: the UI may not yet have rendered the busy state.
+    if (!mounted.current || inFlight.current !== null) return
+    const { form, fullForm, snapshot } = current.current
+    try {
+      const base = form?.state ?? fullForm?.getSnapshot() ?? snapshot
+      if (base?.status !== 'ready' || !base.writable) return
+      const value = base.value ?? {}
+      const before = hostValueOf(field, value)
+      const next = update(value)
+      if (sameSetting(before, next)) return
+      const pending: PendingWrite = {
+        field,
+        key,
+        before,
+        next,
+        revision: base.revision,
+      }
+      inFlight.current = pending
+      setWrite(pending)
+      setError(null)
+      const finish = (message: string | null): void => {
+        if (inFlight.current !== pending) return
+        inFlight.current = null
+        setWrite(null)
+        if (message !== null) setError({ field, message })
+      }
+      const ops = [{ op: 'set', path: [field], value: next }] as const
+      const operation =
+        form !== undefined
+          ? form.mutate(ops, base.revision)
+          : fullForm?.mutate !== undefined
+            ? fullForm.mutate(ops, base.revision)
+            : fullForm?.set(field, next)
+      if (operation === undefined) {
+        finish('配置服务尚未就绪。')
+        return
+      }
+      void operation.then(
+        (accepted) => {
+          if (inFlight.current !== pending) return
+          if (!accepted) {
+            finish('保存被宿主拒绝，请重试。')
+          } else if (
+            form !== undefined &&
+            stillAtWriteRevision(pending, current.current.form?.state)
+          ) {
+            // The Host accepted the edit; its new revision may not have rendered yet.
+            pending.snapshotTimer = setTimeout(() => {
+              finish('宿主已接受更改，但配置未刷新。请重新打开设置。')
+            }, SNAPSHOT_WAIT_MS)
+          } else {
+            finish(null)
+          }
+        },
+        () => finish('保存失败，请检查插件状态。'),
+      )
+    } catch {
+      inFlight.current = null
+      setWrite(null)
+      setError({ field, message: '保存失败，请检查插件状态。' })
+    }
   }
 
-  const setSwitch = (field: string, next: boolean): void => {
-    baseline.current[field] = hostValueOf(field, value)
-    setOptimistic((current) => ({ ...current, [field]: next }))
-    write(field, next)
+  const optimistic =
+    write !== null &&
+    sameSetting(hostValueOf(write.field, options.snapshot?.value ?? {}), write.before)
+      ? { [write.field]: write.next }
+      : {}
+  return {
+    busy: write?.key ?? null,
+    error,
+    optimistic,
+    setSwitch: (field, next) => submit(field, field, () => next),
+    setKind: (kind, patch) =>
+      submit('types', `types:${kind}`, (value) =>
+        applyKindPatch(normalizedTypes(value), kind, patch),
+      ),
   }
-
-  const setKind = (kind: NotificationKind, patch: Partial<Omit<KindSetting, 'kind'>>): void => {
-    const next = applyKindPatch(types, kind, patch)
-    baseline.current.types = hostValueOf('types', value)
-    setOptimistic((current) => ({ ...current, types: next }))
-    write('types', next, `types:${kind}`, 'types')
-  }
-
-  return { busy, error, optimistic, setSwitch, setKind }
 }

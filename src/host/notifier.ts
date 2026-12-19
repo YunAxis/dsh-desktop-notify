@@ -32,7 +32,8 @@ import { DESKTOP_OPEN_URL } from './desktop.ts'
 import type { LoggerLike } from './dsh.ts'
 import type { DeepLink } from './entry-url.ts'
 import type { Metrics } from './metrics.ts'
-import type { NotificationBackend, NotificationItem } from './native/backend.ts'
+import type { BackendResult, NotificationBackend, NotificationItem } from './native/backend.ts'
+import { isInconclusiveProbe } from './native-readiness.ts'
 import type { PageRegistry } from './page-registry.ts'
 import type { SseHub } from './sse-channel.ts'
 import type { TokenService } from './token.ts'
@@ -40,10 +41,12 @@ import type { TokenService } from './token.ts'
 /** The native channel as the notifier sees it. */
 export interface NativePort {
   readonly backend: NotificationBackend | null
-  /** Both the listener and advertised entry use a loopback authority. */
-  allowFallback(): boolean
-  /** Probe once (cached by the caller) and report whether `show` can work. */
-  ensureAvailable(): Promise<boolean>
+  /** Whether the current deployment or earlier remote traffic blocks native fallback. */
+  fallbackBlocked(): boolean
+  /** Read or perform the delivery probe, independently of show observations. */
+  ensureAvailable(): Promise<BackendResult>
+  /** Show once and record what the backend actually reported. */
+  show(item: NotificationItem): Promise<BackendResult>
 }
 
 /** Dependencies of the notifier. */
@@ -189,19 +192,15 @@ function activationUrlFor(
   return `${deps.origin().replace(/\/+$/, '')}/dnotify/activate?t=${encodeURIComponent(token)}`
 }
 
-function isNativeFallbackBlocked(deps: NotifierDeps): boolean {
-  return deps.registry.remoteObserved || !deps.native.allowFallback()
-}
-
 async function showNative(
   deps: NotifierDeps,
   intent: NotificationIntent,
   item: NotificationItem,
   backend: NotificationBackend,
   laneReason: NativeReason,
-): Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: string }> {
-  const available = await deps.native.ensureAvailable()
-  if (isNativeFallbackBlocked(deps)) {
+): Promise<BackendResult> {
+  const probe = await deps.native.ensureAvailable()
+  if (deps.native.fallbackBlocked()) {
     deps.metrics.increment('dropped')
     deps.log.debug(
       { kind: intent.kind, reason: 'remote-native-blocked' },
@@ -209,22 +208,20 @@ async function showNative(
     )
     return { ok: false, reason: 'remote-native-blocked' }
   }
-  if (!available) {
-    // A Windows probe performs an extra PowerShell start and can fail
-    // transiently. Dropping on that first answer loses a real event even
-    // though the following `show` may work; only a probe-level exception gets
-    // one show attempt. Non-zero helper exits, spawn errors, disabled
-    // notifications, broken identities and missing helpers are definitive:
-    // showing would either silently do nothing or spawn the same broken helper
-    // for every event.
-    const probeReason = backend.unavailable?.() ?? 'probe-failed'
-    const transientWindowsProbe = backend.kind === 'win32-toast' && probeReason === 'probe-failed'
-    if (!transientWindowsProbe) {
+  if (!deps.config.native) {
+    deps.metrics.increment('dropped')
+    deps.log.debug({ kind: intent.kind, reason: 'native-disabled' }, 'delivery.native-dropped')
+    return { ok: false, reason: 'native-disabled' }
+  }
+  if (!probe.ok) {
+    // An inconclusive Windows probe permits one show for this intent. An OS
+    // setting, registration, or helper failure is not retried as a show.
+    if (!isInconclusiveProbe(backend, probe.reason)) {
       deps.metrics.increment('dropped')
-      deps.log.warn({ reason: probeReason, lane: laneReason }, 'delivery.native-disabled')
+      deps.log.warn({ reason: probe.reason, lane: laneReason }, 'delivery.native-disabled')
       return { ok: false, reason: 'unavailable' }
     }
-    deps.log.warn({ reason: probeReason, lane: laneReason }, 'delivery.native-probe-failed')
+    deps.log.warn({ reason: probe.reason, lane: laneReason }, 'delivery.native-probe-failed')
   }
   // The first Windows probe is what learns whether `dsh://` exists. The item
   // was assembled before that probe, so re-read the status here and drop a
@@ -236,7 +233,7 @@ async function showNative(
     backend.launchStatus?.() === 'unavailable'
       ? { ...item, activationUrl: null }
       : item
-  const result = await backend.show(shownItem)
+  const result = await deps.native.show(shownItem)
   if (!result.ok) {
     deps.metrics.increment('dropped')
     deps.log.warn(
@@ -337,7 +334,7 @@ function resolve(
     mode: setting.silence,
     browser: deps.config.browser,
     pages: deps.registry.deliveryPages(),
-    nativeFallbackBlocked: isNativeFallbackBlocked(deps),
+    nativeFallbackBlocked: () => deps.native.fallbackBlocked(),
     now: deps.now(),
   })
 

@@ -52,13 +52,7 @@ function guard(
         sendProblem(res, 'forbidden', '需要已认证的 DSH 所有者会话。', spec.path)
         return
       }
-      let allowedOrigin: string | undefined
-      try {
-        allowedOrigin = origin?.()
-      } catch {
-        allowedOrigin = undefined
-      }
-      if (!isSameOrigin(req, allowedOrigin)) {
+      if (!isSameOrigin(req, origin)) {
         sendProblem(res, 'origin-mismatch', '请求来源与当前实例不一致。', spec.path)
         return
       }
