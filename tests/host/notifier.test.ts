@@ -34,6 +34,7 @@ const logger: LoggerLike = {
 const config: PluginConfig = {
   browser: true,
   silence: 'session',
+  defaultFocusGateEnabled: true,
   native: true,
   debug: false,
   api: true,
@@ -55,7 +56,11 @@ function setup(
 ) {
   let current = runtime
   let nowMs = NOW
-  const registry = new PageRegistry({ now: () => nowMs })
+  const settings = { ...config, ...overrides }
+  const registry = new PageRegistry({
+    now: () => nowMs,
+    getDefaultFocusGateEnabled: () => settings.defaultFocusGateEnabled,
+  })
   const send = vi.fn((_pageId: string, _delivery: Delivery) => true)
   const hub = {
     send,
@@ -89,7 +94,7 @@ function setup(
     deepLink,
     metrics,
     native,
-    config: { ...config, ...overrides },
+    config: settings,
     now: () => nowMs,
     log,
     runtime: () => current,

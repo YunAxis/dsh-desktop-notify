@@ -90,7 +90,8 @@ export interface PresenceOptions {
   readonly getPermission?: () => PagePermission
   readonly getBrowserReady?: () => boolean
   readonly getBrowserEnabled?: () => boolean
-  readonly getFocusGateEnabled?: () => boolean
+  /** Browser override, not the effective host default. */
+  readonly getFocusGateEnabled?: () => boolean | undefined
   readonly getClickReady?: () => boolean
   /** True once this page has held a stream; lets a restarted host ask for one. */
   readonly getResume?: () => boolean
@@ -193,6 +194,7 @@ export function createPresence(options: PresenceOptions): Presence {
     seq += 1
     lastReportMs = now()
     const receiverId = options.getReceiverId?.()
+    const focusGateEnabled = options.getFocusGateEnabled?.()
     // Query parameters and fragments may carry credentials or private routing state.
     const path = location.pathname.slice(0, PATH_MAX)
     options.send(
@@ -207,7 +209,7 @@ export function createPresence(options: PresenceOptions): Presence {
         permission: options.getPermission?.() ?? readNotificationPermission(),
         browserReady: options.getBrowserReady?.() ?? true,
         ...(options.getBrowserEnabled?.() === false ? { browserEnabled: false } : {}),
-        ...(options.getFocusGateEnabled?.() === false ? { focusGateEnabled: false } : {}),
+        ...(focusGateEnabled === undefined ? {} : { focusGateEnabled }),
         ...(receiverId === undefined ? {} : { receiverId }),
         ...(options.getClickReady?.() === false ? { clickReady: false } : {}),
         ...(options.getResume?.() === true ? { resume: true } : {}),

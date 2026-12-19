@@ -249,8 +249,9 @@ export interface PageReport {
   readonly permission?: PagePermission
   /** False when this page cannot present through the browser lane. */
   readonly browserReady?: boolean
-  /** Browser-profile choices, independent of permission and readiness. */
+  /** Browser-profile opt-out, independent of permission and readiness. */
   readonly browserEnabled?: boolean | undefined
+  /** Explicit browser override; omission inherits the current host default. */
   readonly focusGateEnabled?: boolean | undefined
   /** False for Windows Firefox where the active profile's click path is unknown. */
   readonly clickReady?: boolean | undefined
@@ -279,6 +280,8 @@ export type NativePipelineState = 'ready' | 'unchecked' | 'unavailable' | 'block
 export interface PagePipelineDiagnostics {
   readonly access: 'local' | 'remote'
   readonly native: NativePipelineState
+  /** Live host default; older hosts omit it. */
+  readonly defaultFocusGateEnabled?: boolean
 }
 
 /** Body of a successful page report; 200 even when the update is refused as stale. */

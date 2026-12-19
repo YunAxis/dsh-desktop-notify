@@ -26,6 +26,7 @@ const browserPreferences: BrowserPreferencesStore = {
   get: () => ({ browserEnabled: true, focusGateEnabled: true }),
   getPageOnly: () => ({ browserEnabled: false, focusGateEnabled: false }),
   set: () => 'saved',
+  resetFocusGate: () => 'saved',
   subscribe: () => () => undefined,
   dispose: () => undefined,
 }

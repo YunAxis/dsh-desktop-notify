@@ -164,6 +164,22 @@ body[data-ds-dark-theme] [data-ddn-ui] {
   gap: 0.5rem;
 }
 
+[data-ddn-ui] .ddn-pref-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  min-inline-size: 0;
+}
+
+[data-ddn-ui] .ddn-btn.ddn-follow-host[aria-disabled="true"] {
+  border-color: transparent;
+  background: transparent;
+  color: var(--ddn-text-2);
+  transform: none;
+  cursor: default;
+}
+
 [data-ddn-ui] .ddn-kind-grid {
   display: flex;
   flex-direction: column;

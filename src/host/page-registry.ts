@@ -29,7 +29,7 @@ import {
 } from '../shared/contract.ts'
 import { isPageId, type PageId } from '../shared/ids.ts'
 
-/** One page as the registry currently knows it. */
+/** One page with its effective settings at the time of the read. */
 export interface PageState {
   readonly pageId: PageId
   readonly seq: number
@@ -65,7 +65,8 @@ interface MutablePage {
   permission: PagePermission
   browserReady: boolean
   browserEnabled: boolean
-  focusGateEnabled: boolean
+  /** Undefined means the page inherits the live host default. */
+  focusGateOverride: boolean | undefined
   clickReady: boolean
   receiverId: string | undefined
   access: PageAccess
@@ -84,8 +85,16 @@ export type ReportResult =
 /** Options for a registry; `now` is injected so tests need no clock. */
 export interface PageRegistryOptions {
   readonly now: () => number
+  readonly getDefaultFocusGateEnabled?: () => boolean
   readonly maxPages?: number
   readonly idleMs?: number
+}
+
+function pageState(
+  { focusGateOverride, ...page }: MutablePage,
+  defaultFocusGateEnabled: boolean,
+): PageState {
+  return { ...page, focusGateEnabled: focusGateOverride ?? defaultFocusGateEnabled }
 }
 
 /** Upper bound on remembered pages. */
@@ -95,14 +104,21 @@ export const PAGE_ID_LIMIT = LIMITS.pagesMax
 export class PageRegistry {
   private readonly pages = new Map<PageId, MutablePage>()
   private readonly now: () => number
+  private readonly getDefaultFocusGateEnabled: () => boolean
   private readonly maxPages: number
   private readonly idleMs: number
   private sawRemote = false
 
   constructor(options: PageRegistryOptions) {
     this.now = options.now
+    this.getDefaultFocusGateEnabled = options.getDefaultFocusGateEnabled ?? (() => true)
     this.maxPages = options.maxPages ?? LIMITS.pagesMax
     this.idleMs = options.idleMs ?? LIMITS.pageIdleMs
+  }
+
+  /** The current host default, regardless of any report's override. */
+  get defaultFocusGateEnabled(): boolean {
+    return this.getDefaultFocusGateEnabled()
   }
 
   /** Number of remembered pages, attached or not. */
@@ -136,7 +152,7 @@ export class PageRegistry {
         permission: update.permission ?? 'granted',
         browserReady: update.browserReady ?? true,
         browserEnabled: update.browserEnabled ?? true,
-        focusGateEnabled: update.focusGateEnabled ?? true,
+        focusGateOverride: update.focusGateEnabled,
         clickReady: update.clickReady ?? true,
         receiverId: update.receiverId,
         access,
@@ -162,7 +178,7 @@ export class PageRegistry {
     existing.permission = update.permission ?? 'granted'
     existing.browserReady = update.browserReady ?? true
     existing.browserEnabled = update.browserEnabled ?? true
-    existing.focusGateEnabled = update.focusGateEnabled ?? true
+    existing.focusGateOverride = update.focusGateEnabled
     existing.clickReady = update.clickReady ?? true
     existing.receiverId = update.receiverId
     existing.access = access
@@ -199,7 +215,7 @@ export class PageRegistry {
       permission: 'unsupported',
       browserReady: false,
       browserEnabled: true,
-      focusGateEnabled: true,
+      focusGateOverride: undefined,
       clickReady: false,
       receiverId: undefined,
       access: local ? 'local' : 'remote',
@@ -224,18 +240,20 @@ export class PageRegistry {
   /** Read one page. */
   get(pageId: PageId): PageState | undefined {
     const page = this.pages.get(pageId)
-    return page === undefined ? undefined : { ...page }
+    return page === undefined ? undefined : pageState(page, this.defaultFocusGateEnabled)
   }
 
   /** All pages, ordered by id so status output is stable. */
   snapshot(): readonly PageState[] {
+    const defaultFocusGateEnabled = this.defaultFocusGateEnabled
     return [...this.pages.values()]
-      .map((page) => ({ ...page }))
+      .map((page) => pageState(page, defaultFocusGateEnabled))
       .sort((left, right) => (left.pageId < right.pageId ? -1 : left.pageId > right.pageId ? 1 : 0))
   }
 
   /** The registry's view of the pages delivery may choose from. */
   deliveryPages(): readonly DeliveryPage[] {
+    const defaultFocusGateEnabled = this.defaultFocusGateEnabled
     return [...this.pages.values()].map((page) => ({
       pageId: page.pageId,
       receiverId: page.receiverId,
@@ -249,7 +267,7 @@ export class PageRegistry {
       permission: page.permission,
       browserReady: page.browserReady,
       browserEnabled: page.browserEnabled,
-      focusGateEnabled: page.focusGateEnabled,
+      focusGateEnabled: page.focusGateOverride ?? defaultFocusGateEnabled,
       clickReady: page.clickReady,
     }))
   }

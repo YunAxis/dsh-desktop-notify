@@ -20,6 +20,8 @@ import {
 
 export { SILENCE_MODES, type SilenceMode } from '../shared/kinds.ts'
 
+const DEFAULT_FOCUS_GATE_ENABLED = true
+
 /**
  * Settings-page schema exposed to the DSH Loader.
  *
@@ -44,6 +46,10 @@ export const Config = Schema.object({
   // "the user did not set this" from "the loader filled in a default".
   silence: Schema.union(SILENCE_MODES)
     .description('逐项设置缺少时使用的默认静默档；未设置时使用各事件自身的默认档。')
+    .volatile(),
+  defaultFocusGateEnabled: Schema.boolean()
+    .default(DEFAULT_FOCUS_GATE_ENABLED)
+    .description('浏览器未单独设置时使用的聚焦门控默认值。')
     .volatile(),
   debug: Schema.boolean()
     .default(false)
@@ -79,6 +85,8 @@ export interface PluginConfig {
   readonly browser: boolean
   /** Fallback silence policy for a kind with no explicit row. */
   readonly silence: SilenceMode
+  /** Whether browsers without an override can silence notifications by focus. */
+  readonly defaultFocusGateEnabled: boolean
   /** Whether native delivery is enabled within the host-local boundary. */
   readonly native: boolean
   /** Extra diagnostic logging; never enables token logging. */
@@ -104,6 +112,7 @@ const ConfigSchema = z
     enabled: z.boolean().default(true),
     browser: z.boolean().default(true),
     silence: z.enum(SILENCE_MODES).default('session'),
+    defaultFocusGateEnabled: z.boolean().default(DEFAULT_FOCUS_GATE_ENABLED),
     native: z.boolean().default(true),
     debug: z.boolean().default(false),
     api: z.boolean().default(true),
@@ -140,6 +149,7 @@ export function parseConfig(raw: unknown): PluginConfig {
     enabled: unwrap(source.enabled),
     browser: unwrap(source.browser),
     silence: unwrap(source.silence),
+    defaultFocusGateEnabled: unwrap(source.defaultFocusGateEnabled),
     native: unwrap(source.native),
     debug: unwrap(source.debug),
     api: unwrap(source.api),
@@ -178,6 +188,9 @@ export function parseConfig(raw: unknown): PluginConfig {
     },
     get silence() {
       return configuredSilence() ?? parsed.data.silence
+    },
+    get defaultFocusGateEnabled() {
+      return read<boolean>('defaultFocusGateEnabled', DEFAULT_FOCUS_GATE_ENABLED)
     },
     get native() {
       return read('native', parsed.data.native)

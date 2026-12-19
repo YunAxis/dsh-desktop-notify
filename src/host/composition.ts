@@ -185,7 +185,10 @@ export async function compose(ctx: HostContext, config: PluginConfig): Promise<C
     () => ctx.webServer.getOrigin(),
     secretResult.degraded ? undefined : consumedLogPath(home),
   )
-  const registry = new PageRegistry({ now })
+  const registry = new PageRegistry({
+    now,
+    getDefaultFocusGateEnabled: () => config.defaultFocusGateEnabled,
+  })
   const hub = new SseHub({ now })
   const metrics = new Metrics()
   const browserOrigin = (): string =>

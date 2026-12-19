@@ -19,7 +19,7 @@ export interface PagePipelineSource {
 }
 
 function withoutNative(host: HostObservation | null): HostObservation | null {
-  return host === null ? null : { access: host.access, native: null }
+  return host === null ? null : { ...host, native: null }
 }
 
 /** One snapshot per loaded page, shared by its transport and settings slot only. */
@@ -31,6 +31,7 @@ export function createPagePipeline() {
     if (
       next.host?.access === value.host?.access &&
       next.host?.native === value.host?.native &&
+      next.host?.defaultFocusGateEnabled === value.host?.defaultFocusGateEnabled &&
       next.connection === value.connection &&
       next.browserReady === value.browserReady
     )

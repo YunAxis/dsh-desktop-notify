@@ -47,7 +47,9 @@ function diagnosticsOf(body: unknown): PagePipelineDiagnostics | undefined {
     return undefined
   const value = 'diagnostics' in body ? body.diagnostics : undefined
   if (typeof value !== 'object' || value === null) return undefined
-  const { access, native } = value as { access?: unknown; native?: unknown }
+  const { access, native, defaultFocusGateEnabled } = value as Partial<
+    Record<keyof PagePipelineDiagnostics, unknown>
+  >
   if (
     (access !== 'local' && access !== 'remote') ||
     (native !== 'ready' &&
@@ -56,7 +58,11 @@ function diagnosticsOf(body: unknown): PagePipelineDiagnostics | undefined {
       native !== 'blocked')
   )
     return undefined
-  return { access, native }
+  return {
+    access,
+    native,
+    ...(typeof defaultFocusGateEnabled === 'boolean' ? { defaultFocusGateEnabled } : {}),
+  }
 }
 
 /**

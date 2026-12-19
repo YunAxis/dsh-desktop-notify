@@ -75,6 +75,27 @@ describe('live plugin config', () => {
     })
   })
 
+  it('validates the focus gate default as a volatile boolean in both schemas', () => {
+    expect(Config({}).defaultFocusGateEnabled.get()).toBe(true)
+    expect(throughLoader({}).defaultFocusGateEnabled).toBe(true)
+    expect(throughLoader({ defaultFocusGateEnabled: false }).defaultFocusGateEnabled).toBe(false)
+    expect(() => parseConfig({ defaultFocusGateEnabled: 'false' })).toThrow(
+      /defaultFocusGateEnabled/,
+    )
+  })
+
+  it('reads the live focus gate default, including a return to the unset value', () => {
+    let enabled: boolean | undefined = false
+    const config = parseConfig({ defaultFocusGateEnabled: volatile(() => enabled) })
+    expect(config.defaultFocusGateEnabled).toBe(false)
+    enabled = true
+    expect(config.defaultFocusGateEnabled).toBe(true)
+    enabled = false
+    expect(config.defaultFocusGateEnabled).toBe(false)
+    enabled = undefined
+    expect(config.defaultFocusGateEnabled).toBe(true)
+  })
+
   it('defaults active integrations on and keeps this setting independent of the API', () => {
     expect(throughLoader({ api: false }).activeIntegrations).toBe(true)
     const disabled = throughLoader({ activeIntegrations: false })

@@ -30,6 +30,22 @@ describe('one page’s notification snapshot', () => {
     expect(onChange).toHaveBeenCalledTimes(4)
   })
 
+  it('publishes a changed host default and retains it when the next report fails or the stream closes', () => {
+    const pipeline = createPagePipeline()
+    const host = { access: 'local', native: 'ready', defaultFocusGateEnabled: true } as const
+    pipeline.setConnection('online')
+    pipeline.receive(1, host)
+    const changed = vi.fn()
+    const stop = pipeline.subscribe(changed)
+    pipeline.receive(3, { ...host, defaultFocusGateEnabled: false })
+    pipeline.receive(2, host)
+    expect(changed).toHaveBeenCalledOnce()
+    pipeline.receive(4, null)
+    pipeline.setConnection('offline')
+    expect(pipeline.get().host).toEqual({ ...host, defaultFocusGateEnabled: false, native: null })
+    stop()
+  })
+
   it('does not let a pre-disconnect reply certify native on a new connection', () => {
     const pipeline = createPagePipeline()
     const host = { access: 'local', native: 'ready' } as const

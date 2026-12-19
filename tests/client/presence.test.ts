@@ -85,6 +85,7 @@ describe('createPresence', () => {
   it('reports browser choices independently of permission, readiness and attention', () => {
     const sent: PageReport[] = []
     let enabled = false
+    let focusOverride: boolean | undefined = false
     const presence = createPresence({
       pageId: 'p_0123456789abcdef',
       runtime: 'web',
@@ -95,7 +96,7 @@ describe('createPresence', () => {
       getPermission: () => 'granted',
       getBrowserReady: () => true,
       getBrowserEnabled: () => enabled,
-      getFocusGateEnabled: () => enabled,
+      getFocusGateEnabled: () => focusOverride,
       send: (report) => sent.push(report),
     })
     presence.refresh()
@@ -107,9 +108,13 @@ describe('createPresence', () => {
       beat: true,
     })
     enabled = true
+    focusOverride = true
     presence.refresh()
     expect(sent[1]).not.toHaveProperty('browserEnabled')
-    expect(sent[1]).not.toHaveProperty('focusGateEnabled')
+    expect(sent[1]).toMatchObject({ focusGateEnabled: true, beat: true })
+    focusOverride = undefined
+    presence.refresh()
+    expect(sent[2]).not.toHaveProperty('focusGateEnabled')
     presence.dispose()
   })
 
