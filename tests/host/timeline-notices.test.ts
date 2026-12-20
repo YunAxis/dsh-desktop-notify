@@ -285,6 +285,53 @@ describe('live Timeline notices', () => {
     expect(h.send).not.toHaveBeenCalled()
   })
 
+  it('treats a task with only retired children as a leaf and keeps display order', async () => {
+    const h = fixture()
+    const child = task('old', 'retired', 'former-group')
+    const keep = task('keep', 'pending')
+    const target = session(
+      tree([task('first', 'active'), child, task('former-group', 'active'), keep]),
+    )
+
+    await h.edit(
+      target,
+      tree([task('first', 'done'), child, task('former-group', 'blocked'), keep]),
+    )
+
+    expect(h.send).toHaveBeenCalledExactlyOnceWith(target, {
+      kind: 'timeline',
+      detail: '「计划」中的「first」已完成；「former-group」已阻塞',
+      variant: 'failure',
+    })
+  })
+
+  it('does not infer a transition across an invalid tree with a duplicate retired task id', async () => {
+    const h = fixture()
+    const target = session(tree([task('one', 'active')]))
+
+    await h.edit(target, tree([task('one', 'done'), task('one', 'retired')]))
+    await h.edit(target, tree([task('one', 'done')]))
+
+    expect(h.send).not.toHaveBeenCalled()
+  })
+
+  it('keeps the active tree in the baseline even when earlier plans exhaust the leaf budget', async () => {
+    const h = fixture()
+    const tasks = Array.from({ length: 1_000 }, (_, index) => task(`task-${index}`, 'active'))
+    const earlier = Array.from({ length: 9 }, (_, index) => tree(tasks, `other-${index}`))
+    const active = tree([task('one', 'active')], 'selected')
+    const target = session(...earlier, active)
+    target.activeTreeId = active.id
+
+    await h.edit(target, tree([task('one', 'done')], active.id))
+
+    expect(h.send).toHaveBeenCalledExactlyOnceWith(target, {
+      kind: 'timeline',
+      detail: '「计划」任务树已完成',
+      variant: 'success',
+    })
+  })
+
   it('keeps each call’s own event-order diff when final results arrive out of order', async () => {
     const h = fixture()
     const keep = task('keep', 'pending')
