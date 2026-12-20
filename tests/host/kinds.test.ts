@@ -28,6 +28,32 @@ describe('notification kinds', () => {
     expect(kindSettingOf(settings, 'approval-asked').enabled).toBe(true)
   })
 
+  it('uses the last row within each generation without changing the canonical order', () => {
+    const settings = normalizeKindSettings(
+      [
+        { kind: 'question', enabled: false, silence: 'never' },
+        { kind: 'ask', enabled: true, silence: 'tab' },
+        { kind: 'jobs', enabled: false, silence: 'never' },
+        { kind: 'question', silence: 'invalid' },
+        { kind: 'jobs', enabled: true },
+        { kind: 'ask', enabled: false, silence: 'never' },
+      ],
+      'tab',
+    )
+
+    expect(settings.map((row) => row.kind)).toEqual(NOTIFICATION_KINDS)
+    expect(kindSettingOf(settings, 'question')).toEqual({
+      kind: 'question',
+      enabled: true,
+      silence: 'tab',
+    })
+    expect(kindSettingOf(settings, 'job-settled')).toEqual({
+      kind: 'job-settled',
+      enabled: true,
+      silence: 'tab',
+    })
+  })
+
   it('maps the v2 denied row to the denied kind', () => {
     const settings = normalizeKindSettings([{ kind: 'denied', enabled: false }])
     expect(kindSettingOf(settings, 'denied').enabled).toBe(false)

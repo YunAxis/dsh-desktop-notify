@@ -10,8 +10,8 @@
  */
 
 import {
+  isFixedNeverSilence,
   type KindSetting,
-  NOTIFICATION_KINDS,
   type NotificationKind,
   type SilenceMode,
 } from '../shared/kinds.ts'
@@ -316,20 +316,14 @@ function renderHostCard(input: SettingsRenderInput): unknown {
   )
 }
 
-function renderKindRow(
-  input: SettingsRenderInput,
-  host: SettingsViewState,
-  kind: NotificationKind,
-): unknown {
+function renderKindRow(input: SettingsRenderInput, writable: boolean, row: KindSetting): unknown {
   const { react, resolveText } = input
-  const { writable, types } = host
-  const fixedNever = kind === 'startup'
+  const { kind, enabled, silence } = row
   const kindLabel = KIND_LABELS[kind]
   const kindHint = KIND_HINTS[kind]
   const label = typeof kindLabel === 'string' ? kindLabel : resolveText(kindLabel)
   const hint = typeof kindHint === 'string' ? kindHint : resolveText(kindHint)
   const descriptionId = `ddn-kind-${kind}-description`
-  const row = types.find((item) => item.kind === kind)
   return react.createElement(
     'div',
     {
@@ -347,7 +341,7 @@ function renderKindRow(
         field: `types.${kind}.enabled`,
         descriptionId,
         label: `${label}${typeof kindLabel === 'string' ? '通知' : resolveText({ zh: '通知', en: ' notifications' })}`,
-        checked: row?.enabled !== false,
+        checked: enabled,
         busyKey: `types:${kind}`,
         writable,
         busy: input.busy,
@@ -358,9 +352,9 @@ function renderKindRow(
         field: `types.${kind}.silence`,
         descriptionId,
         label: `${label}${typeof kindLabel === 'string' ? '的静默档' : resolveText({ zh: '的静默档', en: ' silence mode' })}`,
-        value: fixedNever ? 'never' : (row?.silence ?? 'session'),
+        value: silence,
         busyKey: `types:${kind}`,
-        writable: writable && !fixedNever,
+        writable: writable && !isFixedNeverSilence(kind),
         busy: input.busy,
         onChange: (next: SilenceMode) => input.onKind(kind, { silence: next }),
       }),
@@ -380,7 +374,7 @@ function renderKindCard(input: SettingsRenderInput): unknown {
       : react.createElement(
           'div',
           { className: 'ddn-kind-grid' },
-          NOTIFICATION_KINDS.map((kind) => renderKindRow(input, host, kind)),
+          host.types.map((row) => renderKindRow(input, host.writable, row)),
         ),
   )
 }
