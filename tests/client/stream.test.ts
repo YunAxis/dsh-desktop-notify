@@ -124,16 +124,25 @@ describe('createSseParser', () => {
     expect(onMessage).not.toHaveBeenCalled()
   })
 
-  it('reports a comment-only block as one keepalive tick', () => {
+  it('dispatches keepalives and data without decoding literal empty delimiters', () => {
     const messages: SseMessage[] = []
     const ping = vi.fn()
     const parser = createSseParser((message) => messages.push(message), ping)
-    parser.push(encoder.encode(': ping\n\n'))
-    parser.push(encoder.encode(': keepalive\n\n'))
-    // A frame that carries data is not a tick even when it has a comment.
-    parser.push(encoder.encode(': note\nevent: deliver\ndata: {}\n\n'))
+    const decode = vi.spyOn(TextDecoder.prototype, 'decode')
+    try {
+      parser.push(encoder.encode(': ping\n\n'))
+      parser.push(encoder.encode(': keepalive\n\n'))
+      // Only the comment-only frames count as pings; an empty data field still dispatches.
+      parser.push(encoder.encode(': note\nevent: deliver\ndata: {}\n\ndata:\n\n'))
+      expect(decode).toHaveBeenCalledTimes(6)
+    } finally {
+      decode.mockRestore()
+    }
     expect(ping).toHaveBeenCalledTimes(2)
-    expect(messages).toEqual([{ event: 'deliver', data: '{}' }])
+    expect(messages).toEqual([
+      { event: 'deliver', data: '{}' },
+      { event: 'message', data: '' },
+    ])
   })
 })
 
