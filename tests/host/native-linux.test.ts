@@ -1147,6 +1147,19 @@ describe('Linux D-Bus backend', () => {
     await expect(show).resolves.toEqual({ ok: true })
   })
 
+  it('limits text by code points after stripping NUL', async () => {
+    const h = createHarness()
+    const fake = await openReady(h)
+    const prefix = 'a'.repeat(4_095)
+    const body = '😀'.repeat(4_095)
+    const show = h.backend.show({ ...ITEM, title: `${prefix}\u0000😀tail`, body })
+    const notify = await fake.nextFrame()
+    expect(notify.body[3]).toBe(`${prefix}😀`)
+    expect(notify.body[4]).toBe(body)
+    fake.reply(notify, 'u', [1])
+    await expect(show).resolves.toEqual({ ok: true })
+  })
+
   it('lets a second show wait for the in-flight connection instead of failing', async () => {
     const h = createHarness()
     const first = h.backend.show(ITEM)

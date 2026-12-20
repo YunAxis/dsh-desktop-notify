@@ -72,7 +72,7 @@ function trackChild(
       clearTimeout(deadline)
       clearTimeout(reap)
       signal.removeEventListener('abort', onAbort)
-      resolve(outcome(kind, code, output.subarray(0, length).toString('utf8')))
+      resolve(outcome(kind, code, output.toString('utf8', 0, length)))
     }
     const stop = (kind: StopKind): void => {
       if (settled || stopping !== undefined) return
@@ -102,7 +102,7 @@ function trackChild(
     }
 
     child.stdout?.on('data', (chunk: Buffer) => {
-      length += chunk.copy(output, length, 0, OUTPUT_CAP - length)
+      if (length < OUTPUT_CAP) length += chunk.copy(output, length, 0, OUTPUT_CAP - length)
     })
     child.stderr?.on('data', () => undefined)
     child.stdout?.on('error', () => undefined)

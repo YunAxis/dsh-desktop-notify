@@ -38,18 +38,15 @@ const DEFAULT_ACTION = 'default'
 /** Label for the single notification action. */
 const ACTION_LABEL = '打开'
 
-/** Freedesktop sound name requested for every notification. */
-const SOUND_NAME = 'message-new-instant'
-
 /**
  * Hints ask the daemon for its system event sound.
  *
  * `sound-name` is the documented request; a server that does not implement it
  * falls back to its own behaviour, which is the platform default we want.
  */
-function hintsOf(_item: NotificationItem): ReadonlyMap<string, WireValue> {
-  return new Map<string, WireValue>([['sound-name', SOUND_NAME]])
-}
+const NOTIFICATION_HINTS: ReadonlyMap<string, WireValue> = new Map([
+  ['sound-name', 'message-new-instant'],
+])
 
 /**
  * Resolve the session bus address with the v2 fallbacks.
@@ -317,7 +314,7 @@ class LinuxDbusBackend implements NotificationBackend {
           dbusText(item.title),
           dbusText(item.body),
           item.activationUrl === null ? [] : [DEFAULT_ACTION, ACTION_LABEL],
-          hintsOf(item),
+          NOTIFICATION_HINTS,
           -1,
         ],
       })
@@ -862,9 +859,16 @@ function isUniqueBusName(value: WireValue | undefined): value is string {
 
 function dbusText(value: string): string {
   const withoutNul = value.replaceAll('\u0000', '')
-  const points = Array.from(withoutNul)
-  if (points.length <= MAX_TEXT_CODE_POINTS) return withoutNul
-  return points.slice(0, MAX_TEXT_CODE_POINTS).join('')
+  if (withoutNul.length <= MAX_TEXT_CODE_POINTS) return withoutNul
+
+  let end = 0
+  let points = 0
+  for (const point of withoutNul) {
+    end += point.length
+    points += 1
+    if (points === MAX_TEXT_CODE_POINTS) return withoutNul.slice(0, end)
+  }
+  return withoutNul
 }
 
 function connectUnixTransport(

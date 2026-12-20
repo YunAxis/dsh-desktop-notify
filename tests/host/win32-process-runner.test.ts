@@ -48,6 +48,7 @@ describe('Windows process runner', () => {
     child.stdout.write(character.subarray(0, 1))
     child.stdout.write(character.subarray(1))
     child.stdout.write(Buffer.alloc(OUTPUT_CAP, 0x61))
+    child.stdout.write(Buffer.from('discarded after the cap'))
     child.emit('exit', 0)
     child.emit('close', 0)
     await expect(result).resolves.toEqual({
@@ -81,7 +82,7 @@ describe('Windows process runner', () => {
     spawn.mockReturnValue(replacement)
     const allowed = runner.run(REQUEST, signal)
     replacement.emit('close', 0)
-    await expect(allowed).resolves.toMatchObject({ kind: 'ok' })
+    await expect(allowed).resolves.toEqual({ kind: 'ok', code: 0, stdout: '' })
     expect(spawn).toHaveBeenCalledTimes(2)
   })
 
