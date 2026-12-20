@@ -31,11 +31,7 @@ import {
 } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, join, resolve, sep } from 'node:path'
-import {
-  FIREFOX_NOTIFICATION_PREF,
-  type FirefoxPrefReason,
-  type FirefoxPrefSnapshot,
-} from '../shared/contract.ts'
+import { FIREFOX_NOTIFICATION_PREF, type FirefoxPrefSnapshot } from '../shared/contract.ts'
 
 export { FIREFOX_NOTIFICATION_PREF } from '../shared/contract.ts'
 
@@ -153,7 +149,7 @@ function realDirectory(path: string): string | null {
 }
 
 interface ProfileLookup {
-  readonly profiles: Profile[]
+  readonly profile: Profile | undefined
   /**
    * True when profiles.ini marks a default profile whose directory is outside
    * the Firefox root. Writing another profile then would silently change a
@@ -162,11 +158,19 @@ interface ProfileLookup {
   readonly rejectedDefault: boolean
 }
 
-function profilesOf(root: string): ProfileLookup {
+const NO_PROFILE: ProfileLookup = { profile: undefined, rejectedDefault: false }
+
+function compareProfiles(left: Profile, right: Profile): number {
+  if (left.installDefault !== right.installDefault) return left.installDefault ? -1 : 1
+  if (left.default !== right.default) return left.default ? -1 : 1
+  return right.prefsMtime - left.prefsMtime
+}
+
+function findProfile(root: string): ProfileLookup {
   const rootReal = realDirectory(root)
-  if (rootReal === null) return { profiles: [], rejectedDefault: false }
+  if (rootReal === null) return NO_PROFILE
   const profilesText = readTextFile(join(root, 'profiles.ini'), MAX_INI_BYTES)
-  if (!profilesText.ok) return { profiles: [], rejectedDefault: false }
+  if (!profilesText.ok) return NO_PROFILE
   const sections = parseIni(profilesText.text)
   // Installation defaults use different section names in the two files:
   // profiles.ini names them `[Install<HASH>]`, while installs.ini uses the bare
@@ -207,22 +211,21 @@ function profilesOf(root: string): ProfileLookup {
     }
   }
 
-  const profiles: Profile[] = []
+  let profile: Profile | undefined
   for (const section of sections) {
     if (!section.name.startsWith('Profile')) continue
     const rawPath = section.values.Path
     if (rawPath === undefined || rawPath.length === 0) continue
+    const isDefault = section.values.Default === '1'
     const path = resolve(root, rawPath)
     if (!insideRoot(root, path)) {
-      if (section.values.Default === '1') rejectedDefault = true
+      if (isDefault) rejectedDefault = true
       continue
     }
-    // The directory is the required fact; prefs.js is optional. Resolving the
-    // directory rejects a profile linked to a location outside the Firefox
-    // root, which would otherwise let the write escape the reviewed target.
+    // Resolving the directory rejects a profile linked outside the Firefox root.
     const realPath = realDirectory(path)
     if (realPath === null || !insideRoot(rootReal, realPath)) {
-      if (section.values.Default === '1') rejectedDefault = true
+      if (isDefault) rejectedDefault = true
       continue
     }
     let prefsMtime = 0
@@ -231,21 +234,16 @@ function profilesOf(root: string): ProfileLookup {
     } catch {
       // A profile without prefs.js is still a valid write target.
     }
-    const name = section.values.Name ?? basename(realPath)
-    profiles.push({
-      name,
+    const candidate: Profile = {
+      name: section.values.Name ?? basename(realPath),
       path: realPath,
-      default: section.values.Default === '1',
+      default: isDefault,
       installDefault: installDefaults.has(realPath),
       prefsMtime,
-    })
+    }
+    if (profile === undefined || compareProfiles(candidate, profile) < 0) profile = candidate
   }
-  profiles.sort((left, right) => {
-    if (left.installDefault !== right.installDefault) return left.installDefault ? -1 : 1
-    if (left.default !== right.default) return left.default ? -1 : 1
-    return right.prefsMtime - left.prefsMtime
-  })
-  return { profiles, rejectedDefault }
+  return { profile, rejectedDefault }
 }
 
 type TextRead =
@@ -422,15 +420,15 @@ function snapshotOf(
   local: boolean,
   rejectedDefault: boolean,
 ): FirefoxPrefSnapshot {
-  const base = {
+  const base: FirefoxPrefSnapshot = {
     available: profile !== undefined,
     writable: false,
     local,
     profile: profile?.name ?? null,
     configured: false,
     managed: false,
-    value: null as boolean | null,
-    reason: null as FirefoxPrefReason | null,
+    value: null,
+    reason: null,
   }
   if (!supported) return { ...base, available: false, reason: 'not-windows' }
   if (!local) return { ...base, reason: 'remote' }
@@ -445,27 +443,16 @@ function snapshotOf(
   if (profile === undefined) return { ...base, available: false, reason: 'no-profile' }
 
   const user = readUserJs(join(profile.path, 'user.js'))
-  const prefs = readSmall(join(profile.path, 'prefs.js'), MAX_PREFS_JS_BYTES)
-  if (!user.ok) {
-    const value = readPref(prefs)
-    return {
-      ...base,
-      available: true,
-      configured: value === false,
-      value,
-      reason: 'user-js-unreadable',
-    }
-  }
-  const effective = effectiveUserPref(user.text)
-  const value = effective.value ?? readPref(prefs)
+  const effective = user.ok ? effectiveUserPref(user.text) : null
+  const value =
+    effective?.value ?? readPref(readSmall(join(profile.path, 'prefs.js'), MAX_PREFS_JS_BYTES))
   return {
     ...base,
-    available: true,
-    writable: !user.symlink,
+    writable: user.ok && !user.symlink,
     configured: value === false,
-    managed: effective.managed,
+    managed: effective?.managed ?? false,
     value,
-    reason: user.symlink ? 'user-js-symlink' : null,
+    reason: !user.ok ? 'user-js-unreadable' : user.symlink ? 'user-js-symlink' : null,
   }
 }
 
@@ -477,27 +464,23 @@ export function createFirefoxPrefManager(options: FirefoxPrefOptions = {}): Fire
   const supported = platform === 'win32'
   const root = options.root ?? (supported ? rootFor(home, env) : null)
   const lookup = (local: boolean): ProfileLookup =>
-    !local || root === null || !supported
-      ? { profiles: [], rejectedDefault: false }
-      : profilesOf(root)
+    local && supported && root !== null ? findProfile(root) : NO_PROFILE
 
   return {
     status(statusOptions = {}) {
       const local = statusOptions.local ?? true
-      const { profiles, rejectedDefault } = lookup(local)
-      return snapshotOf(profiles[0], supported, local, rejectedDefault)
+      const { profile, rejectedDefault } = lookup(local)
+      return snapshotOf(profile, supported, local, rejectedDefault)
     },
     apply(action, statusOptions = {}) {
       const local = statusOptions.local ?? true
-      const { profiles, rejectedDefault } = lookup(local)
-      const profile = rejectedDefault ? undefined : profiles[0]
-      const snapshot = snapshotOf(profile, supported, local, rejectedDefault)
-      if (!supported || !local || profile === undefined) {
+      const { profile, rejectedDefault } = lookup(local)
+      if (profile === undefined || rejectedDefault) {
         return {
-          snapshot,
+          snapshot: snapshotOf(profile, supported, local, rejectedDefault),
           profilePath: null,
           profileName: null,
-          defaultProfile: !!rejectedDefault,
+          defaultProfile: rejectedDefault,
         }
       }
       const error = writeBlock(join(profile.path, 'user.js'), action !== 'set')

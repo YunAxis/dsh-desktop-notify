@@ -1,7 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 苏拾柒 and 沐云Mvyvn
 
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  realpath,
+  rm,
+  symlink,
+  utimes,
+  writeFile,
+} from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, relative } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -51,6 +60,34 @@ describe('Firefox preference manager', () => {
       value: false,
       reason: null,
     })
+  })
+
+  it('prefers installation defaults, then profile defaults, then recency with stable ties', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'ddn-firefox-'))
+    roots.push(root)
+    const rows = ['old', 'recent', 'tied', 'default']
+    for (const [index, name] of rows.entries()) {
+      const profile = join(root, name)
+      await mkdir(profile)
+      const prefs = join(profile, 'prefs.js')
+      await writeFile(prefs, '')
+      const timestamp = index === 1 || index === 2 ? 1_700_000_500 : 1_700_000_000
+      await utimes(prefs, timestamp, timestamp)
+    }
+    const ini = join(root, 'profiles.ini')
+    const sections = rows.map((name, index) => `[Profile${index}]\nName=${name}\nPath=${name}\n`)
+    const pref = manager(root)
+
+    await writeFile(ini, sections.join('\n'))
+    expect(pref.status().profile).toBe('recent')
+
+    const withDefault = `${sections.join('\n')}Default=1\n`
+    await writeFile(ini, withDefault)
+    expect(pref.status().profile).toBe('default')
+
+    await writeFile(ini, `${withDefault}\n[Install4F96D1932A9F858E]\nDefault=old\n`)
+    expect(pref.status().profile).toBe('old')
+    expect(pref.apply('set').profilePath).toBe(await realpath(join(root, 'old')))
   })
 
   it('refuses to fall back when the default profile is outside the root', async () => {
