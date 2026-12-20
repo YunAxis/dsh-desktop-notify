@@ -224,18 +224,28 @@ function noticeOf(
       variant: 'success',
     }
   }
-  const parts: string[] = []
+  const shown: { title: string; change: keyof typeof LEAF_CHANGE }[] = []
   let variant: NotificationVariant | undefined = planChange === 'blocked' ? 'failure' : undefined
   let count = 0
   for (const leaf of leaves) {
     const change = leafChange(before.get(leaf.id), leaf.status)
     if (change === undefined) continue
     const wording = LEAF_CHANGE[change]
-    if (count < MAX_SHOWN_CHANGES) parts.push(`${quotedTitle(leaf.title, '任务')}${wording.text}`)
     if (variant === undefined || wording.variant === 'failure') variant = wording.variant
     count++
+    if (shown.length === MAX_SHOWN_CHANGES) {
+      if (change !== 'blocked') continue
+      // Keep the first blockers without reordering the retained changes.
+      const index = shown.findLastIndex((item) => item.change !== 'blocked')
+      if (index < 0) continue
+      shown.splice(index, 1)
+    }
+    shown.push({ title: leaf.title, change })
   }
   if (variant === undefined) return
+  const parts = shown.map(
+    ({ title, change }) => `${quotedTitle(title, '任务')}${LEAF_CHANGE[change].text}`,
+  )
   if (count > MAX_SHOWN_CHANGES) parts.push(`另有 ${count - MAX_SHOWN_CHANGES} 项状态变化`)
   const plan = quotedTitle(tree.title, '时间线')
   if (planChange === 'blocked') parts.unshift(`${plan}任务树已阻塞，暂无可执行任务`)

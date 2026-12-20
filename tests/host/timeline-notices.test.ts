@@ -183,6 +183,26 @@ describe('live Timeline notices', () => {
     })
   })
 
+  it('keeps late blockers visible in a bounded batch without reordering retained tasks', async () => {
+    const h = fixture()
+    const rows = ['甲', '乙', '丙', '丁', '戊', '己'].map((id) => task(id, 'active'))
+    const target = session(tree(rows))
+    await h.edit(
+      target,
+      tree(
+        rows.map((row, i) => ({
+          ...row,
+          status: i < 3 ? 'done' : i < 5 ? 'blocked' : 'active',
+        })),
+      ),
+    )
+    expect(h.send).toHaveBeenCalledExactlyOnceWith(target, {
+      kind: 'timeline',
+      variant: 'failure',
+      detail: '「计划」中的「甲」已完成；「丁」已阻塞；「戊」已阻塞；另有 2 项状态变化',
+    })
+  })
+
   it('reports whole-tree completion instead of repeating the last leaf completion', async () => {
     const h = fixture()
     const target = session(

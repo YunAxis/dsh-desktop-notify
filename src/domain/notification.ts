@@ -188,7 +188,13 @@ export function buildNotification(event: NotificationEvent): NotificationIntent 
   const variant = event.variant ?? 'neutral'
   const detail = normalizeText(event.detail ?? '')
   const message = detail.length === 0 ? template.fallback : detail
-  const prefix = locationPrefix(event.workspace ?? null, event.sessionTitle)
+  let prefix = locationPrefix(event.workspace ?? null, event.sessionTitle)
+  const limit = LIMITS.bodyCodePoints
+  // Reserve up to half the body for the message, even with a very long location.
+  if (prefix.length + 1 + message.length > limit && prefix.length >= limit / 2) {
+    const reserve = Math.min(Array.from(message.slice(0, limit)).length, Math.floor(limit / 2))
+    prefix = truncateCodePoints(prefix, limit - 1 - reserve)
+  }
   const body = prefix.length === 0 ? message : `${prefix}:${message}`
   const target: ClickTarget =
     event.target ??

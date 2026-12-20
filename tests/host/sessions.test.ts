@@ -108,6 +108,15 @@ describe('intentFromSessionEvent', () => {
     expect(titleReads).toBe(1)
   })
 
+  it.each([
+    ['D:\\private\\project\\', 'project'],
+    ['\\\\server\\share\\project', 'project'],
+    ['D:\\', null],
+  ])('keeps Windows parent directories out of notifications for %s', (cwd, workspace) => {
+    const intent = intentFromSessionEvent({ ...session, header: { cwd } }, event('turn/end'), facts)
+    expect(intent?.workspace).toBe(workspace)
+  })
+
   it('uses the real session title and workspace from DSH', () => {
     const intent = intentFromSessionEvent(
       session,

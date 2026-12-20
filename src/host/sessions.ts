@@ -14,7 +14,7 @@
  * directory. Neither is ever replaced by the literal word "会话".
  */
 
-import { basename } from 'node:path'
+import { basename, win32 } from 'node:path'
 import {
   buildNotification,
   type NotificationEvent,
@@ -82,9 +82,9 @@ function sessionIdOf(session: unknown): string | null {
 function workspaceOf(session: unknown): string | null {
   const cwd = stringOf(headerOf(session)?.cwd)
   if (cwd === null) return null
-  const trimmed = cwd.replace(/[\\/]+$/, '')
-  if (trimmed.length === 0) return null
-  return basename(trimmed) || null
+  // A Windows session header can be read on a POSIX host.
+  const name = win32.isAbsolute(cwd) && !cwd.startsWith('/') ? win32.basename(cwd) : basename(cwd)
+  return name || null
 }
 
 /** Read one optional service without letting a guard rejection escape. */

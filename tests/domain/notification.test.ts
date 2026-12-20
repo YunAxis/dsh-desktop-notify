@@ -156,6 +156,20 @@ describe('buildNotification', () => {
     expect(intent.body).toContain('x y')
   })
 
+  it('keeps the status readable when the location alone exceeds the body limit', () => {
+    const detail = '「计划」中的「评审」已阻塞'
+    const intent = buildNotification({
+      ...base,
+      kind: 'timeline',
+      workspace: '项目',
+      sessionTitle: '😀'.repeat(600),
+      detail,
+    })
+    expect(intent.body.startsWith('项目/😀')).toBe(true)
+    expect(intent.body.endsWith(`…:${detail}`)).toBe(true)
+    expect(Array.from(intent.body)).toHaveLength(LIMITS.bodyCodePoints)
+  })
+
   it('truncates by code point without splitting a surrogate pair', () => {
     const intent = buildNotification({ ...base, sessionTitle: '😀'.repeat(600) })
     expect(Array.from(intent.body).length).toBeLessThanOrEqual(LIMITS.bodyCodePoints)
