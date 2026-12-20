@@ -132,13 +132,17 @@ const TEMPLATES: Record<NotificationKind, Template> = {
 
 /** Collapse every whitespace/control run to one space and trim the ends. */
 export function normalizeText(value: string): string {
-  return (
-    value
-      // biome-ignore lint/suspicious/noControlCharactersInRegex: removing control characters is the purpose of this strip
-      .replace(/[\u0000-\u001f\u007f]/g, ' ')
-      .replace(/\s+/g, ' ')
-      .trim()
-  )
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: control characters are part of the run to collapse
+  return value.replace(/[\s\u0000-\u001f\u007f]+/g, ' ').trim()
+}
+
+function countCodePointsUpTo(value: string, limit: number): number {
+  let count = 0
+  for (const _point of value) {
+    count += 1
+    if (count === limit) break
+  }
+  return count
 }
 
 /**
@@ -192,7 +196,7 @@ export function buildNotification(event: NotificationEvent): NotificationIntent 
   const limit = LIMITS.bodyCodePoints
   // Reserve up to half the body for the message, even with a very long location.
   if (prefix.length + 1 + message.length > limit && prefix.length >= limit / 2) {
-    const reserve = Math.min(Array.from(message.slice(0, limit)).length, Math.floor(limit / 2))
+    const reserve = countCodePointsUpTo(message, Math.floor(limit / 2))
     prefix = truncateCodePoints(prefix, limit - 1 - reserve)
   }
   const body = prefix.length === 0 ? message : `${prefix}:${message}`

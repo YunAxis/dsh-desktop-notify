@@ -170,6 +170,18 @@ describe('buildNotification', () => {
     expect(Array.from(intent.body)).toHaveLength(LIMITS.bodyCodePoints)
   })
 
+  it.each([0, 1])('caps the detail reserve with %i code points above half the budget', (excess) => {
+    const half = Math.floor(LIMITS.bodyCodePoints / 2)
+    const intent = buildNotification({
+      ...base,
+      sessionTitle: '🐋'.repeat(LIMITS.bodyCodePoints),
+      detail: '🙂'.repeat(half + excess),
+    })
+    const prefix = `${'🐋'.repeat(LIMITS.bodyCodePoints - half - 2)}…:`
+    const detail = excess === 0 ? '🙂'.repeat(half) : `${'🙂'.repeat(half - 1)}…`
+    expect(intent.body).toBe(prefix + detail)
+  })
+
   it('truncates by code point without splitting a surrogate pair', () => {
     const intent = buildNotification({ ...base, sessionTitle: '😀'.repeat(600) })
     expect(Array.from(intent.body).length).toBeLessThanOrEqual(LIMITS.bodyCodePoints)
@@ -180,6 +192,10 @@ describe('buildNotification', () => {
 describe('text helpers', () => {
   it('normalizeText keeps ordinary text intact', () => {
     expect(normalizeText('  a  b  ')).toBe('a b')
+  })
+
+  it('collapses mixed control characters and Unicode whitespace in the same run', () => {
+    expect(normalizeText('\u007f\u3000鲸🐋\r\u0000\u00a0\u2028\t鱼\u001f')).toBe('鲸🐋 鱼')
   })
 
   it('truncateCodePoints appends one ellipsis when cutting', () => {
