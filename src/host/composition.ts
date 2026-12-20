@@ -255,7 +255,9 @@ export async function compose(ctx: HostContext, config: PluginConfig): Promise<C
     if (access === 'remote' || nativeFallbackBlocked()) return 'blocked'
     return nativeReadiness.snapshot().state
   }
+  let disposed = false
   const notifier = createNotifier({
+    isDisposed: () => disposed,
     registry,
     hub,
     token,
@@ -277,7 +279,6 @@ export async function compose(ctx: HostContext, config: PluginConfig): Promise<C
     logger,
     now,
   })
-  let disposed = false
   const startupReporter = createStartupReporter({
     ctx,
     notifier,

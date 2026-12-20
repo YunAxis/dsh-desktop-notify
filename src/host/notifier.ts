@@ -51,6 +51,7 @@ export interface NativePort {
 
 /** Dependencies of the notifier. */
 export interface NotifierDeps {
+  readonly isDisposed?: () => boolean
   readonly registry: PageRegistry
   readonly hub: SseHub
   readonly token: TokenService
@@ -198,8 +199,18 @@ async function showNative(
   item: NotificationItem,
   backend: NotificationBackend,
   laneReason: NativeReason,
+  options: NotifyOptions | undefined,
 ): Promise<BackendResult> {
   const probe = await deps.native.ensureAvailable()
+  // A shared probe may outlive the plugin or the user's permission to send.
+  if (deps.isDisposed?.()) {
+    deps.metrics.increment('dropped')
+    return { ok: false, reason: 'unloaded' }
+  }
+  if (!settingFor(deps.config, intent, options).enabled) {
+    deps.metrics.increment('dropped')
+    return { ok: false, reason: 'kind-disabled' }
+  }
   if (deps.native.fallbackBlocked()) {
     deps.metrics.increment('dropped')
     deps.log.debug(
@@ -319,6 +330,9 @@ function resolve(
   intent: NotificationIntent,
   options: NotifyOptions | undefined,
 ): Resolution {
+  if (deps.isDisposed?.()) {
+    return { kind: 'done', outcome: { lane: 'silent', delivered: false, reason: 'unloaded' } }
+  }
   const setting = settingFor(deps.config, intent, options)
   if (!setting.enabled) {
     deps.log.debug({ kind: intent.kind }, 'lane.kind-disabled')
@@ -407,6 +421,7 @@ export function createNotifier(deps: NotifierDeps): Notifier {
         resolved.item,
         resolved.backend,
         resolved.laneReason,
+        options,
       )
       return shown.ok
         ? { lane: 'native', delivered: true }
@@ -424,6 +439,7 @@ export function createNotifier(deps: NotifierDeps): Notifier {
         resolved.item,
         resolved.backend,
         resolved.laneReason,
+        options,
       ).catch((error: unknown) => {
         deps.metrics.increment('dropped')
         deps.log.warn(
