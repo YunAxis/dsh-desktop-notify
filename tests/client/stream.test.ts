@@ -626,6 +626,59 @@ describe('createEventStream', () => {
     }
   })
 
+  it('rebuilds a half-open greeted stream once on a host hint, not on browser events', async () => {
+    vi.useFakeTimers()
+    const window = new FakeWindow()
+    const document = new FakeDocument()
+    const cancel = vi.fn()
+    const fetchImpl = vi.fn(async () => {
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(
+            encoder.encode(
+              'event: hello\ndata: {"pageId":"p_0123456789abcdef","serverTimeMs":1,"deliverySeq":0}\n\n',
+            ),
+          )
+        },
+        cancel,
+      })
+      return new Response(body, { headers: SSE_HEADERS })
+    })
+    const states: string[] = []
+    const stream = createEventStream({
+      pageId: 'p_0123456789abcdef',
+      fetchImpl,
+      document: document as unknown as Document,
+      window: window as unknown as Window,
+      onDelivery: () => undefined,
+      onState: (state) => states.push(state),
+    })
+    try {
+      stream.start()
+      stream.reconnect()
+      await vi.advanceTimersByTimeAsync(0)
+      window.emit('online')
+      document.emit('visibilitychange')
+      await vi.advanceTimersByTimeAsync(0)
+      expect(fetchImpl).toHaveBeenCalledTimes(1)
+      stream.reconnect()
+      stream.reconnect()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(fetchImpl).toHaveBeenCalledTimes(2)
+      expect(cancel).toHaveBeenCalledOnce()
+      expect(states).toEqual(['open', 'closed', 'open'])
+      expect(vi.getTimerCount()).toBe(1)
+      stream.reconnect()
+      stream.dispose()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(fetchImpl).toHaveBeenCalledTimes(2)
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      stream.dispose()
+      vi.useRealTimers()
+    }
+  })
+
   it('rebuilds the stream on the host request while it is still retrying', async () => {
     const fetchImpl = vi.fn(async () => new Response(null, { status: 503 }))
     const stream = createEventStream({
