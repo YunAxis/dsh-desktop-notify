@@ -349,5 +349,5 @@ export async function presentDelivery(
     runtime === 'web' && pageResult.reason === 'show-failed' && worker !== null
       ? await worker.show(delivery, enabled)
       : pageResult
-  if (!result.shown && enabled()) onUnavailable(result.reason)
+  if (!result.shown && result.reason !== 'cancelled' && enabled()) onUnavailable(result.reason)
 }

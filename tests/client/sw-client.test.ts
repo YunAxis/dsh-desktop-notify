@@ -2,6 +2,7 @@
 // Copyright (C) 2026 苏拾柒 and 沐云Mvyvn
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { presentDelivery } from '../../src/client/index.ts'
 import { createNotificationWorker } from '../../src/client/sw-client.ts'
 import type { Delivery } from '../../src/shared/contract.ts'
 
@@ -190,6 +191,61 @@ describe('notification worker registration', () => {
     t.worker.dispose()
     t.post({ source: t.own.active })
     expect(t.onNavigate).toHaveBeenCalledTimes(1)
+  })
+
+  it.each(['activation', 'show'])(
+    'does not retire the lane when shutdown interrupts %s',
+    async (phase) => {
+      vi.useFakeTimers()
+      vi.stubGlobal('Notification', { permission: 'granted' })
+      const t = fixture(
+        undefined,
+        registration(SCOPE, phase === 'activation' ? null : new Worker()),
+      )
+      await flush()
+      const result = Promise.withResolvers<undefined>()
+      t.own.showNotification.mockImplementation(() => result.promise)
+      const onUnavailable = vi.fn()
+      const pending = presentDelivery(
+        'web',
+        DELIVERY,
+        {
+          active: 0,
+          closeAll: vi.fn(),
+          show: () => ({ shown: false, reason: 'show-failed' }),
+        },
+        onUnavailable,
+        t.worker,
+      )
+      await t.worker.closeNotifications()
+      if (phase === 'show') result.reject(new Error('worker stopped'))
+      await pending
+      expect(t.own.showNotification).toHaveBeenCalledTimes(phase === 'show' ? 1 : 0)
+      expect(onUnavailable).not.toHaveBeenCalled()
+      expect(vi.getTimerCount()).toBe(0)
+      t.worker.dispose()
+    },
+  )
+
+  it('dismisses only the late delivery if a show succeeds after shutdown', async () => {
+    vi.useFakeTimers()
+    vi.stubGlobal('Notification', { permission: 'granted' })
+    const t = fixture()
+    await flush()
+    const result = Promise.withResolvers<undefined>()
+    t.own.showNotification.mockImplementation(() => result.promise)
+    const pending = t.worker.show(DELIVERY)
+    await t.worker.closeNotifications()
+    const data = { ...MESSAGE, deepLink: `${ORIGIN}/#dsh-notify=session%3Aexample` }
+    const late = closeable(DELIVERY.tag, data)
+    const nextId = 'd_1111111111111111'
+    const next = closeable(`ddn:${nextId}`, { ...data, deliveryId: nextId })
+    t.own.getNotifications.mockResolvedValue([late, next])
+    result.resolve(undefined)
+    expect(await pending).toEqual({ shown: false, reason: 'cancelled' })
+    expect(late.close).toHaveBeenCalledOnce()
+    expect(next.close).not.toHaveBeenCalled()
+    t.worker.dispose()
   })
 
   it('only closes notifications with matching plugin tags and data', async () => {
