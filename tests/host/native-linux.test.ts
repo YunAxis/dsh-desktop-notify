@@ -1212,6 +1212,37 @@ describe('Linux D-Bus backend', () => {
     expect(h.activations).toEqual([ITEM.activationUrl])
   })
 
+  it('cancels a pending connection on dispose and closes a late transport', async () => {
+    vi.useFakeTimers()
+    const fake = new FakeTransport()
+    let connected!: (transport: DbusTransport) => void
+    const connection = new Promise<DbusTransport>((resolve) => {
+      connected = resolve
+    })
+    const connect = vi.fn<DbusConnector>(() => connection)
+    const backend = createLinuxDbusBackend({ address: BUS_ADDRESS, connect })
+    const show = backend.show(ITEM)
+    await Promise.resolve()
+    expect(connect).toHaveBeenCalledOnce()
+    await backend.dispose()
+    expect(connect.mock.calls[0]?.[1].aborted).toBe(true)
+    expect(vi.getTimerCount()).toBe(0)
+    await expect(show).resolves.toEqual({ ok: false, reason: 'disposed' })
+    connected(fake)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(fake.closed).toBe(true)
+    expect(fake.writes).toHaveLength(0)
+  })
+
+  it('skips opening a transport when disposed before setup starts', async () => {
+    const connect = vi.fn(() => new FakeTransport())
+    const backend = createLinuxDbusBackend({ address: BUS_ADDRESS, connect })
+    const probe = backend.probe()
+    await backend.dispose()
+    await expect(probe).resolves.toBe(false)
+    expect(connect).not.toHaveBeenCalled()
+  })
+
   it('clears its timers on dispose', async () => {
     vi.useFakeTimers()
     const h = createHarness()

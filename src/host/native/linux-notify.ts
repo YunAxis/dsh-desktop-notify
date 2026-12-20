@@ -128,7 +128,10 @@ export interface DbusTransport {
 }
 
 /** Opens the transport for a parsed address; injected by tests. */
-export type DbusConnector = (address: UnixBusAddress) => DbusTransport | Promise<DbusTransport>
+export type DbusConnector = (
+  address: UnixBusAddress,
+  signal: AbortSignal,
+) => DbusTransport | Promise<DbusTransport>
 
 /** Construction options for {@link createLinuxDbusBackend}. */
 export interface LinuxDbusBackendOptions {
@@ -250,6 +253,7 @@ class LinuxDbusBackend implements NotificationBackend {
 
   #state: BackendState = 'idle'
   #transport: DbusTransport | null = null
+  #cancelConnect: (() => void) | null = null
   #generation = 0
   #notificationOwner: string | null = null
   #notificationEpoch = 0
@@ -334,6 +338,7 @@ class LinuxDbusBackend implements NotificationBackend {
   dispose(): Promise<void> {
     if (this.#state === 'disposed') return Promise.resolve()
     this.#state = 'disposed'
+    this.#cancelConnect?.()
     this.#generation += 1
     this.#setup = null
     this.#ownerSetup = null
@@ -506,21 +511,29 @@ class LinuxDbusBackend implements NotificationBackend {
 
   #openTransport(address: UnixBusAddress): Promise<DbusTransport> {
     return new Promise((resolve, reject) => {
+      const controller = new AbortController()
       let settled = false
-      const timer = setTimeout(() => {
-        if (settled) return
-        settled = true
-        reject(new DbusCallError('connect-timeout'))
-      }, CONNECT_TIMEOUT_MS)
       const settle = (action: () => void): void => {
         if (settled) return
         settled = true
+        this.#cancelConnect = null
         clearTimeout(timer)
         action()
       }
+      const cancel = (reason: FailureReason): void => {
+        settle(() => {
+          controller.abort()
+          reject(new DbusCallError(reason))
+        })
+      }
+      const timer = setTimeout(() => cancel('connect-timeout'), CONNECT_TIMEOUT_MS)
+      this.#cancelConnect = () => cancel('disposed')
 
       Promise.resolve()
-        .then(() => this.#connect(address))
+        .then(() => {
+          controller.signal.throwIfAborted()
+          return this.#connect(address, controller.signal)
+        })
         .then(
           (transport) => {
             if (settled) {
@@ -854,33 +867,20 @@ function dbusText(value: string): string {
   return points.slice(0, MAX_TEXT_CODE_POINTS).join('')
 }
 
-function connectUnixTransport(address: UnixBusAddress): Promise<DbusTransport> {
+function connectUnixTransport(
+  address: UnixBusAddress,
+  signal: AbortSignal,
+): Promise<DbusTransport> {
   // Linux abstract namespace sockets are addressed by a leading NUL byte.
   const socketPath = address.kind === 'abstract' ? `\u0000${address.name}` : address.name
   return new Promise((resolve, reject) => {
-    let settled = false
-    const socket = connectSocket({ path: socketPath })
+    const socket = connectSocket({ path: socketPath, signal })
     const transport = new SocketTransport(socket)
-    const timer = setTimeout(() => {
-      if (settled) return
-      settled = true
-      socket.destroy()
-      reject(new DbusCallError('connect-timeout'))
-    }, CONNECT_TIMEOUT_MS)
-
     socket.once('connect', () => {
-      if (settled) return
-      settled = true
-      clearTimeout(timer)
       socket.unref()
       resolve(transport)
     })
-    socket.once('error', () => {
-      if (settled) return
-      settled = true
-      clearTimeout(timer)
-      reject(new DbusCallError('connect-failed'))
-    })
+    socket.once('error', () => reject(new DbusCallError('connect-failed')))
   })
 }
 
