@@ -30,6 +30,20 @@ describe('decideLane', () => {
     now: NOW,
   }
 
+  it('separates identical receiver IDs across access classes with several watchers', () => {
+    const local = { ...focused, receiverId: 'shared' }
+    const remote = page({ pageId: 'remote', access: 'remote', receiverId: 'shared' })
+    const other = page({ pageId: 'watcher', access: 'remote', receiverId: 'other', focused: true })
+    const input = { ...base, runtime: 'web' as const, mode: 'tab' as const }
+    expect(decideLane({ ...input, pages: [local, other, remote] })).toEqual({
+      kind: 'browser',
+      pageId: remote.pageId,
+    })
+    expect(
+      decideLane({ ...input, pages: [local, other, { ...remote, receiverId: 'other' }] }).kind,
+    ).toBe('silent')
+  })
+
   it('uses the browser lane when a web page is attached', () => {
     expect(decideLane({ ...base, runtime: 'web' })).toEqual({
       kind: 'browser',

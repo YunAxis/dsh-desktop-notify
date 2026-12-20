@@ -46,7 +46,7 @@ export interface DeliveryPage {
 
 /** Unknown receivers stay page-local, rather than being merged by network address. */
 export function receiverKey(page: DeliveryPage): string {
-  return `${page.access === 'local' ? 'local' : 'remote'}:${page.receiverId ?? page.pageId}`
+  return page.receiverId ?? page.pageId
 }
 
 /** Elapsed time clamped at zero, so a clock jump cannot look like the future. */
