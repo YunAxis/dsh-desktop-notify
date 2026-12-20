@@ -43,10 +43,7 @@ const MAX_INI_BYTES = 1024 * 1024
 
 /** A safe write failure the route can report without exposing file contents. */
 export type FirefoxPrefError =
-  | 'user-js-too-large'
-  | 'user-js-unreadable'
-  | 'user-js-symlink'
-  | 'user-js-write-failed'
+  'user-js-too-large' | 'user-js-unreadable' | 'user-js-symlink' | 'user-js-write-failed'
 
 /** The host-side manager the route uses. */
 export interface FirefoxPrefManager {

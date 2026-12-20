@@ -16,10 +16,7 @@ import { type ClickId, makeClickId } from '../shared/ids.ts'
 
 /** Why a page notification was not created. */
 export type PageNotificationFailure =
-  | 'permission-denied'
-  | 'permission-default'
-  | 'unsupported'
-  | 'show-failed'
+  'permission-denied' | 'permission-default' | 'unsupported' | 'show-failed'
 
 /** Whether a failed page show means the page lane should step aside for now. */
 export function pageLaneUnavailable(reason: PageNotificationFailure): boolean {
