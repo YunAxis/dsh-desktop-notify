@@ -253,28 +253,40 @@ export function createStartupReporter(options: StartupReporterOptions): StartupR
     timer.unref?.()
   }
 
-  const settle = async (): Promise<void> => {
-    const loader = options.ctx.get('loader')
-    if (isRecord(loader) && typeof loader.await === 'function') {
-      await Promise.race([
-        (loader.await as () => Promise<void>)(),
-        new Promise<void>((resolve) => {
-          const t = setTimeout(resolve, 2_000)
-          t.unref?.()
-        }),
-      ]).catch(() => undefined)
-    }
-    await new Promise<void>((resolve) => {
-      const t = setTimeout(resolve, settleMs)
-      t.unref?.()
+  let cancelWait: (() => void) | undefined
+  const wait = (ms: number): Promise<void> =>
+    new Promise((resolve) => {
+      const deadline = setTimeout(resolve, ms)
+      deadline.unref?.()
+      cancelWait = () => {
+        clearTimeout(deadline)
+        cancelWait = undefined
+        resolve()
+      }
     })
+
+  const settle = async (): Promise<void> => {
+    try {
+      const loader = options.ctx.get('loader')
+      if (isRecord(loader) && typeof loader.await === 'function') {
+        await Promise.race([(loader.await as () => Promise<void>)(), wait(2_000)])
+      }
+    } catch {
+      // Inventory can still be read when the optional loader is unavailable.
+    } finally {
+      cancelWait?.()
+    }
+    if (!disposed) {
+      await wait(settleMs)
+      cancelWait = undefined
+    }
   }
 
   const collect = async (): Promise<StartupSummary | null> => {
-    const manager = options.ctx.get('pluginManager')
-    if (!isRecord(manager) || typeof manager.listPlugins !== 'function') return null
-    if (typeof manager.listBundles !== 'function') return null
     try {
+      const manager = options.ctx.get('pluginManager')
+      if (!isRecord(manager) || typeof manager.listPlugins !== 'function') return null
+      if (typeof manager.listBundles !== 'function') return null
       const [plugins, bundles] = await Promise.all([
         (manager.listPlugins as () => Promise<unknown[]>)(),
         (manager.listBundles as () => Promise<unknown[]>)(),
@@ -291,7 +303,7 @@ export function createStartupReporter(options: StartupReporterOptions): StartupR
 
   return {
     start() {
-      if (started) return
+      if (started || disposed) return
       started = true
       if (once) {
         const g = globalThis as Record<PropertyKey, unknown>
@@ -334,6 +346,7 @@ export function createStartupReporter(options: StartupReporterOptions): StartupR
     },
     dispose() {
       disposed = true
+      cancelWait?.()
       clearTimer()
     },
   }
