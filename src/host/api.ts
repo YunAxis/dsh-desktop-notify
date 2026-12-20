@@ -257,19 +257,19 @@ export function createNotifyApi(deps: NotifyApiDeps): NotifyApiService {
   let closed = false
   const seen = new Map<string, number>()
 
-  const prune = (now: number): void => {
-    for (const [candidate, at] of seen) {
-      if (now - at >= DEDUP_WINDOW_MS) seen.delete(candidate)
-    }
-  }
-
+  let lastCheck = 0
   const isDuplicate = (key: string, now: number): boolean => {
-    prune(now)
+    // Entries are inserted in time order. Only a clock rollback needs a full scan.
+    const rolledBack = now < lastCheck
+    lastCheck = now
+    for (const [candidate, at] of seen) {
+      if (now < at || now - at >= DEDUP_WINDOW_MS) seen.delete(candidate)
+      else if (!rolledBack) break
+    }
     return seen.has(key)
   }
 
   const remember = (key: string, now: number): void => {
-    prune(now)
     seen.delete(key)
     seen.set(key, now)
     if (seen.size > DEDUP_MAX) {
@@ -299,13 +299,15 @@ export function createNotifyApi(deps: NotifyApiDeps): NotifyApiService {
         return outcomeOf(declared, false, false, false, 'api-disabled')
       }
       const now = deps.now()
-      const key = JSON.stringify([
-        normalized.title,
-        normalized.message,
-        normalized.click,
-        normalized.sessionIds,
-      ])
-      if (!force && isDuplicate(key, now)) {
+      const key = force
+        ? null
+        : JSON.stringify([
+            normalized.title,
+            normalized.message,
+            normalized.click,
+            normalized.sessionIds,
+          ])
+      if (key !== null && isDuplicate(key, now)) {
         return outcomeOf(declared, true, false, false, 'duplicate')
       }
       const result = deps.notifier.enqueue(
@@ -321,7 +323,7 @@ export function createNotifyApi(deps: NotifyApiDeps): NotifyApiService {
       const queued = result.queued === true || result.delivered
       // A failed attempt must not occupy the duplicate window: a caller that
       // retries after a page disappeared should get a new delivery attempt.
-      if (queued && !force) remember(key, now)
+      if (queued && key !== null) remember(key, now)
       return outcomeOf(
         declared,
         true,
@@ -349,6 +351,7 @@ export function createNotifyApi(deps: NotifyApiDeps): NotifyApiService {
     led: null,
     close(): void {
       closed = true
+      seen.clear()
     },
   }
 }
