@@ -1,16 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 苏拾柒 and 沐云Mvyvn
 
-import {
-  mkdir,
-  mkdtemp,
-  readFile,
-  realpath,
-  rm,
-  symlink,
-  utimes,
-  writeFile,
-} from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, symlink, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, relative } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -87,7 +78,16 @@ describe('Firefox preference manager', () => {
 
     await writeFile(ini, `${withDefault}\n[Install4F96D1932A9F858E]\nDefault=old\n`)
     expect(pref.status().profile).toBe('old')
-    expect(pref.apply('set').profilePath).toBe(await realpath(join(root, 'old')))
+    expect(pref.apply('set')).toMatchObject({
+      profileName: 'old',
+      snapshot: { profile: 'old', configured: true, managed: true },
+    })
+    expect(await readFile(join(root, 'old', 'user.js'), 'utf8')).toContain(
+      `user_pref("${FIREFOX_NOTIFICATION_PREF}", false);`,
+    )
+    await expect(readFile(join(root, 'default', 'user.js'), 'utf8')).rejects.toMatchObject({
+      code: 'ENOENT',
+    })
   })
 
   it('refuses to fall back when the default profile is outside the root', async () => {
