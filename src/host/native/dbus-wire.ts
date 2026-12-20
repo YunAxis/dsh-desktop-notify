@@ -52,11 +52,7 @@ const MAX_ADDRESS_ENTRIES = 8
 
 /** Primitive value a message body may carry. Dictionaries decode to a map. */
 export type WireValue =
-  | string
-  | number
-  | boolean
-  | readonly WireValue[]
-  | ReadonlyMap<string, WireValue>
+  string | number | boolean | readonly WireValue[] | ReadonlyMap<string, WireValue>
 
 /** The four message kinds this codec understands. */
 export type DbusMessageKind = 'method-call' | 'method-return' | 'error' | 'signal'

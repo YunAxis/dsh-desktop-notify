@@ -126,11 +126,7 @@ export function deriveSettingsView(input: SettingsViewInput): SettingsViewState 
 }
 
 export type FirefoxCompatibility =
-  | 'not-applicable'
-  | 'checking'
-  | 'manual'
-  | 'needs-setup'
-  | 'configured'
+  'not-applicable' | 'checking' | 'manual' | 'needs-setup' | 'configured'
 
 export function deriveFirefoxCompatibility(
   firefoxOnWindows: boolean,

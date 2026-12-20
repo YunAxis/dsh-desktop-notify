@@ -35,11 +35,7 @@ import { ConsumedStore } from './consumed-store.ts'
 
 /** Failure codes a verifier can report. */
 export type TokenVerifyFailure =
-  | 'token-invalid'
-  | 'token-expired'
-  | 'target-invalid'
-  | 'token-reused'
-  | 'token-store-failed'
+  'token-invalid' | 'token-expired' | 'target-invalid' | 'token-reused' | 'token-store-failed'
 
 /** Payload carried by a token. */
 export interface TokenClaims {

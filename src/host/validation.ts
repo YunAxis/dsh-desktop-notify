@@ -67,8 +67,7 @@ const ChatGptReloginSchema = z
 
 /** A validated value or a message safe to return as `body-invalid`. */
 export type ParseResult<T> =
-  | { readonly ok: true; readonly value: T }
-  | { readonly ok: false; readonly message: string }
+  { readonly ok: true; readonly value: T } | { readonly ok: false; readonly message: string }
 
 function firstIssue(error: z.ZodError): string {
   const issue = error.issues[0]

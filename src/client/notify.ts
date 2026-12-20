@@ -21,8 +21,7 @@ export type ShowFailure = 'permission-denied' | 'permission-default' | 'unsuppor
 
 /** Outcome of one presentation attempt. */
 export type ShowResult =
-  | { readonly shown: true }
-  | { readonly shown: false; readonly reason: ShowFailure }
+  { readonly shown: true } | { readonly shown: false; readonly reason: ShowFailure }
 
 /**
  * The options this plugin sets.
