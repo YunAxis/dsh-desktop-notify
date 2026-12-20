@@ -75,23 +75,21 @@ function arrayOf(value: unknown): readonly unknown[] {
   return Array.isArray(value) ? value : []
 }
 
-function bundleName(bundle: Record<string, unknown>): string | null {
-  return stringOf(bundle.name)
-}
-
 /** Count the loader entries a user-installed bundle contributes. */
 export function summarizeUserPlugins(
   plugins: readonly unknown[],
   bundles: readonly unknown[],
 ): StartupSummary {
-  const userBundles = bundles.filter(
-    (bundle) => isRecord(bundle) && bundle.installed === true && bundle.availability === 'profile',
-  )
+  const disabledBundles: Record<string, unknown>[] = []
   const entryIds = new Set<string>()
   const moduleNames = new Set<string>()
-  for (const bundle of userBundles) {
-    if (!isRecord(bundle)) continue
-    const name = bundleName(bundle)
+  let marketEnabled = false
+  for (const bundle of bundles) {
+    if (!isRecord(bundle) || bundle.installed !== true) continue
+    const name = stringOf(bundle.name)
+    if (name !== null && bundle.enabled === true && MARKET_NAMES.has(name)) marketEnabled = true
+    if (bundle.availability !== 'profile') continue
+    if (bundle.enabled === false) disabledBundles.push(bundle)
     if (name !== null) moduleNames.add(name)
     for (const row of arrayOf(bundle.rows)) {
       if (!isRecord(row)) continue
@@ -124,8 +122,7 @@ export function summarizeUserPlugins(
 
   // A disabled bundle has no live loader entries, so its rows are counted
   // from the bundle patch itself.
-  for (const bundle of userBundles) {
-    if (!isRecord(bundle) || bundle.enabled !== false) continue
+  for (const bundle of disabledBundles) {
     const rows = arrayOf(bundle.rows)
     if (rows.length === 0) {
       disabled += 1
@@ -140,16 +137,6 @@ export function summarizeUserPlugins(
     }
   }
 
-  const marketEnabled = bundles.some((bundle) => {
-    if (!isRecord(bundle)) return false
-    const name = bundleName(bundle)
-    return (
-      name !== null &&
-      MARKET_NAMES.has(name) &&
-      bundle.installed === true &&
-      bundle.enabled === true
-    )
-  })
   return { loaded, abnormal, disabled, marketEnabled }
 }
 

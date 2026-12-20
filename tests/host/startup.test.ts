@@ -73,6 +73,25 @@ describe('startup inventory', () => {
     })
   })
 
+  it('detects an enabled installation-wide market without counting its loader row', () => {
+    const market = {
+      name: 'dshmarket',
+      installed: true,
+      availability: 'installation',
+      enabled: true,
+      rows: [{ entryId: 'e4' }],
+    }
+    expect(summarizeUserPlugins(plugins, [market])).toEqual({
+      loaded: 0,
+      abnormal: 0,
+      disabled: 0,
+      marketEnabled: true,
+    })
+    expect(summarizeUserPlugins(plugins, [{ ...market, installed: false }]).marketEnabled).toBe(
+      false,
+    )
+  })
+
   it('omits the upgrade clause when the market count is unknown', () => {
     const summary = { loaded: 2, abnormal: 1, disabled: 1, marketEnabled: true }
     expect(startupBody(summary, 3)).toBe(
