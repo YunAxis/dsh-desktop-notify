@@ -78,7 +78,7 @@ Web 的服务工作线程后备使用 `/dnotify/` 专用作用域，不接管 DS
 
 - 页面级通知的点击在页面任务里执行，页面 ack `navigated` 或失败原因，入口记为 `browser-page`。
 - Service Worker 只在页面通知不可用时兜底，且只在无法交付时 ack：`focus-failed`、`no-window`、`open-failed`；成功交给页面后由页面 ack。
-- 浏览器入口的 ack 必须携带本进程实际投递给浏览器页面的 `deliveryId`；未签发或已过期的 `deliveryId` 被忽略且不写账本，同一 `clickId` 的重复回报保持幂等。`deliveryId` 只在 SSE 响应接受该帧后登记：立即写入立即登记，背压排队在排空后实际写入时登记，排队期间连接关闭被丢弃的帧不登记；因此投递 `sent` 不代表已经签发，未写入的排队帧不能用于回报。
+- 浏览器入口的 ack 必须携带本进程实际投递给浏览器页面的 `deliveryId`；未签发、所属宿主进程已重启或已被容量淘汰的 `deliveryId` 被忽略且不写账本，同一 `clickId` 的重复回报保持幂等。`deliveryId` 只在 SSE 响应接受该帧后登记：立即写入立即登记，背压排队在排空后实际写入时登记，排队期间连接关闭被丢弃的帧不登记；因此投递 `sent` 不代表已经签发，未写入的排队帧不能用于回报。登记仅有界保存在宿主进程内存中（最多 4096 条，超出时淘汰最旧签发的记录，重新登记会刷新位置），不按时间过期，重启即清空。
 - `/click` 与 `/activate` 的投递结果由路由写入账本（入口分别记为 `http` 与 `protocol`），同时增加点击计数；页面 ack 只覆盖浏览器入口。
 - 窗口恢复不等于前台：Firefox 的 `alerts.useSystemBackend.windows.notificationserver.enabled=false` 时点击能回到页面，但 Windows 不授予浏览器前台权，窗口可能仍被其他应用盖住；改为 `true` 会让点击不再回到页面。插件固定要求 `false`，接受该边界，不伪造前台权。
 
