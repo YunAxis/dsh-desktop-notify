@@ -20,14 +20,9 @@ import { decideLane, type NativeReason } from '../domain/lane.ts'
 import type { NotificationIntent } from '../domain/notification.ts'
 import type { Delivery, Runtime } from '../shared/contract.ts'
 import { type DeliveryId, makeDeliveryId } from '../shared/ids.ts'
-import {
-  CHATGPT_RELOGIN_KIND,
-  EXTERNAL_KIND,
-  kindSettingOf,
-  type SilenceMode,
-} from '../shared/kinds.ts'
+import { CHATGPT_RELOGIN_KIND, EXTERNAL_KIND, type SilenceMode } from '../shared/kinds.ts'
 import type { ClickTarget } from '../shared/target.ts'
-import type { PluginConfig } from './config.ts'
+import { type PluginConfig, readKindSetting } from './config.ts'
 import { DESKTOP_OPEN_URL } from './desktop.ts'
 import type { LoggerLike } from './dsh.ts'
 import type { DeepLink } from './entry-url.ts'
@@ -120,12 +115,6 @@ function sessionIdOf(target: ClickTarget): string | null {
   return target.kind === 'session' ? target.sessionId : null
 }
 
-function gateSessionIds(intent: NotificationIntent): readonly string[] {
-  if (intent.sessionIds !== undefined) return intent.sessionIds
-  const id = sessionIdOf(intent.target)
-  return id === null ? [] : [id]
-}
-
 function settingFor(
   config: PluginConfig,
   intent: NotificationIntent,
@@ -146,7 +135,7 @@ function settingFor(
   if (options?.skipKindSetting === true) {
     return { enabled: true, silence: options.silence ?? 'session' }
   }
-  return kindSettingOf(config.kindSettings, intent.kind, config.silence)
+  return readKindSetting(config, intent.kind)
 }
 
 function prepare(deps: NotifierDeps): PreparedDelivery {
@@ -344,7 +333,7 @@ function resolve(
   const lane = decideLane({
     runtime: deps.runtime(),
     sessionId: sessionIdOf(intent.target),
-    sessionIds: gateSessionIds(intent),
+    ...(intent.sessionIds === undefined ? {} : { sessionIds: intent.sessionIds }),
     mode: setting.silence,
     browser: deps.config.browser,
     pages: deps.registry.deliveryPages(),

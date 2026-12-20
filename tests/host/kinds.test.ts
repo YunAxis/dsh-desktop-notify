@@ -17,6 +17,11 @@ describe('notification kinds', () => {
     expect(new Set(NOTIFICATION_KINDS).size).toBe(NOTIFICATION_KINDS.length)
   })
 
+  it('ignores inherited property names in legacy rows', () => {
+    const rows = ['constructor', 'toString', '__proto__'].map((kind) => ({ kind }))
+    expect(normalizeKindSettings(rows)).toEqual(DEFAULT_KIND_SETTINGS)
+  })
+
   it('maps the v2 ask row to the question kind, not to approval', () => {
     const settings = normalizeKindSettings([{ kind: 'ask', enabled: false }])
     expect(kindSettingOf(settings, 'question').enabled).toBe(false)

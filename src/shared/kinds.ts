@@ -123,6 +123,47 @@ const LEGACY_KIND_ALIASES: Readonly<Record<string, NotificationKind>> = {
   compaction: 'compaction-end',
 }
 
+function settingFromRow(
+  kind: NotificationKind,
+  row: Record<string, unknown> | undefined,
+  fallbackSilence?: SilenceMode,
+): KindSetting {
+  const fallback = KIND_DEFAULTS[kind]
+  return {
+    kind,
+    enabled: typeof row?.enabled === 'boolean' ? row.enabled : fallback.enabled,
+    silence: isFixedNeverSilence(kind)
+      ? 'never'
+      : isSilenceMode(row?.silence)
+        ? row.silence
+        : (fallbackSilence ?? fallback.silence),
+  }
+}
+
+function legacyKind(value: unknown): NotificationKind | undefined {
+  return typeof value === 'string' && Object.hasOwn(LEGACY_KIND_ALIASES, value)
+    ? LEGACY_KIND_ALIASES[value]
+    : undefined
+}
+
+/** Read one live row without materializing the other kinds. Last explicit row wins. */
+export function normalizeKindSetting(
+  raw: unknown,
+  kind: NotificationKind,
+  fallbackSilence?: SilenceMode,
+): KindSetting {
+  let legacy: Record<string, unknown> | undefined
+  if (Array.isArray(raw)) {
+    for (let i = raw.length - 1; i >= 0; i--) {
+      const row = raw[i] as Record<string, unknown> | null
+      if (typeof row !== 'object' || row === null) continue
+      if (row.kind === kind) return settingFromRow(kind, row, fallbackSilence)
+      if (legacy === undefined && legacyKind(row.kind) === kind) legacy = row
+    }
+  }
+  return settingFromRow(kind, legacy, fallbackSilence)
+}
+
 /**
  * Normalize an accepted `types` value into exactly one row per known kind.
  *
@@ -140,39 +181,22 @@ export function normalizeKindSettings(
 ): readonly KindSetting[] {
   const byKind = new Map<NotificationKind, KindSetting>()
   for (const kind of NOTIFICATION_KINDS) {
-    const fallback = KIND_DEFAULTS[kind]
-    byKind.set(kind, {
-      kind,
-      enabled: fallback.enabled,
-      silence: isFixedNeverSilence(kind) ? 'never' : (fallbackSilence ?? fallback.silence),
-    })
+    byKind.set(kind, settingFromRow(kind, undefined, fallbackSilence))
   }
   if (!Array.isArray(raw)) return [...byKind.values()]
-
-  const apply = (kind: NotificationKind, record: Record<string, unknown>): void => {
-    const fallback = KIND_DEFAULTS[kind]
-    byKind.set(kind, {
-      kind,
-      enabled: typeof record.enabled === 'boolean' ? record.enabled : fallback.enabled,
-      silence: isFixedNeverSilence(kind)
-        ? 'never'
-        : isSilenceMode(record.silence)
-          ? record.silence
-          : (fallbackSilence ?? fallback.silence),
-    })
-  }
 
   // Legacy rows first: an explicit v3 row for the same kind wins.
   for (const entry of raw) {
     if (typeof entry !== 'object' || entry === null) continue
     const record = entry as Record<string, unknown>
-    const legacy = typeof record.kind === 'string' ? LEGACY_KIND_ALIASES[record.kind] : undefined
-    if (legacy !== undefined) apply(legacy, record)
+    const legacy = legacyKind(record.kind)
+    if (legacy !== undefined) byKind.set(legacy, settingFromRow(legacy, record, fallbackSilence))
   }
   for (const entry of raw) {
     if (typeof entry !== 'object' || entry === null) continue
     const record = entry as Record<string, unknown>
-    if (isNotificationKind(record.kind)) apply(record.kind, record)
+    if (isNotificationKind(record.kind))
+      byKind.set(record.kind, settingFromRow(record.kind, record, fallbackSilence))
   }
   return [...byKind.values()]
 }

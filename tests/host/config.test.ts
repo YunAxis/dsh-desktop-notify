@@ -2,7 +2,7 @@
 // Copyright (C) 2026 苏拾柒 and 沐云Mvyvn
 
 import { describe, expect, it } from 'vitest'
-import { Config, parseConfig } from '../../src/host/config.ts'
+import { Config, parseConfig, readKindSetting } from '../../src/host/config.ts'
 import { DEFAULT_KIND_SETTINGS, kindSettingOf, NOTIFICATION_KINDS } from '../../src/shared/kinds.ts'
 
 function volatile<T>(read: () => T): { get(): T } {
@@ -120,6 +120,30 @@ describe('live plugin config', () => {
     expect(config.browser).toBe(true)
     expect(config.native).toBe(true)
     expect(kindSettingOf(config.kindSettings, 'turn-end').enabled).toBe(true)
+  })
+
+  it('matches full normalization on live edits, duplicate rows and legacy aliases', () => {
+    const types = [
+      { kind: 'job-settled', enabled: true },
+      { kind: 'job-settled', enabled: false },
+      { kind: 'jobs', enabled: true },
+      { kind: 'ask', enabled: false },
+      { kind: 'ask', enabled: true, silence: 'never' },
+      { kind: 'startup', enabled: false, silence: 'tab' },
+    ]
+    let silence: string | undefined
+    const config = parseConfig({ types: volatile(() => types), silence: volatile(() => silence) })
+    const check = () =>
+      expect(NOTIFICATION_KINDS.map((kind) => readKindSetting(config, kind))).toEqual(
+        config.kindSettings,
+      )
+    check()
+    silence = 'never'
+    types.splice(1, 1)
+    check()
+    types.splice(0, 1)
+    types[0] = { kind: 'jobs', enabled: false }
+    check()
   })
 
   it('normalizes a partial types array to one row per kind', () => {
