@@ -14,7 +14,7 @@
  * directory. Neither is ever replaced by the literal word "会话".
  */
 
-import { basename } from 'node:path'
+import { basename, win32 } from 'node:path'
 import {
   buildNotification,
   type NotificationEvent,
@@ -82,9 +82,9 @@ function sessionIdOf(session: unknown): string | null {
 function workspaceOf(session: unknown): string | null {
   const cwd = stringOf(headerOf(session)?.cwd)
   if (cwd === null) return null
-  const trimmed = cwd.replace(/[\\/]+$/, '')
-  if (trimmed.length === 0) return null
-  return basename(trimmed) || null
+  // A Windows session header can be read on a POSIX host.
+  const name = win32.isAbsolute(cwd) && !cwd.startsWith('/') ? win32.basename(cwd) : basename(cwd)
+  return name || null
 }
 
 /** Read one optional service without letting a guard rejection escape. */
@@ -136,13 +136,15 @@ function sessionById(source: SessionFacts | undefined, id: string | null): unkno
  */
 function rootSessionOf(source: SessionFacts | undefined, session: unknown): unknown {
   let current = session
-  const seen = new Set<string>()
+  let seen: Set<string> | undefined
   for (let depth = 0; depth < 16; depth += 1) {
-    if (stringOf(headerOf(current)?.origin) !== 'subagent') break
-    const parentId = stringOf(headerOf(current)?.parentSession)
-    if (parentId === null || seen.has(parentId)) break
+    const header = headerOf(current)
+    if (header?.origin !== 'subagent') break
+    const parentId = stringOf(header.parentSession)
+    if (parentId === null || seen?.has(parentId)) break
     const parent = sessionById(source, parentId)
     if (parent === undefined) break
+    seen ??= new Set()
     seen.add(parentId)
     current = parent
   }
@@ -543,16 +545,18 @@ export function intentFromSessionEvent(
   source?: SessionFacts,
 ): NotificationEvent | null {
   if (!isRecord(event) || typeof event.type !== 'string') return null
-  // One session event arrives for every step and tool call, but only a few
-  // types notify. The wording is the cheap gate: the facts read the title
-  // service, which folds the session's whole event log, so they are read only
-  // for an event that actually becomes a notification.
-  const wording = sessionWording(
-    session,
-    event.type,
-    isRecord(event.data) ? event.data : {},
-    source,
-  )
+  const raw = event.data
+  return intentFromSessionData(session, event.type, isRecord(raw) ? raw : {}, source)
+}
+
+function intentFromSessionData(
+  session: unknown,
+  type: string,
+  data: Record<string, unknown>,
+  source?: SessionFacts,
+): NotificationEvent | null {
+  // The title service folds the full event log. Only read it for a notice.
+  const wording = sessionWording(session, type, data, source)
   if (wording === null) return null
   const facts = factsOf(source, session)
   if (facts.sessionId === null) return null
@@ -674,8 +678,7 @@ function excerptPoints(text: string, limit: number): string[] {
 }
 
 /** Keep the notification preview without joining or traversing the full response. */
-function assistantText(event: Record<string, unknown>): string | null {
-  const data = isRecord(event.data) ? event.data : {}
+function assistantText(data: Record<string, unknown>): string | null {
   const message = isRecord(data.message) ? data.message : null
   const content = message?.content
   if (typeof content === 'string') return excerptPoints(content, EXCERPT_POINTS).join('')
@@ -699,9 +702,10 @@ function assistantText(event: Record<string, unknown>): string | null {
 
 /** The first paragraph of a turn's ending output. */
 export function firstParagraph(text: string): string {
-  const [first = ''] = text.replace(/\r\n?/g, '\n').split(/\n\s*\n/)
-  const trimmed = first.trim()
-  return trimmed.length === 0 ? text.trim() : trimmed
+  const normalized = text.replace(/\r\n?/g, '\n')
+  const boundary = normalized.search(/\n\s*\n/)
+  const first = boundary < 0 ? normalized : normalized.slice(0, boundary)
+  return first.trim() || text.trim()
 }
 
 /**
@@ -778,10 +782,11 @@ export function startSessions(
       return outputs.get(sessionId) ?? null
     },
   }
-  const rememberOutput = (session: unknown, event: Record<string, unknown>): void => {
+  const rememberOutput = (session: unknown, data: Record<string, unknown>): void => {
     const id = sessionIdOf(session)
-    const text = assistantText(event)
-    if (id === null || text === null) return
+    if (id === null) return
+    const text = assistantText(data)
+    if (text === null) return
     if (!outputs.has(id) && outputs.size >= 128) {
       const oldest = outputs.keys().next().value
       if (oldest !== undefined) outputs.delete(oldest)
@@ -794,9 +799,8 @@ export function startSessions(
 
   interface TerminalCall {
     readonly kind: 'open' | 'close'
-    readonly name?: string
-    readonly type?: string
-    readonly sessionId?: string
+    readonly name: string | null
+    readonly sessionId: string | null
   }
   const terminalCalls = new Map<string, TerminalCall>()
   const terminalLabels = new Map<string, string>()
@@ -833,26 +837,17 @@ export function startSessions(
   }
 
   const trackTerminalCall = (data: Record<string, unknown>): void => {
-    const name = stringOf(data.name)
-    const callId = stringOf(data.callId)
-    if (name === null || callId === null) return
+    const name = data.name
     if (name !== 'terminal_open' && name !== 'terminal_close') return
-    let args: Record<string, unknown> = {}
-    if (typeof data.arguments === 'string') {
-      try {
-        const parsed: unknown = JSON.parse(data.arguments)
-        if (isRecord(parsed)) args = parsed
-      } catch {
-        // A malformed call is not a notification.
-      }
-    }
+    const callId = stringOf(data.callId)
+    if (callId === null) return
+    const raw = data.arguments
+    const args = typeof raw === 'string' ? argumentsOf(raw) : null
+    const label = stringOf(args?.name)
     remember(terminalCalls, callId, {
       kind: name === 'terminal_open' ? 'open' : 'close',
-      ...(stringOf(args.name) === null ? {} : { name: boundedText(stringOf(args.name) as string) }),
-      ...(stringOf(args.type) === null ? {} : { type: boundedText(stringOf(args.type) as string) }),
-      ...(stringOf(args.sessionId) === null
-        ? {}
-        : { sessionId: stringOf(args.sessionId) as string }),
+      name: label === null ? null : boundedText(label),
+      sessionId: stringOf(args?.sessionId),
     })
   }
 
@@ -872,7 +867,7 @@ export function startSessions(
     if (call.kind === 'open') {
       if (failed || text === null) return null
       const parsed = parseTerminalOpen(text)
-      const terminalId = parsed?.sessionId ?? call.sessionId ?? null
+      const terminalId = parsed?.sessionId ?? call.sessionId
       if (terminalId === null) return null
       const label = boundedText(parsed?.name ?? call.name ?? terminalId)
       remember(terminalLabels, terminalId, label)
@@ -885,7 +880,7 @@ export function startSessions(
     }
 
     const parsed = text === null ? null : parseTerminalClose(text)
-    const terminalId = parsed?.sessionId ?? call.sessionId ?? null
+    const terminalId = parsed?.sessionId ?? call.sessionId
     const label = boundedText(
       terminalId === null
         ? (call.name ?? '持久终端')
@@ -904,41 +899,42 @@ export function startSessions(
   ctx.effect(() => {
     const offSession = ctx.on('session/event', (session, event) => {
       if (!isRecord(event)) return
-      if (event.type === 'assistant/message') {
-        rememberOutput(session, event)
-        return
-      }
-      const data = isRecord(event.data) ? event.data : {}
-      if (event.type === 'tool/call') {
-        trackTerminalCall(data)
-        return
-      }
-      if (event.type === 'approval/asked') {
-        const id = stringOf(data.id)
-        if (id !== null) {
-          const reason = stringOf(data.reason)
-          remember(pendingApprovals, id, {
-            tool: stringOf(data.toolName) ?? '工具',
-            reason: reason === null ? null : boundedText(reason),
-            at: now(),
-          })
+      const type = event.type
+      if (typeof type !== 'string') return
+      const raw = event.data
+      const data = isRecord(raw) ? raw : {}
+      switch (type) {
+        case 'assistant/message':
+          rememberOutput(session, data)
+          return
+        case 'tool/call':
+          trackTerminalCall(data)
+          return
+        case 'approval/asked': {
+          const id = stringOf(data.id)
+          if (id !== null) {
+            const reason = stringOf(data.reason)
+            remember(pendingApprovals, id, {
+              tool: stringOf(data.toolName) ?? '工具',
+              reason: reason === null ? null : boundedText(reason),
+              at: now(),
+            })
+          }
+          break
         }
+        case 'approval/decided':
+          deliver(deniedIntentFromDecision(session, data, pendingApprovals, now(), facts))
+          return
+        case 'tool/ptc-dispatch': {
+          const question = questionIntentFromPtc(session, data, facts)
+          if (!claimQuestion(question)) deliver(question)
+          return
+        }
+        case 'tool/result':
+          deliver(terminalIntent(session, data))
+          return
       }
-      if (event.type === 'approval/decided') {
-        deliver(deniedIntentFromDecision(session, data, pendingApprovals, now(), facts))
-        return
-      }
-      if (event.type === 'tool/ptc-dispatch') {
-        const question = questionIntentFromPtc(session, data, facts)
-        if (claimQuestion(question)) return
-        deliver(question)
-        return
-      }
-      if (event.type === 'tool/result') {
-        deliver(terminalIntent(session, data))
-        return
-      }
-      deliver(intentFromSessionEvent(session, event, facts))
+      deliver(intentFromSessionData(session, type, data, facts))
     })
     const offSubagent = ctx.on('subagent/end', (info) => {
       if (isRecord(info) && isRalphChild(info.id)) return

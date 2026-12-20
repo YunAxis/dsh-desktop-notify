@@ -86,6 +86,30 @@ describe('startup report', () => {
     expect(report?.[1]).toEqual(expect.objectContaining({ body: JSON.stringify({ updatable: 2 }) }))
   })
 
+  it.each([1, 3])('skips reminder lookup for public count %i and two rows', async (updatable) => {
+    const fetchMock = vi.fn(async (url: string, _init?: RequestInit) => {
+      if (url === '/dsh-market/api/v1/updates/summary') {
+        return {
+          ok: true,
+          json: async () => ({ updatable, packages: [{ name: 'a' }, { name: 'b' }] }),
+        }
+      }
+      return { ok: true, json: async () => ({ updateExempt: ['a'] }) }
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    await reportStartup({ startupMarket: true })
+
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+      '/dsh-market/api/v1/updates/summary',
+      '/dnotify/startup-report',
+    ])
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      '/dnotify/startup-report',
+      expect.objectContaining({ body: JSON.stringify({ updatable }) }),
+    )
+  })
+
   it('keeps the public count when a package row is malformed', async () => {
     const fetchMock = vi.fn(async (url: string, _init?: RequestInit) => {
       if (url === '/dsh-market/api/v1/updates/summary') {

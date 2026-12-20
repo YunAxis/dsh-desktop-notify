@@ -73,6 +73,25 @@ describe('startup inventory', () => {
     })
   })
 
+  it('detects an enabled installation-wide market without counting its loader row', () => {
+    const market = {
+      name: 'dshmarket',
+      installed: true,
+      availability: 'installation',
+      enabled: true,
+      rows: [{ entryId: 'e4' }],
+    }
+    expect(summarizeUserPlugins(plugins, [market])).toEqual({
+      loaded: 0,
+      abnormal: 0,
+      disabled: 0,
+      marketEnabled: true,
+    })
+    expect(summarizeUserPlugins(plugins, [{ ...market, installed: false }]).marketEnabled).toBe(
+      false,
+    )
+  })
+
   it('omits the upgrade clause when the market count is unknown', () => {
     const summary = { loaded: 2, abnormal: 1, disabled: 1, marketEnabled: true }
     expect(startupBody(summary, 3)).toBe(
@@ -136,6 +155,65 @@ describe('startup reporter', () => {
       delivered: true,
     }))
   }
+
+  it.each(['pending', 'settled', 'absent'])(
+    'releases startup timers on dispose with a %s loader',
+    async (state) => {
+      vi.useFakeTimers()
+      try {
+        const notify = makeNotify()
+        const loader = {
+          await: () => (state === 'pending' ? new Promise<void>(() => {}) : Promise.resolve()),
+        }
+        const get = vi.fn(() => (state === 'absent' ? undefined : loader))
+        const reporter = createStartupReporter({
+          ctx: { get } as unknown as HostContext,
+          notifier: { notify } as unknown as Notifier,
+          logger,
+          once: false,
+        })
+        reporter.start()
+        await vi.advanceTimersByTimeAsync(1)
+        expect(vi.getTimerCount()).toBe(1)
+        reporter.dispose()
+        await vi.advanceTimersByTimeAsync(0)
+        expect(vi.getTimerCount()).toBe(0)
+        expect(get).not.toHaveBeenCalledWith('pluginManager')
+        expect(notify).not.toHaveBeenCalled()
+      } finally {
+        vi.useRealTimers()
+      }
+    },
+  )
+
+  it.each(['loader', 'pluginManager'])(
+    'handles a synchronous %s service failure',
+    async (service) => {
+      vi.useFakeTimers()
+      try {
+        const notify = makeNotify()
+        const ctx = {
+          get(name: string) {
+            if (name === service) throw new Error('unavailable')
+            return manager(false).get(name)
+          },
+        } as unknown as HostContext
+        const reporter = createStartupReporter({
+          ctx,
+          notifier: { notify } as unknown as Notifier,
+          logger,
+          once: false,
+        })
+        reporter.start()
+        await vi.advanceTimersByTimeAsync(150)
+        expect(reporter.wantsMarketReport()).toBe(false)
+        expect(notify).toHaveBeenCalledTimes(service === 'loader' ? 1 : 0)
+        reporter.dispose()
+      } finally {
+        vi.useRealTimers()
+      }
+    },
+  )
 
   it('sends as soon as an early market report lands, without re-arming the wait', async () => {
     vi.useFakeTimers()

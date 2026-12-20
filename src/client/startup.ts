@@ -48,22 +48,25 @@ function delay(ms: number): Promise<void> {
  * update the user muted. An absent, malformed, or slow snapshot leaves the
  * public count untouched.
  */
-async function readQuietUpdates(timeoutMs: number): Promise<ReadonlySet<string>> {
+async function readQuietUpdates(timeoutMs: number): Promise<ReadonlySet<string> | undefined> {
   try {
     const response = await fetch(MARKET_NOTIFICATIONS, {
       credentials: 'same-origin',
       cache: 'no-store',
       signal: AbortSignal.timeout(timeoutMs),
     })
-    if (!response.ok) return new Set()
+    if (!response.ok) return
     const value: unknown = await response.json()
-    if (typeof value !== 'object' || value === null) return new Set()
+    if (typeof value !== 'object' || value === null) return
     const exempt = (value as { updateExempt?: unknown }).updateExempt
-    if (!Array.isArray(exempt)) return new Set()
-    const names = exempt.filter((name): name is string => typeof name === 'string')
-    return new Set(names)
+    if (!Array.isArray(exempt)) return
+    const names = new Set<string>()
+    for (const name of exempt) {
+      if (typeof name === 'string') names.add(name)
+    }
+    return names
   } catch {
-    return new Set()
+    return undefined
   }
 }
 
@@ -79,40 +82,24 @@ async function readMarket(timeoutMs: number): Promise<number | null> {
     if (!response.ok) return null
     const value: unknown = await response.json()
     if (typeof value !== 'object' || value === null) return null
-    const summary = value as { updatable?: unknown; packages?: unknown }
-    const count = summary.updatable
+    const { updatable: count, packages } = value as { updatable?: unknown; packages?: unknown }
     if (typeof count !== 'number' || !Number.isSafeInteger(count) || count < 0) return null
-    if (count === 0 || !Array.isArray(summary.packages) || summary.packages.length === 0) {
-      return count
-    }
+    // Muted updates can only be deducted from a complete, matching list.
+    if (count === 0 || !Array.isArray(packages) || packages.length !== count) return count
     const remaining = timeoutMs - (Date.now() - startedAt)
     if (remaining < 100) return count
     const quiet = await readQuietUpdates(
       Math.min(NOTIFICATION_STATE_TIMEOUT_MS, Math.floor(remaining)),
     )
-    if (quiet.size === 0) return count
-    // The deduction is only sound when the snapshot enumerates exactly the
-    // updates the public count announced. A shorter or longer list means the
-    // two endpoints disagree, and silently subtracting rows can report a
-    // smaller number than the user can install; keep the public count then.
-    if (summary.packages.length !== count) return count
-    let invalidRow = false
-    const remainingCount = summary.packages.reduce((total, row) => {
-      if (typeof row !== 'object' || row === null) {
-        invalidRow = true
-        return total
-      }
+    if (quiet === undefined || quiet.size === 0) return count
+    let muted = 0
+    for (const row of packages) {
+      if (typeof row !== 'object' || row === null) return count
       const name = (row as { name?: unknown }).name
-      if (typeof name !== 'string') {
-        invalidRow = true
-        return total
-      }
-      return quiet.has(name) ? total : total + 1
-    }, 0)
-    // A malformed row names no package, so it cannot be proven muted. Keep the
-    // public count rather than under-report updates the user can install.
-    if (invalidRow) return count
-    return Math.max(0, Math.min(count, remainingCount))
+      if (typeof name !== 'string') return count
+      if (quiet.has(name)) muted += 1
+    }
+    return count - muted
   } catch {
     return null
   }

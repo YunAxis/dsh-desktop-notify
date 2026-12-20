@@ -109,8 +109,7 @@ export function isSilenceMode(value: unknown): value is SilenceMode {
 /**
  * v2 setting names that map onto a v3 kind with the same meaning.
  *
- * Only rows whose name changed belong here; a v2 row already spelled like its
- * v3 kind (`denied`, `schedule`, `startup`) is read by the second pass below.
+ * Only renamed rows are aliases; names shared by v2 and v3 are explicit kinds.
  * v2 `ask` was the question prompt, and `denied` the automatic rejection.
  */
 const LEGACY_KIND_ALIASES: Readonly<Record<string, NotificationKind>> = {
@@ -121,6 +120,47 @@ const LEGACY_KIND_ALIASES: Readonly<Record<string, NotificationKind>> = {
   jobs: 'job-settled',
   team: 'team-task',
   compaction: 'compaction-end',
+}
+
+function settingFromRow(
+  kind: NotificationKind,
+  row: Record<string, unknown> | undefined,
+  fallbackSilence?: SilenceMode,
+): KindSetting {
+  const fallback = KIND_DEFAULTS[kind]
+  return {
+    kind,
+    enabled: typeof row?.enabled === 'boolean' ? row.enabled : fallback.enabled,
+    silence: isFixedNeverSilence(kind)
+      ? 'never'
+      : isSilenceMode(row?.silence)
+        ? row.silence
+        : (fallbackSilence ?? fallback.silence),
+  }
+}
+
+function legacyKind(value: unknown): NotificationKind | undefined {
+  return typeof value === 'string' && Object.hasOwn(LEGACY_KIND_ALIASES, value)
+    ? LEGACY_KIND_ALIASES[value]
+    : undefined
+}
+
+/** Read one live row without materializing the other kinds. Last explicit row wins. */
+export function normalizeKindSetting(
+  raw: unknown,
+  kind: NotificationKind,
+  fallbackSilence?: SilenceMode,
+): KindSetting {
+  let legacy: Record<string, unknown> | undefined
+  if (Array.isArray(raw)) {
+    for (let i = raw.length - 1; i >= 0; i--) {
+      const row = raw[i] as Record<string, unknown> | null
+      if (typeof row !== 'object' || row === null) continue
+      if (row.kind === kind) return settingFromRow(kind, row, fallbackSilence)
+      if (legacy === undefined && legacyKind(row.kind) === kind) legacy = row
+    }
+  }
+  return settingFromRow(kind, legacy, fallbackSilence)
 }
 
 /**
@@ -138,43 +178,29 @@ export function normalizeKindSettings(
   raw: unknown,
   fallbackSilence?: SilenceMode,
 ): readonly KindSetting[] {
-  const byKind = new Map<NotificationKind, KindSetting>()
-  for (const kind of NOTIFICATION_KINDS) {
-    const fallback = KIND_DEFAULTS[kind]
-    byKind.set(kind, {
-      kind,
-      enabled: fallback.enabled,
-      silence: isFixedNeverSilence(kind) ? 'never' : (fallbackSilence ?? fallback.silence),
-    })
-  }
-  if (!Array.isArray(raw)) return [...byKind.values()]
-
-  const apply = (kind: NotificationKind, record: Record<string, unknown>): void => {
-    const fallback = KIND_DEFAULTS[kind]
-    byKind.set(kind, {
-      kind,
-      enabled: typeof record.enabled === 'boolean' ? record.enabled : fallback.enabled,
-      silence: isFixedNeverSilence(kind)
-        ? 'never'
-        : isSilenceMode(record.silence)
-          ? record.silence
-          : (fallbackSilence ?? fallback.silence),
-    })
+  const explicit = new Map<NotificationKind, Record<string, unknown>>()
+  let aliases: Map<NotificationKind, Record<string, unknown>> | undefined
+  if (Array.isArray(raw)) {
+    for (const entry of raw) {
+      if (typeof entry !== 'object' || entry === null) continue
+      const row = entry as Record<string, unknown>
+      const kind = row.kind
+      if (isNotificationKind(kind)) {
+        explicit.set(kind, row)
+        continue
+      }
+      const alias = legacyKind(kind)
+      if (alias !== undefined) {
+        aliases ??= new Map()
+        aliases.set(alias, row)
+      }
+    }
   }
 
-  // Legacy rows first: an explicit v3 row for the same kind wins.
-  for (const entry of raw) {
-    if (typeof entry !== 'object' || entry === null) continue
-    const record = entry as Record<string, unknown>
-    const legacy = typeof record.kind === 'string' ? LEGACY_KIND_ALIASES[record.kind] : undefined
-    if (legacy !== undefined) apply(legacy, record)
-  }
-  for (const entry of raw) {
-    if (typeof entry !== 'object' || entry === null) continue
-    const record = entry as Record<string, unknown>
-    if (isNotificationKind(record.kind)) apply(record.kind, record)
-  }
-  return [...byKind.values()]
+  // Normalize only the winning row. Explicit names take precedence over aliases.
+  return NOTIFICATION_KINDS.map((kind) =>
+    settingFromRow(kind, explicit.get(kind) ?? aliases?.get(kind), fallbackSilence),
+  )
 }
 
 /** Read one kind's setting, falling back to that kind's default. */

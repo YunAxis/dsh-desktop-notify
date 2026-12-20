@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 苏拾柒 and 沐云Mvyvn
 
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { ProcessPool } from '../../src/host/native/process-pool.ts'
 
 function deferred(): { promise: Promise<void>; resolve: () => void } {
@@ -63,6 +63,26 @@ describe('ProcessPool', () => {
     gate.resolve()
     await running
     expect(pool.stats).toEqual({ active: 0, queued: 0, dropped: 1 })
+  })
+
+  it('checks elapsed queue time even before overdue timers are dispatched', async () => {
+    const clock = vi.spyOn(performance, 'now').mockReturnValue(0)
+    try {
+      const gate = deferred()
+      const pool = new ProcessPool({ maxActive: 1, maxQueued: 2, queueWaitMs: 100 })
+      const running = pool.run(() => gate.promise)
+      const stale = pool.run(async () => 'stale')
+      clock.mockReturnValue(75)
+      const fresh = pool.run(async () => 'fresh')
+      clock.mockReturnValue(125)
+      gate.resolve()
+      await running
+      await expect(stale).resolves.toEqual({ kind: 'dropped', reason: 'timeout' })
+      await expect(fresh).resolves.toEqual({ kind: 'ran', value: 'fresh' })
+      expect(pool.stats).toEqual({ active: 0, queued: 0, dropped: 1 })
+    } finally {
+      clock.mockRestore()
+    }
   })
 
   it('drops queued work and refuses new work after close', async () => {

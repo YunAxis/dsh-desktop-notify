@@ -16,7 +16,7 @@ import { createPagePipeline, type PagePipelineSource } from '../../src/client/pa
 import { type ReactLike, registerSettingsUi } from '../../src/client/settings-ui.ts'
 import type { PageFormLike } from '../../src/client/settings-ui-types.ts'
 import type { PagePipelineDiagnostics } from '../../src/shared/contract.ts'
-import { normalizeKindSettings } from '../../src/shared/kinds.ts'
+import { NOTIFICATION_KINDS, normalizeKindSettings } from '../../src/shared/kinds.ts'
 
 interface HostElement {
   readonly type: unknown
@@ -300,34 +300,6 @@ function permissionStatus(tree: unknown): HostElement | undefined {
   )[0]
 }
 
-function fakeContext(snapshot: ConfigFormSnapshotLike): {
-  readonly ctx: ClientContext
-  readonly set: ReturnType<typeof vi.fn>
-} {
-  const set = vi.fn(async () => true)
-  const form = {
-    getSnapshot: () => snapshot,
-    subscribe: () => () => undefined,
-    set,
-  }
-  return {
-    set,
-    ctx: {
-      effect: (execute) => {
-        execute()
-        return () => undefined
-      },
-      get: () => undefined,
-      on: () => () => undefined,
-      configForms: { get: () => form },
-      slots: {
-        inject: (_key, callback) => callback(),
-        register: () => ({}),
-      },
-    },
-  }
-}
-
 /** A form service whose snapshot can be replaced, like another tab's write. */
 function mutableContext(
   initial: ConfigFormSnapshotLike,
@@ -488,77 +460,58 @@ describe('settings form rendering', () => {
     expect(statusTexts(test.rerender())).toContain('识别为远程访问，浏览器通知管线运行正常')
   })
 
-  it('renders one switch per kind and writes the whole types list', async () => {
-    vi.stubGlobal('Notification', { permission: 'granted' })
-    vi.stubGlobal('window', { addEventListener: vi.fn(), removeEventListener: vi.fn() })
-    vi.stubGlobal('document', {
-      addEventListener: vi.fn(),
-      removeEventListener: vi.fn(),
-      getElementById: () => null,
-    })
-
-    const snapshot: ConfigFormSnapshotLike = {
-      status: 'ready',
-      revision: 1,
-      writable: true,
-      value: {
-        enabled: true,
-        native: true,
-        debug: false,
-        silence: 'session',
-        types: normalizeKindSettings([{ kind: 'job-settled', enabled: false, silence: 'tab' }]),
+  it('renders canonical kind rows and writes the whole list from one read', () => {
+    const rawTypes = [
+      { kind: 'timeline', enabled: false, silence: 'never' },
+      { kind: 'startup', silence: 'tab' },
+      { kind: 'job-settled', enabled: false, silence: 'tab' },
+      { kind: 'jobs', enabled: true, silence: 'session' },
+      { kind: 'unknown-kind', enabled: true },
+    ]
+    const readTypes = vi.fn(() => rawTypes)
+    const test = setupPermissionSettings({
+      isSecureContext: true,
+      permission: 'granted',
+      snapshot: {
+        status: 'ready',
+        revision: 1,
+        writable: true,
+        value: {
+          silence: 'session',
+          get types() {
+            return readTypes()
+          },
+        },
       },
-    }
-    const test = fakeContext(snapshot)
-    const rendered = renderRegistered(
-      test.ctx,
-      createMiniReact(),
-      browserPreferencesFixture().store,
-    )
-    const tree = rendered.tree
-    const rerender = rendered.rerender
-    const browserSwitch = collect(
-      tree,
-      (element) => element.props['data-ddn-setting'] === 'browser',
-    )
-    const apiSwitch = collect(tree, (element) => element.props['data-ddn-setting'] === 'api')
-    const masterSwitch = collect(tree, (element) => element.props['data-ddn-setting'] === 'enabled')
-    expect(browserSwitch).toHaveLength(1)
-    expect(apiSwitch).toHaveLength(1)
-    expect(apiSwitch[0]?.props['aria-checked']).toBe('true')
-    expect(masterSwitch).toHaveLength(0)
-
-    const startupSilence = collect(
-      tree,
-      (element) => element.props['data-ddn-setting'] === 'types.startup.silence',
-    )
-    expect(startupSilence).toHaveLength(1)
-    expect(startupSilence[0]?.props.disabled).toBe(true)
+    })
+    const { tree } = test
+    const kindFields = switchFields(tree).filter((field) => String(field).startsWith('types.'))
+    expect(kindFields).toEqual(NOTIFICATION_KINDS.map((kind) => `types.${kind}.enabled`))
+    expect(setting(tree, 'browser')).toBeDefined()
+    expect(setting(tree, 'api')?.props['aria-checked']).toBe('true')
+    expect(setting(tree, 'enabled')).toBeUndefined()
+    expect(setting(tree, 'types.startup.silence')?.props.disabled).toBe(true)
     const kindLabels = collect(tree, (element) => element.props.className === 'ddn-kind__label')
     expect(kindLabels[0]?.children).toEqual(['插件启动简报'])
 
-    const switches = collect(
-      tree,
-      (element) => element.props['data-ddn-setting'] === 'types.job-settled.enabled',
-    )
-    expect(switches).toHaveLength(1)
-    expect(switches[0]?.props['aria-checked']).toBe('false')
-
-    const onClick = switches[0]?.props.onClick
+    const field = 'types.job-settled.enabled'
+    const toggle = setting(tree, field)
+    expect(toggle?.props['aria-checked']).toBe('false')
+    const onClick = toggle?.props.onClick
     expect(typeof onClick).toBe('function')
+    readTypes.mockClear()
     if (typeof onClick === 'function') onClick()
-    const after = rerender()
-    const optimistic = collect(
-      after,
-      (element) => element.props['data-ddn-setting'] === 'types.job-settled.enabled',
+    expect(readTypes).toHaveBeenCalledOnce()
+    expect(test.set).toHaveBeenCalledExactlyOnceWith(
+      'types',
+      normalizeKindSettings(rawTypes, 'session').map((row) =>
+        row.kind === 'job-settled' ? { ...row, enabled: true } : row,
+      ),
     )
-    expect(optimistic[0]?.props['aria-checked']).toBe('true')
-    expect(optimistic[0]?.props.disabled).toBe(false)
-    const set = test.set
-    expect(set).toHaveBeenCalledTimes(1)
-    const [field, value] = set.mock.calls[0] as [string, { kind: string; enabled: boolean }[]]
-    expect(field).toBe('types')
-    expect(value.find((row) => row.kind === 'job-settled')?.enabled).toBe(true)
+    expect(setting(test.rerender(), field)?.props).toMatchObject({
+      'aria-checked': 'true',
+      disabled: false,
+    })
   })
 
   it('stops masking the host value after a successful switch write', async () => {
