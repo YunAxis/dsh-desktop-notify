@@ -158,6 +158,8 @@ export interface EventStream {
 }
 
 interface Connection {
+  greeted: boolean
+  rebuild: boolean
   readonly controller: AbortController
   body: ReadableStream<Uint8Array> | null
   reader: ReadableStreamDefaultReader<Uint8Array> | null
@@ -190,17 +192,16 @@ function eventPayload(message: SseMessage): unknown {
 function connectionParser(run: Connection, options: EventStreamOptions, onTraffic: () => void) {
   const signal = run.controller.signal
   let ended = false
-  let greeted = false
   let lastChatGptCheck: string | undefined
   const parser = createSseParser(
     (message) => {
       if (ended || signal.aborted) return
       switch (message.event) {
         case 'hello': {
-          if (greeted) return
+          if (run.greeted) return
           const hello = parseHello(eventPayload(message), options.pageId)
           if (hello === null) return
-          greeted = true
+          run.greeted = true
           options.onHello?.(hello)
           return
         }
@@ -220,7 +221,7 @@ function connectionParser(run: Connection, options: EventStreamOptions, onTraffi
           return
         }
         case 'chatgpt-check': {
-          if (!greeted || options.onChatGptCheck === undefined) return
+          if (!run.greeted || options.onChatGptCheck === undefined) return
           const value = eventPayload(message)
           if (
             !isRecord(value) ||
@@ -320,6 +321,8 @@ export function createEventStream(options: EventStreamOptions): EventStream {
     if (disposed || stopped || active !== null) return
     clearRetry()
     const run: Connection = {
+      greeted: false,
+      rebuild: false,
       controller: new AbortController(),
       body: null,
       reader: null,
@@ -358,35 +361,44 @@ export function createEventStream(options: EventStreamOptions): EventStream {
       active = null
       open = false
       if (!disposed) options.onState?.('closed')
-      scheduleRetry()
+      if (run.rebuild) void connect()
+      else scheduleRetry()
     }
   }
 
-  const reconnect = (): void => {
+  const retryIfIdle = (): void => {
     if (disposed || stopped || active !== null) return
     failures = 0
     void connect()
   }
   const onVisibility = (): void => {
-    if (options.document.visibilityState === 'visible') reconnect()
+    if (options.document.visibilityState === 'visible') retryIfIdle()
   }
 
   return {
     start() {
       if (disposed || started) return
       started = true
-      options.window.addEventListener('online', reconnect)
+      options.window.addEventListener('online', retryIfIdle)
       options.document.addEventListener('visibilitychange', onVisibility)
       void connect()
     },
-    reconnect,
+    reconnect() {
+      // A current report can prove the host lost a stream that still looks
+      // open here. A new handshake may already be in flight; leave it alone.
+      if (!active?.greeted) return retryIfIdle()
+      if (disposed || stopped || active.controller.signal.aborted) return
+      failures = 0
+      active.rebuild = true
+      stopConnection(active)
+    },
     dispose() {
       if (disposed) return
       disposed = true
       clearRetry()
       if (active !== null) stopConnection(active)
       if (started) {
-        options.window.removeEventListener('online', reconnect)
+        options.window.removeEventListener('online', retryIfIdle)
         options.document.removeEventListener('visibilitychange', onVisibility)
       }
     },

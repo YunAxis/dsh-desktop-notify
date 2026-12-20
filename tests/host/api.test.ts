@@ -165,6 +165,31 @@ describe('desktopNotify service', () => {
     expect(test.enqueue).toHaveBeenCalledTimes(4)
   })
 
+  it('expires only the oldest keys and checks future entries past a live key on rollback', () => {
+    const test = setup()
+    const [a, b, c] = [{ title: 'a' }, { title: 'b' }, { title: 'c' }] as const
+    test.api.push(a)
+    test.advance(1000)
+    test.api.push(b)
+    test.advance(500)
+    test.api.push(c)
+    expect(test.api.push(a)).toBe(true)
+    expect(test.api.push(b)).toBe(false)
+    test.advance(-100)
+    expect(test.api.push(b)).toBe(false)
+    expect(test.api.push(c)).toBe(true)
+    expect(test.api.push(a)).toBe(true)
+  })
+
+  it('does not extend the duplicate window across a clock rollback', () => {
+    const test = setup()
+    const item = { title: 'sync' }
+    expect(test.api.push(item)).toBe(true)
+    test.advance(-60_000)
+    expect(test.api.push(item)).toBe(true)
+    expect(test.api.push(item)).toBe(false)
+  })
+
   it('echoes the declared version and flags only a higher major', () => {
     const test = setup()
     expect(test.api.notify({ title: 'x' })).toMatchObject({

@@ -20,14 +20,9 @@ import { decideLane, type NativeReason } from '../domain/lane.ts'
 import type { NotificationIntent } from '../domain/notification.ts'
 import type { Delivery, Runtime } from '../shared/contract.ts'
 import { type DeliveryId, makeDeliveryId } from '../shared/ids.ts'
-import {
-  CHATGPT_RELOGIN_KIND,
-  EXTERNAL_KIND,
-  kindSettingOf,
-  type SilenceMode,
-} from '../shared/kinds.ts'
+import { CHATGPT_RELOGIN_KIND, EXTERNAL_KIND, type SilenceMode } from '../shared/kinds.ts'
 import type { ClickTarget } from '../shared/target.ts'
-import type { PluginConfig } from './config.ts'
+import { type PluginConfig, readKindSetting } from './config.ts'
 import { DESKTOP_OPEN_URL } from './desktop.ts'
 import type { LoggerLike } from './dsh.ts'
 import type { DeepLink } from './entry-url.ts'
@@ -51,6 +46,7 @@ export interface NativePort {
 
 /** Dependencies of the notifier. */
 export interface NotifierDeps {
+  readonly isDisposed?: () => boolean
   readonly registry: PageRegistry
   readonly hub: SseHub
   readonly token: TokenService
@@ -119,12 +115,6 @@ function sessionIdOf(target: ClickTarget): string | null {
   return target.kind === 'session' ? target.sessionId : null
 }
 
-function gateSessionIds(intent: NotificationIntent): readonly string[] {
-  if (intent.sessionIds !== undefined) return intent.sessionIds
-  const id = sessionIdOf(intent.target)
-  return id === null ? [] : [id]
-}
-
 function settingFor(
   config: PluginConfig,
   intent: NotificationIntent,
@@ -145,7 +135,7 @@ function settingFor(
   if (options?.skipKindSetting === true) {
     return { enabled: true, silence: options.silence ?? 'session' }
   }
-  return kindSettingOf(config.kindSettings, intent.kind, config.silence)
+  return readKindSetting(config, intent.kind)
 }
 
 function prepare(deps: NotifierDeps): PreparedDelivery {
@@ -198,8 +188,18 @@ async function showNative(
   item: NotificationItem,
   backend: NotificationBackend,
   laneReason: NativeReason,
+  options: NotifyOptions | undefined,
 ): Promise<BackendResult> {
   const probe = await deps.native.ensureAvailable()
+  // A shared probe may outlive the plugin or the user's permission to send.
+  if (deps.isDisposed?.()) {
+    deps.metrics.increment('dropped')
+    return { ok: false, reason: 'unloaded' }
+  }
+  if (!settingFor(deps.config, intent, options).enabled) {
+    deps.metrics.increment('dropped')
+    return { ok: false, reason: 'kind-disabled' }
+  }
   if (deps.native.fallbackBlocked()) {
     deps.metrics.increment('dropped')
     deps.log.debug(
@@ -319,6 +319,9 @@ function resolve(
   intent: NotificationIntent,
   options: NotifyOptions | undefined,
 ): Resolution {
+  if (deps.isDisposed?.()) {
+    return { kind: 'done', outcome: { lane: 'silent', delivered: false, reason: 'unloaded' } }
+  }
   const setting = settingFor(deps.config, intent, options)
   if (!setting.enabled) {
     deps.log.debug({ kind: intent.kind }, 'lane.kind-disabled')
@@ -330,7 +333,7 @@ function resolve(
   const lane = decideLane({
     runtime: deps.runtime(),
     sessionId: sessionIdOf(intent.target),
-    sessionIds: gateSessionIds(intent),
+    ...(intent.sessionIds === undefined ? {} : { sessionIds: intent.sessionIds }),
     mode: setting.silence,
     browser: deps.config.browser,
     pages: deps.registry.deliveryPages(),
@@ -407,6 +410,7 @@ export function createNotifier(deps: NotifierDeps): Notifier {
         resolved.item,
         resolved.backend,
         resolved.laneReason,
+        options,
       )
       return shown.ok
         ? { lane: 'native', delivered: true }
@@ -424,6 +428,7 @@ export function createNotifier(deps: NotifierDeps): Notifier {
         resolved.item,
         resolved.backend,
         resolved.laneReason,
+        options,
       ).catch((error: unknown) => {
         deps.metrics.increment('dropped')
         deps.log.warn(

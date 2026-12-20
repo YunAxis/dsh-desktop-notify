@@ -343,36 +343,35 @@ export class PageRegistry {
 
   /** Drop disconnected pages whose last report is older than the idle window. */
   prune(): number {
+    return this.sweepUnattached('expired')
+  }
+
+  private makeRoom(): boolean {
+    if (this.pages.size >= this.maxPages) this.sweepUnattached('reserve-slot')
+    return this.pages.size < this.maxPages
+  }
+
+  private sweepUnattached(mode: 'expired' | 'reserve-slot'): number {
     const timestamp = this.now()
+    const reserveSlot = mode === 'reserve-slot'
     let removed = 0
-    for (const [pageId, page] of this.pages) {
-      if (page.streams === 0 && ageMs(page.lastSeenMs, timestamp) > this.idleMs) {
-        this.pages.delete(pageId)
+    let oldest: MutablePage | undefined
+    for (const page of this.pages.values()) {
+      if (page.streams !== 0) continue
+      if (ageMs(page.lastSeenMs, timestamp) > this.idleMs) {
+        this.pages.delete(page.pageId)
         removed += 1
+      } else if (reserveSlot && (oldest === undefined || page.lastSeenMs < oldest.lastSeenMs)) {
+        oldest = page
       }
+    }
+    // Expiration gets first claim on the slot; attached pages are never evicted.
+    if (reserveSlot && this.pages.size >= this.maxPages && oldest !== undefined) {
+      this.pages.delete(oldest.pageId)
+      removed += 1
     }
     if (removed > 0) this.deliveryCache = undefined
     return removed
-  }
-
-  /**
-   * Make room for one new page: prune first, then evict the least recent
-   * unattached page. Live pages are never evicted; when every page is live the
-   * caller is refused instead.
-   */
-  private makeRoom(): boolean {
-    if (this.pages.size < this.maxPages) return true
-    this.prune()
-    if (this.pages.size < this.maxPages) return true
-    let victim: MutablePage | undefined
-    for (const page of this.pages.values()) {
-      if (page.streams > 0) continue
-      if (victim === undefined || page.lastSeenMs < victim.lastSeenMs) victim = page
-    }
-    if (victim === undefined) return false
-    this.pages.delete(victim.pageId)
-    this.deliveryCache = undefined
-    return true
   }
 }
 

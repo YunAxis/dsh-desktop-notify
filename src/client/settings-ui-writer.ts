@@ -78,10 +78,11 @@ export function useSettingsWriter(
     }
   }, [pageState])
 
-  const submit = (
+  const submit = <T>(
     field: string,
     key: string,
-    update: (value: Readonly<Record<string, unknown>>) => unknown,
+    read: (value: Readonly<Record<string, unknown>>) => T,
+    update: (before: T) => T,
   ): void => {
     // Guard synchronously: the UI may not yet have rendered the busy state.
     if (!mounted.current || inFlight.current !== null) return
@@ -89,9 +90,8 @@ export function useSettingsWriter(
     try {
       const base = form?.state ?? fullForm?.getSnapshot() ?? snapshot
       if (base?.status !== 'ready' || !base.writable) return
-      const value = base.value ?? {}
-      const before = hostValueOf(field, value)
-      const next = update(value)
+      const before = read(base.value ?? {})
+      const next = update(before)
       if (sameSetting(before, next)) return
       const pending: PendingWrite = {
         field,
@@ -155,10 +155,16 @@ export function useSettingsWriter(
     busy: write?.key ?? null,
     error,
     optimistic,
-    setSwitch: (field, next) => submit(field, field, () => next),
+    setSwitch: (field, next) =>
+      submit(
+        field,
+        field,
+        (value) => hostValueOf(field, value),
+        () => next,
+      ),
     setKind: (kind, patch) =>
-      submit('types', `types:${kind}`, (value) =>
-        applyKindPatch(normalizedTypes(value), kind, patch),
+      submit('types', `types:${kind}`, normalizedTypes, (before) =>
+        applyKindPatch(before, kind, patch),
       ),
   }
 }

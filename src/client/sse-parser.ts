@@ -24,7 +24,7 @@ export function createSseParser(
   let skipLf = false
   let atStart = true
   let event = ''
-  let data: string[] = []
+  const data: string[] = []
   let comment = false
 
   const append = (bytes: Uint8Array): void => {
@@ -46,16 +46,21 @@ export function createSseParser(
     frameBytes = 0
     frameLines = 0
     event = ''
-    data = []
+    data.length = 0
     comment = false
     if (message !== null) onMessage(message)
     else if (ping) onPing?.()
   }
 
-  const finishLine = (tail: Uint8Array): void => {
-    let bytes = tail
+  const finishLine = (chunk: Uint8Array, start: number, end: number): void => {
+    if (start === end && lineBytes === 0) {
+      atStart = false
+      finishFrame()
+      return
+    }
+    let bytes = chunk.subarray(start, end)
     if (lineBytes > 0) {
-      append(tail)
+      append(bytes)
       bytes = line.subarray(0, lineBytes)
       lineBytes = 0
     }
@@ -76,8 +81,8 @@ export function createSseParser(
     }
     const colon = text.indexOf(':')
     const field = colon < 0 ? text : text.slice(0, colon)
-    const start = text[colon + 1] === ' ' ? colon + 2 : colon + 1
-    const value = colon < 0 ? '' : text.slice(start)
+    const valueStart = text[colon + 1] === ' ' ? colon + 2 : colon + 1
+    const value = colon < 0 ? '' : text.slice(valueStart)
     if (field === 'event') event = value
     else if (field === 'data') data.push(value)
   }
@@ -100,7 +105,7 @@ export function createSseParser(
         if (byte !== 10 && byte !== 13) continue
         frameBytes += length
         skipLf = byte === 13
-        finishLine(chunk.subarray(start, offset))
+        finishLine(chunk, start, offset)
         start = offset + 1
       }
       if (start < chunk.length) {

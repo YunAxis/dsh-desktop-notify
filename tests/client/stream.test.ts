@@ -124,16 +124,25 @@ describe('createSseParser', () => {
     expect(onMessage).not.toHaveBeenCalled()
   })
 
-  it('reports a comment-only block as one keepalive tick', () => {
+  it('dispatches keepalives and data without decoding literal empty delimiters', () => {
     const messages: SseMessage[] = []
     const ping = vi.fn()
     const parser = createSseParser((message) => messages.push(message), ping)
-    parser.push(encoder.encode(': ping\n\n'))
-    parser.push(encoder.encode(': keepalive\n\n'))
-    // A frame that carries data is not a tick even when it has a comment.
-    parser.push(encoder.encode(': note\nevent: deliver\ndata: {}\n\n'))
+    const decode = vi.spyOn(TextDecoder.prototype, 'decode')
+    try {
+      parser.push(encoder.encode(': ping\n\n'))
+      parser.push(encoder.encode(': keepalive\n\n'))
+      // Only the comment-only frames count as pings; an empty data field still dispatches.
+      parser.push(encoder.encode(': note\nevent: deliver\ndata: {}\n\ndata:\n\n'))
+      expect(decode).toHaveBeenCalledTimes(6)
+    } finally {
+      decode.mockRestore()
+    }
     expect(ping).toHaveBeenCalledTimes(2)
-    expect(messages).toEqual([{ event: 'deliver', data: '{}' }])
+    expect(messages).toEqual([
+      { event: 'deliver', data: '{}' },
+      { event: 'message', data: '' },
+    ])
   })
 })
 
@@ -622,6 +631,59 @@ describe('createEventStream', () => {
       expect(fetchImpl).toHaveBeenCalledTimes(5)
       stream.dispose()
     } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('rebuilds a half-open greeted stream once on a host hint, not on browser events', async () => {
+    vi.useFakeTimers()
+    const window = new FakeWindow()
+    const document = new FakeDocument()
+    const cancel = vi.fn()
+    const fetchImpl = vi.fn(async () => {
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(
+            encoder.encode(
+              'event: hello\ndata: {"pageId":"p_0123456789abcdef","serverTimeMs":1,"deliverySeq":0}\n\n',
+            ),
+          )
+        },
+        cancel,
+      })
+      return new Response(body, { headers: SSE_HEADERS })
+    })
+    const states: string[] = []
+    const stream = createEventStream({
+      pageId: 'p_0123456789abcdef',
+      fetchImpl,
+      document: document as unknown as Document,
+      window: window as unknown as Window,
+      onDelivery: () => undefined,
+      onState: (state) => states.push(state),
+    })
+    try {
+      stream.start()
+      stream.reconnect()
+      await vi.advanceTimersByTimeAsync(0)
+      window.emit('online')
+      document.emit('visibilitychange')
+      await vi.advanceTimersByTimeAsync(0)
+      expect(fetchImpl).toHaveBeenCalledTimes(1)
+      stream.reconnect()
+      stream.reconnect()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(fetchImpl).toHaveBeenCalledTimes(2)
+      expect(cancel).toHaveBeenCalledOnce()
+      expect(states).toEqual(['open', 'closed', 'open'])
+      expect(vi.getTimerCount()).toBe(1)
+      stream.reconnect()
+      stream.dispose()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(fetchImpl).toHaveBeenCalledTimes(2)
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      stream.dispose()
       vi.useRealTimers()
     }
   })

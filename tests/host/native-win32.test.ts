@@ -4,7 +4,7 @@
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
-import { mkdtemp, readFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile } from 'node:fs/promises'
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -30,6 +30,8 @@ import {
   toastTag,
   type Win32ProcessRunner,
 } from '../../src/host/native/win32-toast.ts'
+
+vi.mock('node:fs/promises', { spy: true })
 
 const NOW = 1_767_225_600_000
 const AUMID_KEY = 'HKCU\\Software\\Classes\\AppUserModelId\\DSH'
@@ -422,6 +424,42 @@ describe('win32 toast backend', () => {
     await backend.dispose()
   })
 
+  it('shares concurrent probes but allows a new attempt after failure', async () => {
+    const os = createFakeOs({ probe: FAILED })
+    const backend = createWin32ToastBackend({ platform: 'win32', processes: os.runner })
+    try {
+      const outcomes = await Promise.all(Array.from({ length: 12 }, () => backend.probe()))
+      expect(outcomes).toEqual(Array(12).fill(false))
+      expect(os.requests.filter((request) => request.args.includes('-Probe'))).toHaveLength(1)
+      await expect(backend.probe()).resolves.toBe(false)
+      expect(os.requests.filter((request) => request.args.includes('-Probe'))).toHaveLength(2)
+    } finally {
+      await backend.dispose()
+    }
+  })
+
+  it('does not report a successful probe after disposal during the launch check', async () => {
+    const os = createFakeOs()
+    const launch = Promise.withResolvers<void>()
+    const backend = createWin32ToastBackend({
+      platform: 'win32',
+      processes: {
+        async run(request, signal) {
+          if (request.args[0] !== 'query' || request.args[1] !== 'HKCU\\Software\\Classes\\dsh') {
+            return os.runner.run(request, signal)
+          }
+          launch.resolve()
+          await once(signal, 'abort')
+          return { kind: 'cancelled', code: null, stdout: '' }
+        },
+      },
+    })
+    const probe = backend.probe()
+    await launch.promise
+    await backend.dispose()
+    await expect(probe).resolves.toBe(false)
+  })
+
   it('runs the probe helper without sending toast XML', async () => {
     const os = createFakeOs()
     const backend = createWin32ToastBackend({ platform: 'win32', processes: os.runner })
@@ -775,6 +813,25 @@ describe('win32 toast backend', () => {
     await backend.dispose()
     expect(existsSync(scriptPath ?? '')).toBe(false)
     await expect(backend.show(item())).resolves.toEqual({ ok: false, reason: 'disposed' })
+  })
+
+  it('does not update the forwarder port for a rejected activation origin', async () => {
+    const os = createFakeOs()
+    const directory = await mkdtemp(join(tmpdir(), 'ddn-port-'))
+    const backend = createWin32ToastBackend({
+      platform: 'win32',
+      processes: os.runner,
+      portFile: join(directory, 'activate-port'),
+      activationOrigin: () => 'https://example.invalid',
+    })
+    vi.mocked(mkdir).mockClear()
+    try {
+      await expect(backend.show(item())).resolves.toEqual({ ok: true })
+      expect(backend.describe?.().lastError?.code).toBe('activation-url-invalid')
+      expect(mkdir).not.toHaveBeenCalledWith(directory, { recursive: true })
+    } finally {
+      await backend.dispose()
+    }
   })
 
   it('records the loopback port for the protocol forwarder', async () => {

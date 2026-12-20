@@ -73,30 +73,24 @@ export async function apply(rawCtx: unknown, rawConfig: unknown): Promise<void> 
       'plugin.started',
     )
     const check = await active.selfCheckReady()
-    logger.info(
-      { ok: check.ok, failed: check.checks.filter((item) => !item.ok).map((item) => item.name) },
-      'selfcheck.result',
-    )
-    if (!check.ok) {
-      logger.warn(
-        { failed: check.checks.filter((item) => !item.ok).map((item) => item.name) },
-        'selfcheck.failed',
-      )
+    const failed: string[] = []
+    const fatal: string[] = []
+    for (const { ok, name } of check.checks) {
+      if (ok) continue
+      failed.push(name)
+      if (name === 'dsh-version' || name === 'routes') fatal.push(name)
     }
-    const fatal = check.checks.filter(
-      (item) => !item.ok && (item.name === 'dsh-version' || item.name === 'routes'),
-    )
+    logger.info({ ok: check.ok, failed }, 'selfcheck.result')
+    if (!check.ok) logger.warn({ failed }, 'selfcheck.failed')
     if (fatal.length > 0) {
-      logger.error({ failed: fatal.map((item) => item.name) }, 'selfcheck.fatal')
+      logger.error({ failed: fatal }, 'selfcheck.fatal')
       // A known-incompatible host or an incomplete route table would leave the
       // plugin half-working. Refuse the load and let the Loader dispose the
       // remaining effects of this fiber; optional degradations (token key,
       // worker asset, native backend) remain available under /status.
       disposeCompositionEffect?.()
       await active.dispose()
-      throw new Error(
-        `dsh-desktop-notify: startup self-check failed: ${fatal.map((item) => item.name).join(', ')}`,
-      )
+      throw new Error(`dsh-desktop-notify: startup self-check failed: ${fatal.join(', ')}`)
     }
   } catch (error) {
     await composition?.dispose().catch(() => undefined)

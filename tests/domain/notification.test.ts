@@ -70,6 +70,34 @@ describe('buildNotification', () => {
     expect(locationPrefix('demo', null)).toBe('demo')
   })
 
+  it.each([
+    '「整理发布历史」任务树已完成',
+    '「整理发布历史」中的「补齐提交说明」已完成',
+    '「整理发布历史」中的「补齐提交说明」已阻塞',
+  ])('keeps the workspace and session prefix on a Timeline update: %s', (detail) => {
+    const intent = buildNotification({
+      ...base,
+      kind: 'timeline',
+      workspace: ' demo-project ',
+      sessionTitle: '整理记录',
+      detail,
+    })
+    expect(intent.body).toBe(`demo-project/整理记录:${detail}`)
+    expect(intent.title).toBe('📋 DSH 时间线')
+    expect(intent.target).toEqual({ kind: 'session', sessionId: 'session-a' })
+  })
+
+  it.each([
+    [null, '整理记录', '整理记录:'],
+    ['demo-project', null, 'demo-project:'],
+    [null, ' \t\n ', ''],
+  ])('omits unavailable Timeline location names (%s, %s)', (workspace, sessionTitle, prefix) => {
+    const detail = '「整理发布历史」任务树已完成'
+    expect(
+      buildNotification({ ...base, kind: 'timeline', workspace, sessionTitle, detail }).body,
+    ).toBe(`${prefix}${detail}`)
+  })
+
   it('uses the kind fallback when the host has no detail', () => {
     expect(buildNotification(base).body).toBe('重构通知链:任务已完成')
     expect(buildNotification({ ...base, kind: 'job-settled' }).body).toBe(
@@ -128,6 +156,32 @@ describe('buildNotification', () => {
     expect(intent.body).toContain('x y')
   })
 
+  it('keeps the status readable when the location alone exceeds the body limit', () => {
+    const detail = '「计划」中的「评审」已阻塞'
+    const intent = buildNotification({
+      ...base,
+      kind: 'timeline',
+      workspace: '项目',
+      sessionTitle: '😀'.repeat(600),
+      detail,
+    })
+    expect(intent.body.startsWith('项目/😀')).toBe(true)
+    expect(intent.body.endsWith(`…:${detail}`)).toBe(true)
+    expect(Array.from(intent.body)).toHaveLength(LIMITS.bodyCodePoints)
+  })
+
+  it.each([0, 1])('caps the detail reserve with %i code points above half the budget', (excess) => {
+    const half = Math.floor(LIMITS.bodyCodePoints / 2)
+    const intent = buildNotification({
+      ...base,
+      sessionTitle: '🐋'.repeat(LIMITS.bodyCodePoints),
+      detail: '🙂'.repeat(half + excess),
+    })
+    const prefix = `${'🐋'.repeat(LIMITS.bodyCodePoints - half - 2)}…:`
+    const detail = excess === 0 ? '🙂'.repeat(half) : `${'🙂'.repeat(half - 1)}…`
+    expect(intent.body).toBe(prefix + detail)
+  })
+
   it('truncates by code point without splitting a surrogate pair', () => {
     const intent = buildNotification({ ...base, sessionTitle: '😀'.repeat(600) })
     expect(Array.from(intent.body).length).toBeLessThanOrEqual(LIMITS.bodyCodePoints)
@@ -138,6 +192,10 @@ describe('buildNotification', () => {
 describe('text helpers', () => {
   it('normalizeText keeps ordinary text intact', () => {
     expect(normalizeText('  a  b  ')).toBe('a b')
+  })
+
+  it('collapses mixed control characters and Unicode whitespace in the same run', () => {
+    expect(normalizeText('\u007f\u3000鲸🐋\r\u0000\u00a0\u2028\t鱼\u001f')).toBe('鲸🐋 鱼')
   })
 
   it('truncateCodePoints appends one ellipsis when cutting', () => {

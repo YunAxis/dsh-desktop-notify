@@ -84,6 +84,24 @@ describe('PageRegistry', () => {
     expect(registry.get(pageC)).toBeDefined()
   })
 
+  it('keeps fresh pages and invalidates the delivery projection when pruning makes room', () => {
+    const times = clock()
+    const registry = new PageRegistry({ now: times.now, maxPages: 4, idleMs: 100 })
+    registry.report(pageA, report(1))
+    registry.report(pageB, report(1))
+    registry.attach(pageC)
+    times.advance(100)
+    const fresh = id(4)
+    registry.report(fresh, report(1))
+    const cached = registry.deliveryPages()
+    times.advance(1)
+
+    const incoming = id(5)
+    expect(registry.report(incoming, report(1)).accepted).toBe(true)
+    expect(registry.deliveryPages()).not.toBe(cached)
+    expect(registry.snapshot().map((page) => page.pageId)).toEqual([pageC, fresh, incoming])
+  })
+
   it('never evicts a live page and refuses the new one when all are live', () => {
     const times = clock()
     const registry = new PageRegistry({ now: times.now, maxPages: 2 })

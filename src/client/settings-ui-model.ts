@@ -89,6 +89,7 @@ export function applyKindPatch(
 
 export interface SettingsViewState {
   readonly writable: boolean
+  /** One normalized row per kind, in display order. */
   readonly types: readonly KindSetting[]
   readonly browserOn: boolean
   readonly nativeOn: boolean

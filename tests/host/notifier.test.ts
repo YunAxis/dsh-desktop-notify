@@ -87,7 +87,9 @@ function setup(
     random: (bytes) => new Uint8Array(bytes).fill(2),
   })
   const metrics = new Metrics()
+  let disposed = false
   const notifier = createNotifier({
+    isDisposed: () => disposed,
     registry,
     hub,
     token,
@@ -111,6 +113,10 @@ function setup(
     fallbackBlocked,
     ensureAvailable,
     notifier,
+    settings,
+    dispose: () => {
+      disposed = true
+    },
     setNative: (enabled: boolean) => {
       settings.native = enabled
     },
@@ -261,6 +267,49 @@ describe('createNotifier', () => {
     availability.resolve({ ok: true })
     expect(await pending).toEqual({ lane: 'native', delivered: false, reason: 'native-disabled' })
     expect(test.backend.show).not.toHaveBeenCalled()
+  })
+
+  it.each(['kind', 'integration', 'dispose'])(
+    'cancels a pending native delivery on %s shutdown',
+    async (gate) => {
+      const test = setup()
+      const pending = test.notifier.notify(
+        gate === 'integration' ? buildChatGptReloginNotice() : intent,
+      )
+      if (gate === 'integration') test.settings.activeIntegrations = false
+      else if (gate === 'dispose') test.dispose()
+      else
+        test.settings.kindSettings = normalizeKindSettings([{ kind: intent.kind, enabled: false }])
+      expect(await pending).toEqual({
+        lane: 'native',
+        delivered: false,
+        reason: gate === 'dispose' ? 'unloaded' : 'kind-disabled',
+      })
+      expect(test.backend.show).not.toHaveBeenCalled()
+      expect(test.metrics.snapshot().dropped).toBe(1)
+    },
+  )
+
+  it('does not admit new deliveries during disposal', async () => {
+    const test = setup()
+    test.dispose()
+    expect(test.notifier.enqueue(intent)).toMatchObject({ queued: false, reason: 'unloaded' })
+    expect(test.ensureAvailable).not.toHaveBeenCalled()
+  })
+
+  it('honors the API switch after accepting a native push', async () => {
+    const test = setup()
+    const external = { ...intent, kind: 'external' } as const
+    const options = { skipKindSetting: true }
+    expect(test.notifier.enqueue(external, options).queued).toBe(true)
+    test.settings.api = false
+    await Promise.resolve()
+    expect(test.backend.show).not.toHaveBeenCalled()
+    test.settings.api = true
+    expect(await test.notifier.notify(external, options)).toEqual({
+      lane: 'native',
+      delivered: true,
+    })
   })
 
   it('forwards the logo path to the native backend', async () => {

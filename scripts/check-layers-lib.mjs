@@ -72,13 +72,17 @@ export function importSpecs(source) {
   const code = stripComments(source)
   const specs = []
   const collect = (pattern) => {
+    let line = 1
+    let newline = code.indexOf('\n')
     for (const match of code.matchAll(pattern)) {
       const spec = match[1]
       if (spec === undefined) continue
-      // STATIC/SIDE_EFFECT anchors may consume the preceding newline, which
-      // belongs to the previous line; count from the import itself.
-      const offset = match[0].startsWith('\n') ? 1 : 0
-      const line = code.slice(0, (match.index ?? 0) + offset).split('\n').length
+      // The static and side-effect patterns may include the preceding newline.
+      const start = (match.index ?? 0) + (match[0].startsWith('\n') ? 1 : 0)
+      while (newline !== -1 && newline < start) {
+        line += 1
+        newline = code.indexOf('\n', newline + 1)
+      }
       specs.push({ spec, line })
     }
   }
