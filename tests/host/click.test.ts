@@ -142,13 +142,13 @@ describe('createClickHandler', () => {
     }
   })
 
-  it('charges replay of a spent capability to the admission bucket', async () => {
+  it('charges replay of a spent capability to its token bucket', async () => {
     const test = clickSetup()
     const raw = test.token.issue({ kind: 'session', sessionId: 'session-a' })
     const first = new FakeResponse()
     await test.handler(fakeRequest({ url: `/dnotify/click?t=${raw}` }), first.asResponse())
     expect(first.statusCode).toBe(302)
-    for (const expected of [409, 409, 429]) {
+    for (const expected of [409, 429]) {
       const replay = new FakeResponse()
       await test.handler(fakeRequest({ url: `/dnotify/click?t=${raw}` }), replay.asResponse())
       expect(replay.statusCode).toBe(expected)
@@ -158,11 +158,17 @@ describe('createClickHandler', () => {
   it('caps a released capability retry loop per token without using the address bucket', async () => {
     const test = clickSetup()
     const raw = test.token.issue({ kind: 'none' })
+    const consume = vi.spyOn(test.token, 'consume')
+    const release = vi.spyOn(test.token, 'release')
     for (const expected of [204, 204, 429]) {
       const response = new FakeResponse()
       await test.handler(fakeRequest({ url: `/dnotify/click?t=${raw}` }), response.asResponse())
       expect(response.statusCode).toBe(expected)
     }
+    // The rate-limited attempt was rejected before any journal write, so
+    // consume and release were called only by the two earlier requests.
+    expect(consume).toHaveBeenCalledTimes(2)
+    expect(release).toHaveBeenCalledTimes(2)
     const other = test.token.issue({ kind: 'none' })
     const response = new FakeResponse()
     await test.handler(fakeRequest({ url: `/dnotify/click?t=${other}` }), response.asResponse())
@@ -223,7 +229,7 @@ describe('createActivateHandler', () => {
     expect(test.launcher.open).toHaveBeenCalledWith(`${ORIGIN}/#dsh-notify=session%3Asession-a`)
   })
 
-  it('charges replay of a spent capability to the admission bucket', async () => {
+  it('charges replay of a spent capability to its token bucket', async () => {
     const test = activateSetup('web', 2)
     const raw = test.token.issue({ kind: 'session', sessionId: 'session-a' })
     const first = new FakeResponse()
@@ -232,7 +238,7 @@ describe('createActivateHandler', () => {
       first.asResponse(),
     )
     expect(first.statusCode).toBe(200)
-    for (const expected of [409, 409, 429]) {
+    for (const expected of [409, 429]) {
       const replay = new FakeResponse()
       await test.handler(
         fakeRequest({ url: `/dnotify/activate?t=${raw}`, method: 'POST' }),
@@ -245,6 +251,8 @@ describe('createActivateHandler', () => {
   it('caps a released capability retry loop per token without using the address bucket', async () => {
     const test = activateSetup('web', 2)
     const raw = test.token.issue({ kind: 'none' })
+    const consume = vi.spyOn(test.token, 'consume')
+    const release = vi.spyOn(test.token, 'release')
     for (const expected of [200, 200, 429]) {
       const response = new FakeResponse()
       await test.handler(
@@ -253,6 +261,8 @@ describe('createActivateHandler', () => {
       )
       expect(response.statusCode).toBe(expected)
     }
+    expect(consume).toHaveBeenCalledTimes(2)
+    expect(release).toHaveBeenCalledTimes(2)
     const other = test.token.issue({ kind: 'none' })
     const response = new FakeResponse()
     await test.handler(

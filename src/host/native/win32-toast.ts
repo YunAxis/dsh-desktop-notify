@@ -66,13 +66,14 @@ import {
 import {
   CLICK_SCRIPT_URL,
   OWNER_QUERY_SCRIPT,
-  removeProtocolScript,
+  REMOVE_PROTOCOL_SCRIPT,
   TOAST_HELPER_SCRIPT,
 } from './win32-toast-scripts.ts'
 import type {
   ProcessOutcome,
   ProcessRequest,
   RegistryWrite,
+  Win32PortIo,
   Win32ProcessRunner,
   Win32ToastOptions,
 } from './win32-toast-types.ts'
@@ -98,6 +99,7 @@ export type {
   ProcessOutcomeKind,
   ProcessRequest,
   RegistryWrite,
+  Win32PortIo,
   Win32ProcessRunner,
   Win32ToastOptions,
 } from './win32-toast-types.ts'
@@ -118,9 +120,12 @@ class Win32ToastBackend implements NotificationBackend {
   private readonly runner: Win32ProcessRunner
   private readonly now: () => number
   private readonly portFile: string | undefined
+  private readonly portIo: Win32PortIo
   private readonly activationOrigin: (() => string) | undefined
   /** The loopback port already written, or `undefined` before a write / after a retryable failure. */
   private portFileWritten: number | undefined = undefined
+  /** Incremented on every desired-state change and on close. */
+  private portGeneration = 0
   /** Serializes port-file updates so the last request always wins on disk. */
   private portWrites: Promise<void> = Promise.resolve()
   private readonly pool = new ProcessPool({
@@ -176,6 +181,17 @@ class Win32ToastBackend implements NotificationBackend {
     this.now = options.now ?? Date.now
     this.portFile = options.portFile
     this.activationOrigin = options.activationOrigin
+    this.portIo = options.portIo ?? {
+      mkdir: async (path) => {
+        await mkdir(path, { recursive: true })
+      },
+      writeFile: async (path, text) => {
+        await writeFile(path, text, 'utf8')
+      },
+      unlink: async (path) => {
+        await unlink(path)
+      },
+    }
   }
 
   /**
@@ -183,24 +199,25 @@ class Win32ToastBackend implements NotificationBackend {
    * token back to it. Best effort: the toast never waits on this write.
    */
   private recordClickPort(launchUrl: string | null): void {
-    if (this.portFile === undefined) return
+    if (this.portFile === undefined || this.disposed) return
     const port = clickPort(launchUrl)
     // A notification without a verified loopback click target must leave the
     // last usable port in place for toasts that are still on screen.
     if (port === null || port === this.portFileWritten) return
     this.portFileWritten = port
+    const generation = ++this.portGeneration
     const path = this.portFile
     this.portWrites = this.portWrites
       .then(async () => {
-        // A newer show already chose the desired state.
-        if (this.portFileWritten !== port) return
-        await mkdir(dirname(path), { recursive: true })
-        if (this.portFileWritten !== port) return
-        await writeFile(path, `${port}\n`, 'utf8')
+        // A newer show or close superseded this request.
+        if (generation !== this.portGeneration) return
+        await this.portIo.mkdir(dirname(path))
+        if (generation !== this.portGeneration) return
+        await this.portIo.writeFile(path, `${port}\n`)
       })
       .catch(() => {
-        // Let a later show retry the same target.
-        if (this.portFileWritten === port) this.portFileWritten = undefined
+        // A stale failure must not cancel a newer same-value request.
+        if (generation === this.portGeneration) this.portFileWritten = undefined
       })
   }
 
@@ -424,7 +441,11 @@ class Win32ToastBackend implements NotificationBackend {
 
   private async disposeOnce(): Promise<void> {
     this.disposed = true
+    // Invalidate queued file work, then wait for an already-running write so
+    // nothing touches the file after dispose resolves.
+    this.portGeneration += 1
     await this.stopShowing()
+    await this.portWrites
     await this.removeHelper()
   }
 
@@ -578,8 +599,9 @@ class Win32ToastBackend implements NotificationBackend {
             '-ExecutionPolicy',
             'Bypass',
             '-Command',
-            removeProtocolScript(expected),
+            REMOVE_PROTOCOL_SCRIPT,
           ],
+          stdin: expected,
           timeoutMs: REGISTRY_TIMEOUT_MS,
         })
         if (!(outcome.kind === 'ok' || (outcome.kind === 'exit' && outcome.code === 12))) {

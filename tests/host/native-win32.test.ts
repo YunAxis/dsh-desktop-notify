@@ -29,8 +29,10 @@ import {
   regQueryArgs,
   toastLaunch,
   toastTag,
+  type Win32PortIo,
   type Win32ProcessRunner,
 } from '../../src/host/native/win32-toast.ts'
+import { REMOVE_PROTOCOL_SCRIPT } from '../../src/host/native/win32-toast-scripts.ts'
 
 vi.mock('node:fs/promises', { spy: true })
 
@@ -140,7 +142,7 @@ function createFakeOs(options: FakeOsOptions = {}): FakeOs {
           if (
             scheme.get('Owner') !== 'yunaxis:dsh-desktop-notify' ||
             command === undefined ||
-            !command.includes('notify-click.ps1')
+            command !== request.stdin
           ) {
             return { kind: 'exit', code: 13, stdout: '' }
           }
@@ -986,6 +988,146 @@ describe('win32 toast backend', () => {
     await expect(backend.unregister?.()).resolves.toBe(false)
     expect(os.values.has(SCHEME_KEY)).toBe(true)
     await backend.dispose()
+  })
+
+  it('passes the expected command over stdin to the fixed removal script', async () => {
+    const os = createFakeOs()
+    const backend = createWin32ToastBackend({ platform: 'win32', processes: os.runner })
+    await expect(backend.probe()).resolves.toBe(true)
+    const expected = os.values.get(COMMAND_KEY)?.get('(Default)')
+    expect(expected).toBeDefined()
+    await expect(backend.unregister?.()).resolves.toBe(true)
+    expect(os.values.has(SCHEME_KEY)).toBe(false)
+    expect(REMOVE_PROTOCOL_SCRIPT).not.toContain('notify-click.ps1')
+    expect(REMOVE_PROTOCOL_SCRIPT).toContain('OpenStandardInput')
+    const removal = os.requests.find((request) => request.args.includes(REMOVE_PROTOCOL_SCRIPT))
+    expect(removal?.stdin).toBe(expected)
+    await backend.dispose()
+  })
+
+  it('accepts quotes in the script path consistently and keeps the removal script fixed', () => {
+    const unicode = protocolCommand('C:\\通知\\O\u0027Brien\\notify-click.ps1')
+    expect(unicode).not.toBeNull()
+    expect(unicode).toContain('O\u0027Brien')
+    expect(protocolCommand('C:\\通知\\"quoted"\\notify-click.ps1')).toBeNull()
+    expect(protocolCommand('C:\\通知\\100%\\notify-click.ps1')).toBeNull()
+    expect(REMOVE_PROTOCOL_SCRIPT).not.toContain('O\u0027Brien')
+  })
+
+  it('recovers a same-value port write after a failure', async () => {
+    const os = createFakeOs()
+    const writes: string[] = []
+    let failNext = true
+    const portIo: Win32PortIo = {
+      mkdir: async () => undefined,
+      writeFile: async (_path, text) => {
+        if (failNext) {
+          failNext = false
+          throw new Error('disk full')
+        }
+        writes.push(text)
+      },
+      unlink: async () => undefined,
+    }
+    const backend = createWin32ToastBackend({
+      platform: 'win32',
+      processes: os.runner,
+      portFile: 'C:\\temp\\activate-port',
+      portIo,
+    })
+    try {
+      await expect(backend.show(item())).resolves.toEqual({ ok: true })
+      await vi.waitFor(() => expect(failNext).toBe(false))
+      await new Promise((resolve) => setTimeout(resolve, 10))
+      await expect(backend.show(item())).resolves.toEqual({ ok: true })
+      await vi.waitFor(() => expect(writes).toEqual(['3080\n']))
+    } finally {
+      await backend.dispose()
+    }
+  })
+
+  it('does not let an older failed write cancel a newer port choice', async () => {
+    const os = createFakeOs()
+    const writes: string[] = []
+    let rejectFirst: (error: Error) => void = () => undefined
+    let writeCalls = 0
+    const portIo: Win32PortIo = {
+      mkdir: async () => undefined,
+      writeFile: async (_path, text) => {
+        writeCalls += 1
+        if (writeCalls === 1) {
+          await new Promise<void>((_resolve, reject) => {
+            rejectFirst = reject
+          })
+          throw new Error('stale I/O failure')
+        }
+        writes.push(text)
+      },
+      unlink: async () => undefined,
+    }
+    const backend = createWin32ToastBackend({
+      platform: 'win32',
+      processes: os.runner,
+      portFile: 'C:\\temp\\activate-port',
+      portIo,
+    })
+    try {
+      await expect(backend.show(item())).resolves.toEqual({ ok: true })
+      await vi.waitFor(() => expect(writeCalls).toBe(1))
+      await expect(
+        backend.show(
+          item({
+            activationUrl: 'http://127.0.0.1:4080/dnotify/activate?t=ddn1.payload.signature',
+          }),
+        ),
+      ).resolves.toEqual({ ok: true })
+      rejectFirst(new Error('stale I/O failure'))
+      await vi.waitFor(() => expect(writes).toEqual(['4080\n']))
+    } finally {
+      await backend.dispose()
+    }
+  })
+
+  it('cancels queued port writes on close and waits for an in-flight write', async () => {
+    const os = createFakeOs()
+    const writes: string[] = []
+    let release: () => void = () => undefined
+    let writeCalls = 0
+    const portIo: Win32PortIo = {
+      mkdir: async () => undefined,
+      writeFile: async (_path, text) => {
+        writeCalls += 1
+        await new Promise<void>((resolve) => {
+          release = resolve
+        })
+        writes.push(text)
+      },
+      unlink: async () => undefined,
+    }
+    const backend = createWin32ToastBackend({
+      platform: 'win32',
+      processes: os.runner,
+      portFile: 'C:\\temp\\activate-port',
+      portIo,
+    })
+    await expect(backend.show(item())).resolves.toEqual({ ok: true })
+    await vi.waitFor(() => expect(writeCalls).toBe(1))
+    await expect(
+      backend.show(
+        item({ activationUrl: 'http://127.0.0.1:4080/dnotify/activate?t=ddn1.payload.signature' }),
+      ),
+    ).resolves.toEqual({ ok: true })
+    let closed = false
+    const closing = backend.dispose().then(() => {
+      closed = true
+    })
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    expect(closed).toBe(false)
+    release()
+    await closing
+    expect(writes).toEqual(['3080\n'])
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    expect(writes).toEqual(['3080\n'])
   })
 })
 

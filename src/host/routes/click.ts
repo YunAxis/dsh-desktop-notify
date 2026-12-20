@@ -69,29 +69,33 @@ export function createClickHandler(deps: ClickRouteDeps): WebRouteLike['handler'
       sendProblem(res, 'token-invalid', '缺少通知令牌。', '/dnotify/click')
       return
     }
-    // A usable capability bypasses the shared admission budget: otherwise
-    // anyone sharing that address could exhaust the bucket and block every
-    // real notification click. Failed attempts — malformed, expired, already
-    // spent, or an unavailable ledger — are charged to the budget instead, so
-    // replaying one valid-but-spent token cannot hammer the token store
-    // without bound.
-    const claimed = deps.token.consume(raw)
-    if (!claimed.ok) {
+    // Verify without consuming first. Malformed, expired or foreign tokens
+    // share the address bucket; a well-formed token is governed by its own
+    // per-jti budget. That budget is checked before the first persistent write
+    // so a rate-limited attempt leaves no consumed or released journal entry.
+    const verified = deps.token.verify(raw)
+    if (!verified.ok) {
       const decision = deps.limiter.take(remoteKey(req), deps.now())
       if (!decision.allowed) {
         rejectRateLimited(res, decision, '/dnotify/click')
         return
       }
-      rejectToken(res, claimed, '/dnotify/click')
+      rejectToken(res, verified, '/dnotify/click')
       return
     }
     // A no-effect attempt returns the reservation, so the same capability can
     // be presented again. Cap that retry loop per token without sharing the
     // address bucket that failed attempts use.
-    const tokenBudget = deps.limiter.take(`token:${claimed.claims.jti}`, deps.now())
+    const tokenBudget = deps.limiter.take(`token:${verified.claims.jti}`, deps.now())
     if (!tokenBudget.allowed) {
-      deps.token.release(claimed.claims.jti)
       rejectRateLimited(res, tokenBudget, '/dnotify/click')
+      return
+    }
+    // Verification and reservation happen atomically here; a lost race or a
+    // full journal is rejected without writing anything back.
+    const claimed = deps.token.consume(raw)
+    if (!claimed.ok) {
+      rejectToken(res, claimed, '/dnotify/click')
       return
     }
     // The token is single-use: reserve it before any side effect, and give the

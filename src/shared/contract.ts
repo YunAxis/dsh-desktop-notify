@@ -519,6 +519,7 @@ export const FIREFOX_PREF_REASONS = [
   'remote',
   'no-profile',
   'default-profile-outside-root',
+  'default-profile-unavailable',
   'user-js-unreadable',
   'user-js-symlink',
 ] as const

@@ -4,7 +4,12 @@
 import type { ChildProcess } from 'node:child_process'
 import { EventEmitter } from 'node:events'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { createLauncher, isLaunchableUrl, type SpawnLike } from '../../src/host/launcher.ts'
+import {
+  createLauncher,
+  isLaunchableUrl,
+  launchMayHaveEffect,
+  type SpawnLike,
+} from '../../src/host/launcher.ts'
 import { windowsRundll32Path } from '../../src/host/native/system-paths.ts'
 
 class FakeChild extends EventEmitter {
@@ -104,5 +109,35 @@ describe('createLauncher', () => {
       reason: 'unsupported-platform',
     })
     expect(spawn).not.toHaveBeenCalled()
+  })
+
+  it('classifies a post-spawn error as an uncertain launch, not a spawn failure', async () => {
+    const child = new FakeChild()
+    const spawn = vi.fn<SpawnLike>(() => child as unknown as ChildProcess)
+    const pending = createLauncher({ platform: 'linux', spawn }).open('https://example.com/')
+    child.emit('spawn')
+    child.emit('error', new Error('exec format error'))
+    await expect(pending).resolves.toEqual({ ok: false, reason: 'launch-error' })
+    expect(launchMayHaveEffect({ ok: false, reason: 'spawn-failed' })).toBe(false)
+    expect(launchMayHaveEffect({ ok: false, reason: 'launch-error' })).toBe(true)
+    expect(launchMayHaveEffect({ ok: false, reason: 'timeout' })).toBe(true)
+    expect(launchMayHaveEffect({ ok: false, reason: 'exit' })).toBe(true)
+    expect(launchMayHaveEffect({ ok: false, reason: 'invalid-url' })).toBe(false)
+    expect(launchMayHaveEffect({ ok: false, reason: 'unsupported-platform' })).toBe(false)
+  })
+
+  it('keeps a timeout uncertain when killing or the child error fails', async () => {
+    vi.useFakeTimers()
+    const child = new FakeChild()
+    child.kill.mockImplementation(() => {
+      child.emit('error', new Error('kill failed'))
+      throw new Error('kill failed')
+    })
+    const spawn = vi.fn<SpawnLike>(() => child as unknown as ChildProcess)
+    const pending = createLauncher({ platform: 'linux', spawn, timeoutMs: 100 }).open(
+      'https://example.com/',
+    )
+    await vi.advanceTimersByTimeAsync(100)
+    await expect(pending).resolves.toEqual({ ok: false, reason: 'timeout' })
   })
 })

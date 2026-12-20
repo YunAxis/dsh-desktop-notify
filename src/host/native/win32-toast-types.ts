@@ -43,6 +43,13 @@ export interface Win32ProcessRunner {
   run(request: ProcessRequest, signal: AbortSignal): Promise<ProcessOutcome>
 }
 
+/** File operations for the loopback port record, injectable for controlled tests. */
+export interface Win32PortIo {
+  mkdir(path: string): Promise<void>
+  writeFile(path: string, text: string): Promise<void>
+  unlink(path: string): Promise<void>
+}
+
 /** Construction seam; production passes neither field. */
 export interface Win32ToastOptions {
   /** Defaults to `process.platform`. */
@@ -57,6 +64,8 @@ export interface Win32ToastOptions {
    * real profile.
    */
   readonly portFile?: string
+  /** Defaults to node:fs/promises; tests inject controlled I/O. */
+  readonly portIo?: Win32PortIo
   /**
    * Origin the host issued the activation URL for. When supplied, the toast
    * backend accepts that origin (HTTP or HTTPS, loopback or LAN); when omitted

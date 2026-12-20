@@ -64,9 +64,11 @@ function setup(
   const send = vi.fn((_pageId: string, _delivery: Delivery) => true)
   const hub = {
     send,
-    sendDelivery: vi.fn((pageId: string, delivery: Delivery) =>
-      send(pageId, delivery) ? 'sent' : 'missing',
-    ),
+    sendDelivery: vi.fn((pageId: string, delivery: Delivery, onWritten?: () => void) => {
+      if (!send(pageId, delivery)) return 'missing'
+      onWritten?.()
+      return 'sent'
+    }),
   } as unknown as SseHub & {
     send: ReturnType<typeof vi.fn>
     sendDelivery: ReturnType<typeof vi.fn>
@@ -671,8 +673,9 @@ describe('createNotifier', () => {
       metrics: test.metrics,
       native: {
         backend: test.backend,
-        allowFallback: test.allowFallback,
+        fallbackBlocked: test.fallbackBlocked,
         ensureAvailable: test.ensureAvailable,
+        show: test.backend.show,
       },
       config,
       now: () => NOW,
@@ -698,8 +701,9 @@ describe('createNotifier', () => {
       metrics: test.metrics,
       native: {
         backend: test.backend,
-        allowFallback: test.allowFallback,
+        fallbackBlocked: test.fallbackBlocked,
         ensureAvailable: test.ensureAvailable,
+        show: test.backend.show,
       },
       config,
       now: () => NOW,
@@ -712,5 +716,42 @@ describe('createNotifier', () => {
     ;(test.hub.sendDelivery as ReturnType<typeof vi.fn>).mockReturnValue('missing')
     expect(await notifier.notify(intent)).toMatchObject({ lane: 'browser', delivered: false })
     expect(delivered).not.toHaveBeenCalled()
+  })
+
+  it('reports a browser delivery only when the queued frame is written', async () => {
+    const test = setup()
+    const delivered = vi.fn()
+    let written: (() => void) | undefined
+    ;(test.hub.sendDelivery as ReturnType<typeof vi.fn>).mockImplementation(
+      (_pageId: string, _delivery: Delivery, onWritten?: () => void) => {
+        written = onWritten
+        return 'sent'
+      },
+    )
+    const notifier = createNotifier({
+      registry: test.registry,
+      hub: test.hub,
+      token: test.token,
+      deepLink,
+      metrics: test.metrics,
+      native: {
+        backend: test.backend,
+        fallbackBlocked: test.fallbackBlocked,
+        ensureAvailable: test.ensureAvailable,
+        show: test.backend.show,
+      },
+      config,
+      now: () => NOW,
+      log: logger,
+      runtime: () => 'web',
+      origin: () => ORIGIN,
+      onBrowserDelivered: delivered,
+    })
+    attach(test.registry, 'session-b')
+    expect(await notifier.notify(intent)).toEqual({ lane: 'browser', delivered: true })
+    expect(delivered).not.toHaveBeenCalled()
+    written?.()
+    expect(delivered).toHaveBeenCalledTimes(1)
+    expect(delivered).toHaveBeenCalledWith(expect.stringMatching(/^d_[0-9a-f]{16}$/))
   })
 })
