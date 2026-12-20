@@ -37,6 +37,7 @@ export interface ProcessPoolOptions {
 }
 
 interface Waiter {
+  readonly deadline: number
   settled: boolean
   timer: ReturnType<typeof setTimeout>
   readonly resolve: (value: 'run' | PoolDropReason) => void
@@ -98,6 +99,7 @@ export class ProcessPool {
     }
     return new Promise((resolve) => {
       const waiter: Waiter = {
+        deadline: performance.now() + this.queueWaitMs,
         settled: false,
         timer: undefined as unknown as ReturnType<typeof setTimeout>,
         resolve,
@@ -124,7 +126,14 @@ export class ProcessPool {
 
   private release(): void {
     this.active = Math.max(0, this.active - 1)
-    const next = this.waiters[0]
-    if (next !== undefined) this.settle(next, 'run')
+    // Promise continuations can release a slot before overdue timers run.
+    while (this.waiters[0] !== undefined) {
+      const next = this.waiters[0]
+      if (performance.now() < next.deadline) {
+        this.settle(next, 'run')
+        return
+      }
+      this.settle(next, 'timeout')
+    }
   }
 }
