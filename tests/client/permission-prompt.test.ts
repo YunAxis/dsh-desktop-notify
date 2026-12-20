@@ -15,15 +15,23 @@ class FakeNode extends EventTarget {
   parent: FakeNode | null = null
   className = ''
   id = ''
-  textContent = ''
   type = ''
   disabled = false
+  private text = ''
 
   constructor(
     readonly tagName: string,
     private readonly document: FakeDocument,
   ) {
     super()
+  }
+
+  get textContent(): string {
+    return this.text
+  }
+
+  set textContent(text: string) {
+    this.text = text
   }
 
   get isConnected(): boolean {
@@ -206,23 +214,36 @@ describe('notification permission prompt', () => {
     const request = vi.fn(() => result.promise)
     test.install({ request })
     const modal = test.modals()[0]
+    const detail = modal?.children[0]?.children[1]
+    if (detail === undefined) throw new Error('expected a permission description')
+    const writeDetail = vi.spyOn(detail, 'textContent', 'set')
+    test.window.dispatchEvent(new Event('focus'))
+    test.window.dispatchEvent(new Event('pageshow'))
+    test.document.dispatchEvent(new Event('visibilitychange'))
+    expect(writeDetail).not.toHaveBeenCalled()
+
     const accept = button(modal, '申请授权')
     expect(accept).toBeDefined()
     expect(request).not.toHaveBeenCalled()
+    accept?.focus()
     accept?.click()
     accept?.click()
     expect(request).toHaveBeenCalledTimes(1)
     expect(textOf(modal)).toContain('等待浏览器授权')
+    expect(test.document.activeElement).toBe(button(modal, '稍后设置'))
+    expect(writeDetail).not.toHaveBeenCalled()
 
     test.notification.permission = 'denied'
     test.window.dispatchEvent(new Event('focus'))
     expect(test.modals()).toEqual([modal])
     expect(textOf(modal)).toContain('当前浏览器已拒绝通知')
     expect(button(modal, '申请授权')).toBeUndefined()
+    expect(test.document.activeElement).toBe(accept)
     result.resolve('default')
     await result.promise
     expect(test.modals()).toEqual([modal])
     expect(textOf(modal)).toContain('当前浏览器已拒绝通知')
+    expect(writeDetail).toHaveBeenCalledOnce()
 
     test.notification.permission = 'granted'
     test.document.dispatchEvent(new Event('visibilitychange'))

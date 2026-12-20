@@ -137,6 +137,7 @@ class Win32ToastBackend implements NotificationBackend {
   /** Whether the desktop `dsh://` entrance was observed as registered. */
   private launch: LaunchStatus = 'unknown'
   private lastError: NativeDiagnostics['lastError'] = null
+  private probing: Promise<boolean> | undefined
   private probeSucceeded = false
   /** Whether a show helper actually started; a shutdown clear is only needed then. */
   private showStarted = false
@@ -187,6 +188,13 @@ class Win32ToastBackend implements NotificationBackend {
   async probe(): Promise<boolean> {
     if (this.disposed || this.platform !== 'win32') return false
     if (this.probeSucceeded) return true
+    this.probing ??= this.probeOnce().finally(() => {
+      this.probing = undefined
+    })
+    return this.probing
+  }
+
+  private async probeOnce(): Promise<boolean> {
     try {
       if (!(await this.ensureIdentity())) {
         this.unavailableReason = 'registration-failed'
@@ -220,6 +228,7 @@ class Win32ToastBackend implements NotificationBackend {
       }
       this.setting = setting
       this.launch = await this.probeLaunch()
+      if (this.disposed) return false
       this.unavailableReason = null
       this.probeSucceeded = true
       return true
@@ -310,7 +319,7 @@ class Win32ToastBackend implements NotificationBackend {
         if (activationInvalid) this.recordError('activation', 'activation-url-invalid')
       }
     }
-    this.recordClickPort(item.activationUrl)
+    if (launch !== null) this.recordClickPort(item.activationUrl)
     const iconSrc = this.iconUriFor(item.iconPath)
     const xml = buildToastXml({ title: item.title, body: item.body, launch, iconSrc })
     // The identity is required for the OS to accept the toast; the click

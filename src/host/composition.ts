@@ -21,7 +21,6 @@ import {
   type SelfCheckSnapshot,
   type StatusSnapshot,
 } from '../shared/contract.ts'
-import { kindSettingOf } from '../shared/kinds.ts'
 import type { ClickTarget } from '../shared/target.ts'
 import { PLUGIN_VERSION } from '../shared/version.ts'
 import { type Activator, createActivator } from './activator.ts'
@@ -29,7 +28,7 @@ import { isLocalOnlyDeployment, resolveBrowserOrigin } from './advertised-origin
 import { createNotifyApi } from './api.ts'
 import { createChatGptRelogin } from './chatgpt-relogin.ts'
 import { isSupportedDshVersion } from './compat.ts'
-import type { PluginConfig } from './config.ts'
+import { type PluginConfig, readKindSetting } from './config.ts'
 import { consumedLogPath } from './consumed-store.ts'
 import { currentRuntime, runtimeFromProfile } from './desktop.ts'
 import type { HostContext, LoggerLike } from './dsh.ts'
@@ -255,7 +254,9 @@ export async function compose(ctx: HostContext, config: PluginConfig): Promise<C
     if (access === 'remote' || nativeFallbackBlocked()) return 'blocked'
     return nativeReadiness.snapshot().state
   }
+  let disposed = false
   const notifier = createNotifier({
+    isDisposed: () => disposed,
     registry,
     hub,
     token,
@@ -277,7 +278,6 @@ export async function compose(ctx: HostContext, config: PluginConfig): Promise<C
     logger,
     now,
   })
-  let disposed = false
   const startupReporter = createStartupReporter({
     ctx,
     notifier,
@@ -285,7 +285,7 @@ export async function compose(ctx: HostContext, config: PluginConfig): Promise<C
     browserEnabled: () => config.browser,
     browserPageReady: () => registry.bestPage() !== undefined,
     marketLinkEnabled: () =>
-      config.activeIntegrations && kindSettingOf(config.kindSettings, 'startup').enabled,
+      config.activeIntegrations && readKindSetting(config, 'startup').enabled,
     hasPage: () => registry.deliveryPages().some((page) => page.streams > 0),
   })
 

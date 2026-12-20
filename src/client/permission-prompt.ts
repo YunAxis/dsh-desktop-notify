@@ -178,6 +178,8 @@ function createDialog(doc: Document, onAction: (action: PromptAction) => void) {
     }
   }
 
+  let renderedState: PromptState | null = null
+  let renderedAsking = false
   return {
     open(): void {
       doc.body.append(root)
@@ -187,13 +189,22 @@ function createDialog(doc: Document, onAction: (action: PromptAction) => void) {
     },
     update(state: PromptState, requesting: boolean): void {
       const asking = state === 'default' && requesting
+      const stateChanged = state !== renderedState
+      if (!stateChanged && asking === renderedAsking) return
       const focused = doc.activeElement
-      title.textContent = PROMPT_COPY[state].title
-      detail.textContent = PROMPT_COPY[state].detail
+      if (stateChanged) {
+        const copy = PROMPT_COPY[state]
+        title.textContent = copy.title
+        detail.textContent = copy.detail
+      }
       accept.textContent = asking ? '等待浏览器授权…' : state === 'default' ? '申请授权' : '知道了'
       accept.disabled = asking
-      if (state !== 'default') cancel.remove()
-      else if (cancel.parentNode !== actions) actions.prepend(cancel)
+      if (stateChanged) {
+        if (state !== 'default') cancel.remove()
+        else if (cancel.parentNode !== actions) actions.prepend(cancel)
+      }
+      renderedState = state
+      renderedAsking = asking
       if (focused === accept && asking) cancel.focus()
       if (focused === cancel && state !== 'default') accept.focus()
     },

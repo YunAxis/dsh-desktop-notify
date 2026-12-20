@@ -15,7 +15,10 @@ type WorkerContainer = Pick<
 >
 
 export interface NotificationWorker {
-  show(delivery: Delivery, enabled?: () => boolean): Promise<ShowResult>
+  show(
+    delivery: Delivery,
+    enabled?: () => boolean,
+  ): Promise<ShowResult | { readonly shown: false; readonly reason: 'cancelled' }>
   closeNotifications(): Promise<void>
   dispose(): void
 }
@@ -129,6 +132,19 @@ export function createNotificationWorker(options: WorkerOptions): NotificationWo
     if (parsed !== null) onNavigate(parsed)
   }
 
+  const dismiss = async (current: ServiceWorkerRegistration, tag?: string): Promise<void> => {
+    try {
+      const notifications = await current.getNotifications(tag === undefined ? {} : { tag })
+      if (usable() !== current) return
+      for (const notification of notifications) {
+        if (tag !== undefined && notification.tag !== tag) continue
+        if (parseClickData(notification.data, notification.tag) !== null) notification.close()
+      }
+    } catch {
+      // Closing persistent notifications is best-effort.
+    }
+  }
+
   container.addEventListener('message', onMessage)
   registrar.start()
 
@@ -140,24 +156,21 @@ export function createNotificationWorker(options: WorkerOptions): NotificationWo
         await waitForActive()
         current = usable()
       }
-      if (current === null || before !== generation || enabled?.() === false)
-        return { shown: false, reason: 'show-failed' }
-      return showDelivery(current, delivery, origin)
+      // Shutdown invalidates both activation waits and in-flight shows. Neither
+      // failure says anything about the next host's delivery lane.
+      if (before !== generation) return { shown: false, reason: 'cancelled' }
+      if (current === null || enabled?.() === false) return { shown: false, reason: 'show-failed' }
+      const result = await showDelivery(current, delivery, origin)
+      if (before === generation) return result
+      // A show already handed to the browser may finish after shutdown cleanup.
+      if (result.shown && usable() === current) await dismiss(current, delivery.tag)
+      return { shown: false, reason: 'cancelled' }
     },
     async closeNotifications() {
       generation += 1
       waiter?.finish()
       const current = usable()
-      if (current === null) return
-      try {
-        const notifications = await current.getNotifications()
-        if (usable() !== current) return
-        for (const notification of notifications) {
-          if (parseClickData(notification.data, notification.tag) !== null) notification.close()
-        }
-      } catch {
-        // Closing persistent notifications is best-effort.
-      }
+      if (current !== null) await dismiss(current)
     },
     dispose() {
       if (disposed) return

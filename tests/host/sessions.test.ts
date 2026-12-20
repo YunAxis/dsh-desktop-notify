@@ -8,6 +8,7 @@ import type { Notifier } from '../../src/host/notifier.ts'
 import type { SessionFacts, SessionSource } from '../../src/host/sessions.ts'
 import {
   deniedIntentFromDecision,
+  firstParagraph,
   intentFromSessionEvent,
   intentFromSubagentEnd,
   plainText,
@@ -108,6 +109,15 @@ describe('intentFromSessionEvent', () => {
     expect(titleReads).toBe(1)
   })
 
+  it.each([
+    ['D:\\private\\project\\', 'project'],
+    ['\\\\server\\share\\project', 'project'],
+    ['D:\\', null],
+  ])('keeps Windows parent directories out of notifications for %s', (cwd, workspace) => {
+    const intent = intentFromSessionEvent({ ...session, header: { cwd } }, event('turn/end'), facts)
+    expect(intent?.workspace).toBe(workspace)
+  })
+
   it('uses the real session title and workspace from DSH', () => {
     const intent = intentFromSessionEvent(
       session,
@@ -136,6 +146,12 @@ describe('intentFromSessionEvent', () => {
         event('turn/end', { reason: { kind: 'error', error: { message: 'boom' } } }),
       ),
     ).toMatchObject({ detail: '错误（boom）' })
+  })
+
+  it('keeps paragraph boundaries and the blank-leading fallback', () => {
+    expect(firstParagraph(' 第一行\r\n第二行\r\n \t\r\n不显示')).toBe('第一行\n第二行')
+    expect(firstParagraph('\r\n\r\n第一行\r第二行 ')).toBe('第一行\r第二行')
+    expect(firstParagraph('   ')).toBe('')
   })
 
   it('uses the first paragraph of the ending output and the v2 reason wording', () => {
@@ -364,7 +380,7 @@ describe('persistent terminals', () => {
       data: {
         message: {
           source: { kind: 'tool', callId: 'c1' },
-          content: [{ type: 'text', text: 'started terminal session pty-1 (main) [type: shell]' }],
+          content: [{ type: 'text', text: 'started terminal session pty-1 [type: shell]' }],
         },
       },
     })

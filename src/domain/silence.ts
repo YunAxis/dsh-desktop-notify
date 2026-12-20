@@ -60,15 +60,24 @@ export function mutedReceiverOf(
 ): ((page: DeliveryPage) => boolean) | undefined {
   const matches = attentionMatcher(input)
   if (matches === undefined) return undefined
-  let muted: Set<string> | undefined
+  if (input.pages.length <= 1) return matches
+  // Keep access classes separate without building a prefixed string for every page.
+  let local: Set<string> | undefined
+  let remote: Set<string> | undefined
   for (const page of input.pages) {
     if (!matches(page)) continue
-    muted ??= new Set()
-    muted.add(receiverKey(page))
+    if (page.access === 'local') {
+      local ??= new Set()
+      local.add(receiverKey(page))
+    } else {
+      remote ??= new Set()
+      remote.add(receiverKey(page))
+    }
   }
-  if (muted === undefined) return undefined
-  const receiverIds = muted
+  if (local === undefined && remote === undefined) return undefined
   // Storage may fail on only one page of a shared browser. Its override has
   // precedence over even a focused sibling; never suppress that destination.
-  return (page) => page.focusGateEnabled !== false && receiverIds.has(receiverKey(page))
+  return (page) =>
+    page.focusGateEnabled !== false &&
+    (page.access === 'local' ? local : remote)?.has(receiverKey(page)) === true
 }

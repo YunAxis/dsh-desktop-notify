@@ -21,10 +21,8 @@ const TARGETS = [
   { entry: 'src/client/service-worker.ts', outfile: 'lib/sw.js', name: 'service worker' },
 ]
 
-const present = TARGETS.filter((target) => existsSync(target.entry))
-if (present.length === 0) {
-  console.log('SKIP client build: no client entry points yet')
-  process.exit(0)
+for (const { entry } of TARGETS) {
+  if (!existsSync(entry)) throw new Error(`Missing required browser entry: ${entry}`)
 }
 
 const manifest = JSON.parse(await readFile('package.json', 'utf8'))
@@ -32,7 +30,7 @@ if (typeof manifest.name !== 'string' || manifest.name.length === 0) {
   throw new Error('package.json: "name" is required to register the client bundle')
 }
 
-for (const target of present) {
+for (const target of TARGETS) {
   await build({
     entryPoints: [target.entry],
     outfile: target.outfile,

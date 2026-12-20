@@ -13,6 +13,9 @@ import { z } from 'zod'
 import {
   isSilenceMode,
   type KindSetting,
+  kindSettingOf,
+  type NotificationKind,
+  normalizeKindSetting,
   normalizeKindSettings,
   SILENCE_MODES,
   type SilenceMode,
@@ -97,6 +100,11 @@ export interface PluginConfig {
   readonly activeIntegrations: boolean
   /** One complete, ordered row per known kind, read live from the settings. */
   readonly kindSettings: readonly KindSetting[]
+  readKind?(kind: NotificationKind): KindSetting
+}
+
+export function readKindSetting(config: PluginConfig, kind: NotificationKind): KindSetting {
+  return config.readKind?.(kind) ?? kindSettingOf(config.kindSettings, kind, config.silence)
 }
 
 const KindSettingSchema = z
@@ -203,6 +211,9 @@ export function parseConfig(raw: unknown): PluginConfig {
     },
     get activeIntegrations() {
       return read('activeIntegrations', parsed.data.activeIntegrations)
+    },
+    readKind(kind) {
+      return normalizeKindSetting(read('types', parsed.data.types), kind, configuredSilence())
     },
     get kindSettings() {
       return normalizeKindSettings(read('types', parsed.data.types), configuredSilence())

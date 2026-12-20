@@ -38,6 +38,25 @@ describe('check-layers import extraction', () => {
     ])
   })
 
+  it('tracks repeated matches per syntax even when their source lines interleave', () => {
+    const source = [
+      "const x = import('./shared/lazy-first.ts')",
+      '/* comment',
+      '   continued */',
+      'const between = 1',
+      "import { a } from './shared/a.ts'",
+      "import './shared/side.ts'",
+      "const y = import('./shared/lazy-last.ts')",
+      '',
+    ].join('\r\n')
+    expect(importSpecs(source)).toEqual([
+      { spec: './shared/a.ts', line: 5 },
+      { spec: './shared/side.ts', line: 6 },
+      { spec: './shared/lazy-first.ts', line: 1 },
+      { spec: './shared/lazy-last.ts', line: 7 },
+    ])
+  })
+
   it('finds an import written across several lines', () => {
     const source = ['import {', '  page,', "} from '../client/page'", ''].join('\n')
     expect(importSpecs(source)).toEqual([{ spec: '../client/page', line: 1 }])

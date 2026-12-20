@@ -1147,6 +1147,19 @@ describe('Linux D-Bus backend', () => {
     await expect(show).resolves.toEqual({ ok: true })
   })
 
+  it('limits text by code points after stripping NUL', async () => {
+    const h = createHarness()
+    const fake = await openReady(h)
+    const prefix = 'a'.repeat(4_095)
+    const body = '😀'.repeat(4_095)
+    const show = h.backend.show({ ...ITEM, title: `${prefix}\u0000😀tail`, body })
+    const notify = await fake.nextFrame()
+    expect(notify.body[3]).toBe(`${prefix}😀`)
+    expect(notify.body[4]).toBe(body)
+    fake.reply(notify, 'u', [1])
+    await expect(show).resolves.toEqual({ ok: true })
+  })
+
   it('lets a second show wait for the in-flight connection instead of failing', async () => {
     const h = createHarness()
     const first = h.backend.show(ITEM)
@@ -1210,6 +1223,37 @@ describe('Linux D-Bus backend', () => {
     expect(h.activations).toEqual([])
     fake.signal(NOTIFICATIONS_INTERFACE, 'ActionInvoked', 'us', [116, 'default'])
     expect(h.activations).toEqual([ITEM.activationUrl])
+  })
+
+  it('cancels a pending connection on dispose and closes a late transport', async () => {
+    vi.useFakeTimers()
+    const fake = new FakeTransport()
+    let connected!: (transport: DbusTransport) => void
+    const connection = new Promise<DbusTransport>((resolve) => {
+      connected = resolve
+    })
+    const connect = vi.fn<DbusConnector>(() => connection)
+    const backend = createLinuxDbusBackend({ address: BUS_ADDRESS, connect })
+    const show = backend.show(ITEM)
+    await Promise.resolve()
+    expect(connect).toHaveBeenCalledOnce()
+    await backend.dispose()
+    expect(connect.mock.calls[0]?.[1].aborted).toBe(true)
+    expect(vi.getTimerCount()).toBe(0)
+    await expect(show).resolves.toEqual({ ok: false, reason: 'disposed' })
+    connected(fake)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(fake.closed).toBe(true)
+    expect(fake.writes).toHaveLength(0)
+  })
+
+  it('skips opening a transport when disposed before setup starts', async () => {
+    const connect = vi.fn(() => new FakeTransport())
+    const backend = createLinuxDbusBackend({ address: BUS_ADDRESS, connect })
+    const probe = backend.probe()
+    await backend.dispose()
+    await expect(probe).resolves.toBe(false)
+    expect(connect).not.toHaveBeenCalled()
   })
 
   it('clears its timers on dispose', async () => {

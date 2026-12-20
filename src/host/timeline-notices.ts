@@ -51,7 +51,6 @@ const snapshotSchema = z.object({
 type Tree = z.infer<typeof treeSchema>
 type Task = z.infer<typeof taskSchema>
 type LeafStatus = Exclude<Task['status'], 'retired'>
-type Leaf = Task & { status: LeafStatus }
 type Statuses = ReadonlyMap<string, LeafStatus>
 type Notice = Parameters<SessionNoticeSender>[1]
 
@@ -109,21 +108,19 @@ function executionOf(value: unknown): Execution | undefined {
 }
 
 // Retired children do not make a group, matching Timeline's next-work query.
-function leavesOf(tree: Tree): Leaf[] | undefined {
+function leafStatuses(tree: Tree): Statuses | undefined {
   const ids = new Set<string>()
   const parents = new Set<string>()
-  for (const task of tree.tasks) {
-    if (ids.has(task.id)) return
-    ids.add(task.id)
-    if (task.status !== 'retired' && task.parent !== null) parents.add(task.parent)
+  for (const { id, parent, status } of tree.tasks) {
+    if (ids.has(id)) return
+    ids.add(id)
+    if (status !== 'retired' && parent !== null) parents.add(parent)
   }
-  return tree.tasks.filter(
-    (task): task is Leaf => task.status !== 'retired' && !parents.has(task.id),
-  )
-}
-
-function statusesOf(leaves: readonly Leaf[]): Statuses {
-  return new Map(leaves.map((leaf) => [leaf.id, leaf.status]))
+  const statuses = new Map<string, LeafStatus>()
+  for (const { id, status } of tree.tasks) {
+    if (status !== 'retired' && !parents.has(id)) statuses.set(id, status)
+  }
+  return statuses
 }
 
 function emptyBaseline(watermark: number): Baseline {
@@ -144,6 +141,13 @@ function rememberTree(baseline: Baseline, id: string, leaves: Statuses): void {
   baseline.leafCount += leaves.size
 }
 
+function rememberSnapshotTree(baseline: Baseline, value: unknown): void {
+  const tree = treeSchema.safeParse(value).data
+  if (tree === undefined) return
+  const statuses = leafStatuses(tree)
+  if (statuses !== undefined) rememberTree(baseline, tree.id, statuses)
+}
+
 function readBaseline(ctx: HostContext, session: Session): Baseline | undefined {
   try {
     const projections = ctx.get('sessionProjections')
@@ -155,13 +159,9 @@ function readBaseline(ctx: HostContext, session: Session): Baseline | undefined 
     const baseline = emptyBaseline(snapshot.asOfSeq)
     const active = trees.find((tree) => isRecord(tree) && tree.id === activeTreeId)
     // The active tree keeps priority when the baseline budget is exhausted by other plans.
-    for (const value of active === undefined
-      ? trees
-      : [active, ...trees.filter((tree) => tree !== active)]) {
-      const tree = treeSchema.safeParse(value).data
-      if (tree === undefined) continue
-      const leaves = leavesOf(tree)
-      if (leaves !== undefined) rememberTree(baseline, tree.id, statusesOf(leaves))
+    if (active !== undefined) rememberSnapshotTree(baseline, active)
+    for (const value of trees) {
+      if (value !== active) rememberSnapshotTree(baseline, value)
     }
     return baseline
   } catch {
@@ -191,7 +191,7 @@ const LEAF_CHANGE = {
   blocked: { text: '已阻塞', variant: 'failure' },
   paused: { text: '已暂停', variant: 'pending' },
   unblocked: { text: '已解除阻塞', variant: 'neutral' },
-  resumed: { text: '已继续', variant: 'neutral' },
+  resumed: { text: '已恢复', variant: 'neutral' },
 } as const
 
 function leafChange(
@@ -208,33 +208,48 @@ function quotedTitle(title: string, fallback: string): string {
   return `「${truncateCodePoints(normalizeText(title), 48) || fallback}」`
 }
 
-function noticeOf(
-  tree: Tree,
-  before: Statuses,
-  leaves: readonly Leaf[],
-  after: Statuses,
-): Notice | undefined {
-  const parts: string[] = []
+function noticeOf(tree: Tree, before: Statuses, after: Statuses): Notice | undefined {
   const state = overall(after)
-  let variant: NotificationVariant | undefined
-  if (state !== undefined && state !== overall(before)) {
-    parts.push(state === 'done' ? '任务树已完成' : '任务树已阻塞（无可执行任务）')
-    variant = LEAF_CHANGE[state].variant
+  const planChange = state !== undefined && state !== overall(before) ? state : undefined
+  // Plan completion already covers the final leaf completions in this update.
+  if (planChange === 'done') {
+    return {
+      kind: 'timeline',
+      detail: `${quotedTitle(tree.title, '时间线')}任务树已完成`,
+      variant: 'success',
+    }
   }
+  const shown: { title: string; change: keyof typeof LEAF_CHANGE }[] = []
+  let variant: NotificationVariant | undefined = planChange === 'blocked' ? 'failure' : undefined
   let count = 0
-  for (const leaf of leaves) {
-    const change = leafChange(before.get(leaf.id), leaf.status)
+  for (const { id, title } of tree.tasks) {
+    const status = after.get(id)
+    if (status === undefined) continue
+    const change = leafChange(before.get(id), status)
     if (change === undefined) continue
     const wording = LEAF_CHANGE[change]
-    if (count < MAX_SHOWN_CHANGES) parts.push(`${quotedTitle(leaf.title, '任务')}${wording.text}`)
     if (variant === undefined || wording.variant === 'failure') variant = wording.variant
     count++
+    if (shown.length === MAX_SHOWN_CHANGES) {
+      if (change !== 'blocked') continue
+      // Keep the first blockers without reordering the retained changes.
+      const index = shown.findLastIndex((item) => item.change !== 'blocked')
+      if (index < 0) continue
+      shown.splice(index, 1)
+    }
+    shown.push({ title, change })
   }
   if (variant === undefined) return
+  const parts = shown.map(
+    ({ title, change }) => `${quotedTitle(title, '任务')}${LEAF_CHANGE[change].text}`,
+  )
   if (count > MAX_SHOWN_CHANGES) parts.push(`另有 ${count - MAX_SHOWN_CHANGES} 项状态变化`)
+  const plan = quotedTitle(tree.title, '时间线')
+  if (planChange === 'blocked') parts.unshift(`${plan}任务树已阻塞，暂无可执行任务`)
+  const changes = parts.join('；')
   return {
     kind: 'timeline',
-    detail: `${quotedTitle(tree.title, '时间线')}：${parts.join('；')}`,
+    detail: planChange === 'blocked' ? changes : `${plan}中的${changes}`,
     variant,
   }
 }
@@ -304,27 +319,30 @@ class TimelineMonitor {
 
   private observeTree(tracked: Tracking, data: unknown, seq: number): void {
     const record = treeRecordSchema.safeParse(data).data
-    const leaves = record === undefined ? undefined : leavesOf(record.tree)
-    if (record === undefined || leaves === undefined) {
+    const after = record === undefined ? undefined : leafStatuses(record.tree)
+    if (record === undefined || after === undefined) {
       tracked.baseline = emptyBaseline(seq)
       return
     }
     const { baseline, calls } = tracked
     const { callId, tree } = record
     const before = baseline.trees.get(tree.id)
-    const after = statusesOf(leaves)
     // A flush failure may still leave this record in the live log. Later
     // edits use that log state, while only this call's success may notify.
     rememberTree(baseline, tree.id, after)
-    const call = [...calls.values()].find((pending) => pending.callId === callId)
-    if (call === undefined || call.ambiguous || seq <= call.afterSeq) return
-    if (call.sawRecord) {
-      call.ambiguous = true
+    for (const call of calls.values()) {
+      if (call.callId !== callId) continue
+      if (call.ambiguous || seq <= call.afterSeq) return
+      if (call.sawRecord) {
+        call.ambiguous = true
+        return
+      }
+      call.sawRecord = true
+      if (before === undefined) return
+      const notice = noticeOf(tree, before, after)
+      if (notice !== undefined) call.notice = notice
       return
     }
-    call.sawRecord = true
-    const notice = before === undefined ? undefined : noticeOf(tree, before, leaves, after)
-    if (notice !== undefined) call.notice = notice
   }
 
   result(value: unknown, outcome: unknown): void {
