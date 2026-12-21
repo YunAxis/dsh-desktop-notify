@@ -50,7 +50,6 @@ import {
   POWERSHELL_FLAGS,
   PROCESS_TIMEOUT_MS,
   REGISTRATION_RETRY_MS,
-  REGISTRY_OWNER,
   REGISTRY_TIMEOUT_MS,
   TOAST_CONCURRENCY,
   TOAST_QUEUE_DEPTH,
@@ -68,6 +67,7 @@ import {
   OWNER_QUERY_SCRIPT,
   REMOVE_PROTOCOL_SCRIPT,
   TOAST_HELPER_SCRIPT,
+  VERIFY_PROTOCOL_SCRIPT,
 } from './win32-toast-scripts.ts'
 import type {
   ProcessOutcome,
@@ -495,7 +495,7 @@ class Win32ToastBackend implements NotificationBackend {
     if (this.click !== undefined) return this.click
     const pending = this.runClickTask(async () => {
       if (this.clickDisabled) return false
-      const ok = await this.registerClick()
+      const ok = await this.registerClick().catch(() => false)
       if (!this.clickDisabled) {
         this.clickOk = ok
         if (!ok) this.clickFailedAt = this.now()
@@ -529,49 +529,45 @@ class Win32ToastBackend implements NotificationBackend {
     if (!existsSync(scriptPath)) return false
     const writes = clickWrites(scriptPath)
     if (writes === null) return false
+    const commandKey = `HKCU\\Software\\Classes\\${CLICK_SCHEME}\\shell\\open\\command`
+    const expected = writes.find((write) => write.key === commandKey && write.value === null)?.data
+    if (expected === undefined) return false
     const owner = await this.clickKeyOwner()
     if (owner !== 'ours' && owner !== 'absent') {
       this.clickConflicted = owner === 'other'
       return false
     }
     this.clickConflicted = false
-    return this.writeValues(writes)
+    if (!(await this.addValues(writes))) return false
+    // The install path can contain Unicode that reg.exe's stdout cannot represent.
+    return (await this.runProtocolScript(VERIFY_PROTOCOL_SCRIPT, expected)) === 0
+  }
+
+  private async runProtocolScript(script: string, stdin?: string): Promise<number | null> {
+    const outcome = await this.runProcess({
+      file: this.powershellPath,
+      args: [...POWERSHELL_FLAGS, '-Command', script],
+      ...(stdin === undefined ? {} : { stdin }),
+      timeoutMs: REGISTRY_TIMEOUT_MS,
+    })
+    return outcome.kind === 'ok' || outcome.kind === 'exit' ? outcome.code : null
   }
 
   /**
-   * Who owns the click protocol key. A key carrying another program's owner is
-   * left untouched: overwriting it would break that program's links, and an
-   * uninstall would delete its key. An owner that cannot be established is
-   * reported as unknown, never assumed to be absent: a failed `reg query` must
-   * not turn a foreign key into one this plugin may overwrite or delete.
+   * Ownership is proved by the exact registry value, never inferred from a
+   * failed read. A foreign or unreadable key is left untouched.
    */
   private async clickKeyOwner(): Promise<'ours' | 'other' | 'absent' | 'unknown'> {
-    const key = `HKCU\\Software\\Classes\\${CLICK_SCHEME}`
-    const outcome = await this.runProcess({
-      file: this.regPath,
-      args: regQueryArgs(key, 'Owner'),
-      timeoutMs: REGISTRY_TIMEOUT_MS,
-    })
-    if (outcome.kind === 'ok') {
-      const owner = parseRegQueryValue(outcome.stdout, 'Owner')
-      return owner === REGISTRY_OWNER ? 'ours' : 'other'
+    switch (await this.runProtocolScript(OWNER_QUERY_SCRIPT)) {
+      case 10:
+        return 'absent'
+      case 12:
+        return 'ours'
+      case 13:
+        return 'other'
+      default:
+        return 'unknown'
     }
-    const probe = await this.runProcess({
-      file: this.powershellPath,
-      args: [
-        '-NoProfile',
-        '-NonInteractive',
-        '-ExecutionPolicy',
-        'Bypass',
-        '-Command',
-        OWNER_QUERY_SCRIPT,
-      ],
-      timeoutMs: REGISTRY_TIMEOUT_MS,
-    })
-    if ((probe.kind === 'ok' || probe.kind === 'exit') && probe.code === 10) return 'absent'
-    if ((probe.kind === 'ok' || probe.kind === 'exit') && probe.code === 12) return 'ours'
-    if ((probe.kind === 'ok' || probe.kind === 'exit') && probe.code === 13) return 'other'
-    return 'unknown'
   }
 
   /**
@@ -593,22 +589,7 @@ class Win32ToastBackend implements NotificationBackend {
         const scriptPath = this.clickScriptPath
         const expected = protocolCommand(scriptPath)
         if (expected === null) return false
-        const outcome = await this.runProcess({
-          file: this.powershellPath,
-          args: [
-            '-NoProfile',
-            '-NonInteractive',
-            '-ExecutionPolicy',
-            'Bypass',
-            '-Command',
-            REMOVE_PROTOCOL_SCRIPT,
-          ],
-          stdin: expected,
-          timeoutMs: REGISTRY_TIMEOUT_MS,
-        })
-        if (!(outcome.kind === 'ok' || (outcome.kind === 'exit' && outcome.code === 12))) {
-          return false
-        }
+        if ((await this.runProtocolScript(REMOVE_PROTOCOL_SCRIPT, expected)) !== 12) return false
         this.clickOk = false
         this.clickFailedAt = 0
         return true
@@ -618,17 +599,22 @@ class Win32ToastBackend implements NotificationBackend {
     }
   }
 
-  /** Apply every write, then read each one back and compare exactly. */
+  private async addValues(writes: readonly RegistryWrite[]): Promise<boolean> {
+    for (const write of writes) {
+      const outcome = await this.runProcess({
+        file: this.regPath,
+        args: regAddArgs(write),
+        timeoutMs: REGISTRY_TIMEOUT_MS,
+      })
+      if (outcome.kind !== 'ok') return false
+    }
+    return true
+  }
+
+  /** Apply the identity writes, then read each one back and compare exactly. */
   private async writeValues(writes: readonly RegistryWrite[]): Promise<boolean> {
     try {
-      for (const write of writes) {
-        const outcome = await this.runProcess({
-          file: this.regPath,
-          args: regAddArgs(write),
-          timeoutMs: REGISTRY_TIMEOUT_MS,
-        })
-        if (outcome.kind !== 'ok') return false
-      }
+      if (!(await this.addValues(writes))) return false
       for (const write of writes) {
         const outcome = await this.runProcess({
           file: this.regPath,
