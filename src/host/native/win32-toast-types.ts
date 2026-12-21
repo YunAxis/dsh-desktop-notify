@@ -50,12 +50,14 @@ export interface Win32PortIo {
   unlink(path: string): Promise<void>
 }
 
-/** Construction seam; production passes neither field. */
+/** Construction seams; production normally relies on the defaults. */
 export interface Win32ToastOptions {
   /** Defaults to `process.platform`. */
   readonly platform?: NodeJS.Platform
   /** Defaults to a `spawn`-based runner with a hard timeout. */
   readonly processes?: Win32ProcessRunner
+  /** Defaults to the shipped click forwarder; tests inject a fixture path. */
+  readonly clickScriptPath?: string
   /** Defaults to `Date.now`; only the registration retry window reads it. */
   readonly now?: () => number
   /**

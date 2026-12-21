@@ -121,6 +121,7 @@ class Win32ToastBackend implements NotificationBackend {
   private readonly now: () => number
   private readonly portFile: string | undefined
   private readonly portIo: Win32PortIo
+  private readonly clickScriptPath: string
   private readonly activationOrigin: (() => string) | undefined
   /** The loopback port already written, or `undefined` before a write / after a retryable failure. */
   private portFileWritten: number | undefined = undefined
@@ -180,6 +181,7 @@ class Win32ToastBackend implements NotificationBackend {
     this.runner = options.processes ?? createSpawnRunner()
     this.now = options.now ?? Date.now
     this.portFile = options.portFile
+    this.clickScriptPath = options.clickScriptPath ?? fileURLToPath(CLICK_SCRIPT_URL)
     this.activationOrigin = options.activationOrigin
     this.portIo = options.portIo ?? {
       mkdir: async (path) => {
@@ -362,7 +364,7 @@ class Win32ToastBackend implements NotificationBackend {
         if (activationInvalid) this.recordError('activation', 'activation-url-invalid')
       }
     }
-    if (launch !== null) this.recordClickPort(item.activationUrl)
+    if (launch !== null) this.recordClickPort(launch)
     const iconSrc = this.iconUriFor(item.iconPath)
     const xml = buildToastXml({ title: item.title, body: item.body, launch, iconSrc })
     // The identity is required for the OS to accept the toast; the click
@@ -523,7 +525,7 @@ class Win32ToastBackend implements NotificationBackend {
   private async registerClick(): Promise<boolean> {
     // The script is the only executable part of the click path; a registration
     // pointing at a missing file would turn every click into a no-op.
-    const scriptPath = fileURLToPath(CLICK_SCRIPT_URL)
+    const scriptPath = this.clickScriptPath
     if (!existsSync(scriptPath)) return false
     const writes = clickWrites(scriptPath)
     if (writes === null) return false
@@ -588,7 +590,7 @@ class Win32ToastBackend implements NotificationBackend {
         const owner = await this.clickKeyOwner()
         this.clickConflicted = owner === 'other'
         if (owner !== 'ours') return false
-        const scriptPath = fileURLToPath(CLICK_SCRIPT_URL)
+        const scriptPath = this.clickScriptPath
         const expected = protocolCommand(scriptPath)
         if (expected === null) return false
         const outcome = await this.runProcess({

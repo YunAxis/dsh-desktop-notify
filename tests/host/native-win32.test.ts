@@ -4,7 +4,7 @@
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
-import { mkdir, mkdtemp, readFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -1014,6 +1014,42 @@ describe('win32 toast backend', () => {
     expect(REMOVE_PROTOCOL_SCRIPT).not.toContain('O\u0027Brien')
   })
 
+  it('round-trips one Unicode path containing an apostrophe through registration, read-back and removal', async () => {
+    const os = createFakeOs()
+    const directory = await mkdtemp(join(tmpdir(), "ddn-通知-O'Brien-"))
+    const scriptPath = join(directory, 'notify-click.ps1')
+    await writeFile(scriptPath, '# fixture\n')
+    const backend = createWin32ToastBackend({
+      platform: 'win32',
+      processes: os.runner,
+      clickScriptPath: scriptPath,
+    })
+    try {
+      await expect(backend.probe()).resolves.toBe(true)
+      const expected = protocolCommand(scriptPath)
+      expect(expected).not.toBeNull()
+      expect(expected).toContain(`-File "${scriptPath}" "%1"`)
+      expect(os.values.get(COMMAND_KEY)?.get('(Default)')).toBe(expected)
+      expect(
+        os.requests.some(
+          (request) => request.args[0] === 'query' && request.args[1] === COMMAND_KEY,
+        ),
+      ).toBe(true)
+
+      await expect(backend.unregister?.()).resolves.toBe(true)
+      expect(os.values.has(SCHEME_KEY)).toBe(false)
+      const removal = os.requests.find(
+        (request) => request.stdin === expected && request.args.includes(REMOVE_PROTOCOL_SCRIPT),
+      )
+      expect(removal).toBeDefined()
+      expect(removal?.args.join('\n')).not.toContain('通知')
+      expect(removal?.args.join('\n')).not.toContain("O'Brien")
+    } finally {
+      await backend.dispose()
+      await rm(directory, { recursive: true, force: true })
+    }
+  })
+
   it('recovers a same-value port write after a failure', async () => {
     const os = createFakeOs()
     const writes: string[] = []
@@ -1084,6 +1120,51 @@ describe('win32 toast backend', () => {
       rejectFirst(new Error('stale I/O failure'))
       await vi.waitFor(() => expect(writes).toEqual(['4080\n']))
     } finally {
+      await backend.dispose()
+    }
+  })
+
+  it('keeps a newer same-value port write when the older A write fails after A to B to A', async () => {
+    const os = createFakeOs()
+    const writes: string[] = []
+    let rejectFirst: (error: Error) => void = () => undefined
+    let writeCalls = 0
+    const portIo: Win32PortIo = {
+      mkdir: async () => undefined,
+      writeFile: async (_path, text) => {
+        writeCalls += 1
+        if (writeCalls === 1) {
+          await new Promise<void>((_resolve, reject) => {
+            rejectFirst = reject
+          })
+          throw new Error('stale A write failure')
+        }
+        writes.push(text)
+      },
+      unlink: async () => undefined,
+    }
+    const backend = createWin32ToastBackend({
+      platform: 'win32',
+      processes: os.runner,
+      portFile: 'C:\\temp\\activate-port',
+      portIo,
+    })
+    try {
+      await expect(backend.show(item())).resolves.toEqual({ ok: true })
+      await vi.waitFor(() => expect(writeCalls).toBe(1))
+      await expect(
+        backend.show(
+          item({
+            activationUrl: 'http://127.0.0.1:4080/dnotify/activate?t=ddn1.payload.signature',
+          }),
+        ),
+      ).resolves.toEqual({ ok: true })
+      await expect(backend.show(item())).resolves.toEqual({ ok: true })
+      rejectFirst(new Error('stale A write failure'))
+      await vi.waitFor(() => expect(writes).toEqual(['3080\n']))
+      expect(writeCalls).toBe(2)
+    } finally {
+      rejectFirst(new Error('test cleanup'))
       await backend.dispose()
     }
   })
