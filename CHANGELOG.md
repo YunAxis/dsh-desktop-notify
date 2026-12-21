@@ -6,6 +6,23 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 ## [Unreleased]
 
+## [3.0.0-rc.10] - 2026-12-20
+
+### Added
+
+- The host sets the default for focus-based silencing. Each browser can override it or return to the host default without changing per-notification settings.
+
+### Changed
+
+- Notification settings use shorter labels and no secondary descriptions. Startup, page selection, and stream parsing do less repeated work, and schema and test dependencies have been updated.
+
+### Fixed
+
+- The three-state notification indicator reports the lanes available from the current browser. A remote page without browser permission no longer appears ready on the strength of the host's native lane.
+- Timeline notifications preserve task status when location labels are long, prioritize blocked tasks, and send only the plan-completion notice when the entire tree finishes.
+- Browsers reconnect when the host confirms the notification stream is gone, and delivery feedback is accepted only for frames written to a receiving page. An uncertain native launch does not allow the same click to execute again, and rate-limited requests stay out of the persistent click ledger.
+- Firefox configuration prefers the primary profile index and does not guess at a different profile when an explicit default is empty or unusable. Windows serializes click-protocol and port updates and verifies the exact registry values before trusting registration or removing the key.
+
 ## [3.0.0-rc.9] - 2026-12-18
 
 ### Added
