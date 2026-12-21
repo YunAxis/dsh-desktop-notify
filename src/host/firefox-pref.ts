@@ -158,6 +158,10 @@ interface ProfileLookup {
 }
 
 const NO_PROFILE: ProfileLookup = { profile: undefined, problem: null }
+const UNAVAILABLE_DEFAULT: ProfileLookup = {
+  profile: undefined,
+  problem: 'default-profile-unavailable',
+}
 
 function compareProfiles(left: Profile, right: Profile): number {
   if (left.installDefault !== right.installDefault) return left.installDefault ? -1 : 1
@@ -173,7 +177,10 @@ type DefaultTarget =
  * Resolve one profile directory selected by an index without allowing an
  * absolute path, `..`, or a junction/symlink to escape the Firefox root.
  */
-function defaultTarget(root: string, rootReal: string, rawPath: string): DefaultTarget {
+function defaultTarget(root: string, rootReal: string, rawPath: string | undefined): DefaultTarget {
+  if (rawPath === undefined || rawPath.length === 0) {
+    return { ok: false, problem: 'default-profile-unavailable' }
+  }
   let path: string
   try {
     path = resolve(root, rawPath)
@@ -189,93 +196,78 @@ function defaultTarget(root: string, rootReal: string, rawPath: string): Default
   return { ok: true, path: realPath }
 }
 
-/** Installation records declared in one index, ignoring sections without a default. */
-function installationRecords(
-  sections: readonly IniSection[],
-  isInstallSection: (name: string) => boolean,
-): string[] {
-  return sections.flatMap((section) => {
-    if (!isInstallSection(section.name)) return []
-    const rawDefault = section.values.Default
-    return rawDefault === undefined || rawDefault.length === 0 ? [] : [rawDefault]
-  })
-}
-
 function findProfile(root: string): ProfileLookup {
   const rootReal = realDirectory(root)
   if (rootReal === null) return NO_PROFILE
   const profilesText = readTextFile(join(root, 'profiles.ini'), MAX_INI_BYTES)
   if (!profilesText.ok) return NO_PROFILE
   const sections = parseIni(profilesText.text)
-  const candidates: Profile[] = []
-  const profileDefaultProblems: DefaultProfileProblem[] = []
 
+  // installs.ini only restores records lost when an older Firefox rewrote
+  // profiles.ini. A Version key or a primary Install section rules that out,
+  // even if the primary index does not name an installation default.
+  const versioned = sections.some(
+    (section) => section.name === 'General' && section.values.Version !== undefined,
+  )
+  let installSections = sections.filter((section) => section.name.startsWith('Install'))
+  if (!versioned && installSections.length === 0) {
+    const installsText = readTextFile(join(root, 'installs.ini'), MAX_INI_BYTES)
+    if (installsText.ok) {
+      installSections = parseIni(installsText.text).filter((section) =>
+        /^[0-9A-Fa-f]+$/.test(section.name),
+      )
+    } else if (installsText.error !== 'missing') {
+      return UNAVAILABLE_DEFAULT
+    }
+  }
+
+  const installDefaults = new Set<string>()
+  for (const section of installSections) {
+    const rawDefault = section.values.Default
+    // An absent key declares no target. An empty key explicitly selects no
+    // profile and must not cause a write to a fallback profile.
+    if (rawDefault === undefined) continue
+    const target = defaultTarget(root, rootReal, rawDefault)
+    if (!target.ok) return { profile: undefined, problem: target.problem }
+    installDefaults.add(target.path)
+  }
+
+  let profile: Profile | undefined
+  let profileDefaultProblem: DefaultProfileProblem | null = null
+  const matchedInstallDefaults = new Set<string>()
   for (const section of sections) {
     if (!section.name.startsWith('Profile')) continue
-    const rawPath = section.values.Path
-    if (rawPath === undefined || rawPath.length === 0) continue
     const isDefault = section.values.Default === '1'
-    const target = defaultTarget(root, rootReal, rawPath)
+    const target = defaultTarget(root, rootReal, section.values.Path)
     if (!target.ok) {
-      if (isDefault) profileDefaultProblems.push(target.problem)
+      if (isDefault) profileDefaultProblem ??= target.problem
       continue
     }
+    const installDefault = installDefaults.has(target.path)
+    if (installDefault) matchedInstallDefaults.add(target.path)
     let prefsMtime = 0
     try {
       prefsMtime = statSync(join(target.path, 'prefs.js')).mtimeMs
     } catch {
       // A profile without prefs.js is still a valid write target.
     }
-    candidates.push({
+    const candidate: Profile = {
       name: section.values.Name ?? basename(target.path),
       path: target.path,
       default: isDefault,
-      installDefault: false,
+      installDefault,
       prefsMtime,
-    })
+    }
+    if (profile === undefined || compareProfiles(candidate, profile) < 0) profile = candidate
   }
 
-  // Modern Firefox treats `[Install<HASH>]` records in profiles.ini as the
-  // primary installation index. installs.ini is only Firefox's recovery copy
-  // for older versions overwriting those records, so it is consulted only
-  // when the primary index declares no installation default at all. Once an
-  // index is selected, every default it declares must be usable: silently
-  // trying a lower-priority source could edit a different profile.
-  const primary = installationRecords(sections, (name) => name.startsWith('Install'))
-  let records = primary
-  if (records.length === 0) {
-    const installsText = readTextFile(join(root, 'installs.ini'), MAX_INI_BYTES)
-    if (installsText.ok) {
-      records = installationRecords(parseIni(installsText.text), (name) =>
-        /^[0-9A-Fa-f]+$/.test(name),
-      )
-    }
+  // Every declared installation default must match a listed profile. A broken
+  // legacy default matters only when there is no installation default.
+  if (matchedInstallDefaults.size !== installDefaults.size) return UNAVAILABLE_DEFAULT
+  if (installDefaults.size === 0 && profileDefaultProblem !== null) {
+    return { profile: undefined, problem: profileDefaultProblem }
   }
-
-  if (records.length > 0) {
-    const installDefaults = new Set<string>()
-    for (const rawDefault of records) {
-      const target = defaultTarget(root, rootReal, rawDefault)
-      if (!target.ok) return { profile: undefined, problem: target.problem }
-      installDefaults.add(target.path)
-    }
-    // A valid-looking directory that is not a configured profile cannot be
-    // matched to its display name and user.js; never select an unrelated row.
-    if (![...installDefaults].every((path) => candidates.some((entry) => entry.path === path))) {
-      return { profile: undefined, problem: 'default-profile-unavailable' }
-    }
-    const selected = candidates
-      .filter((entry) => installDefaults.has(entry.path))
-      .map((entry) => ({ ...entry, installDefault: true }))
-    selected.sort(compareProfiles)
-    return { profile: selected[0], problem: null }
-  }
-
-  if (profileDefaultProblems.length > 0) {
-    return { profile: undefined, problem: profileDefaultProblems[0] ?? null }
-  }
-  candidates.sort(compareProfiles)
-  return { profile: candidates[0], problem: null }
+  return { profile, problem: null }
 }
 
 type TextRead =
