@@ -53,7 +53,7 @@ describe('Firefox preference manager', () => {
     })
   })
 
-  it('prefers installation defaults, then profile defaults, then recency with stable ties', async () => {
+  it('prefers primary installation defaults, then profile defaults, then recency with stable ties', async () => {
     const root = await mkdtemp(join(tmpdir(), 'ddn-firefox-'))
     roots.push(root)
     const rows = ['old', 'recent', 'tied', 'default']
@@ -165,32 +165,111 @@ describe('Firefox preference manager', () => {
     await expect(readFile(join(inside, 'user.js'), 'utf8')).rejects.toThrow()
   })
 
-  it('refuses an outside install default in installs.ini alongside an inside profiles.ini default', async () => {
+  it('uses a valid modern profiles.ini installation record instead of an outside backup record', async () => {
     const root = await mkdtemp(join(tmpdir(), 'ddn-firefox-'))
     roots.push(root)
     const outer = await mkdtemp(join(tmpdir(), 'ddn-firefox-outside-'))
     roots.push(outer)
     const inside = join(root, 'Profiles', 'p1')
     await mkdir(inside, { recursive: true })
+    await mkdir(join(root, 'Profiles', 'stale'), { recursive: true })
     await writeFile(
       join(root, 'profiles.ini'),
-      `[Profile0]\nName=default\nIsRelative=1\nPath=Profiles/p1\nDefault=1\n\n[Install4F96D1932A9F858E]\nDefault=Profiles/p1\n`,
+      '[Profile0]\nName=current\nIsRelative=1\nPath=Profiles/p1\nDefault=1\n\n[Profile1]\nName=stale\nIsRelative=1\nPath=Profiles/stale\n\n[Install4F96D1932A9F858E]\nDefault=Profiles/p1\n',
     )
     await writeFile(
       join(root, 'installs.ini'),
       `[4F96D1932A9F858E]\nDefault=${relative(root, outer)}\n`,
     )
     const pref = manager(root)
+    expect(pref.status()).toMatchObject({ available: true, profile: 'current', reason: null })
+    const applied = pref.apply('set')
+    expect(applied).toMatchObject({ profileName: 'current', defaultProfile: true })
+    expect(await readFile(join(inside, 'user.js'), 'utf8')).toContain(
+      `user_pref("${FIREFOX_NOTIFICATION_PREF}", false);`,
+    )
+    await expect(readFile(join(root, 'Profiles', 'stale', 'user.js'), 'utf8')).rejects.toThrow()
+  })
+
+  it('uses installs.ini only as recovery when profiles.ini has no installation record', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'ddn-firefox-'))
+    roots.push(root)
+    const primary = join(root, 'Profiles', 'primary')
+    const recovered = join(root, 'Profiles', 'recovered')
+    await mkdir(primary, { recursive: true })
+    await mkdir(recovered, { recursive: true })
+    await writeFile(
+      join(root, 'profiles.ini'),
+      '[Profile0]\nName=primary\nIsRelative=1\nPath=Profiles/primary\nDefault=1\n\n[Profile1]\nName=recovered\nIsRelative=1\nPath=Profiles/recovered\n',
+    )
+    await writeFile(join(root, 'installs.ini'), '[4F96D1932A9F858E]\nDefault=Profiles/recovered\n')
+    const pref = manager(root)
+    expect(pref.status()).toMatchObject({ available: true, profile: 'recovered' })
+    expect(pref.apply('set')).toMatchObject({
+      profileName: 'recovered',
+      defaultProfile: true,
+      snapshot: { profile: 'recovered', configured: true, managed: true },
+    })
+    await expect(readFile(join(primary, 'user.js'), 'utf8')).rejects.toThrow()
+  })
+
+  it('ignores an unreadable backup when the modern installation record is valid', async () => {
+    const { root, user } = await fixture(true)
+    const profilesIni = await readFile(join(root, 'profiles.ini'), 'utf8')
+    await writeFile(
+      join(root, 'profiles.ini'),
+      `${profilesIni}\n[Install4F96D1932A9F858E]\nDefault=Profiles/p1\n`,
+    )
+    await mkdir(join(root, 'installs.ini'))
+    const pref = manager(root)
+    expect(pref.status()).toMatchObject({ available: true, profile: 'default', reason: null })
+    expect(pref.apply('set').error).toBeUndefined()
+    expect(await readFile(user, 'utf8')).toContain(
+      `user_pref("${FIREFOX_NOTIFICATION_PREF}", false);`,
+    )
+  })
+
+  it('rejects an unavailable modern installation record without using a valid backup instead', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'ddn-firefox-'))
+    roots.push(root)
+    const fallback = join(root, 'Profiles', 'fallback')
+    await mkdir(fallback, { recursive: true })
+    await writeFile(
+      join(root, 'profiles.ini'),
+      '[Profile0]\nName=fallback\nIsRelative=1\nPath=Profiles/fallback\nDefault=1\n\n[Install4F96D1932A9F858E]\nDefault=Profiles/missing\n',
+    )
+    await writeFile(join(root, 'installs.ini'), '[4F96D1932A9F858E]\nDefault=Profiles/fallback\n')
+    const pref = manager(root)
     expect(pref.status()).toMatchObject({
       available: false,
       writable: false,
       profile: null,
-      reason: 'default-profile-outside-root',
+      reason: 'default-profile-unavailable',
     })
     const applied = pref.apply('set')
     expect(applied.profilePath).toBeNull()
     expect(applied.defaultProfile).toBe(true)
-    await expect(readFile(join(inside, 'user.js'), 'utf8')).rejects.toThrow()
+    await expect(readFile(join(fallback, 'user.js'), 'utf8')).rejects.toThrow()
+  })
+
+  it('rejects an installation target that is not a configured profile', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'ddn-firefox-'))
+    roots.push(root)
+    const other = join(root, 'Profiles', 'other')
+    await mkdir(join(root, 'unlisted'), { recursive: true })
+    await mkdir(other, { recursive: true })
+    await writeFile(
+      join(root, 'profiles.ini'),
+      '[Profile0]\nName=other\nIsRelative=1\nPath=Profiles/other\nDefault=1\n\n[Install4F96D1932A9F858E]\nDefault=unlisted\n',
+    )
+    const pref = manager(root)
+    expect(pref.status()).toMatchObject({
+      available: false,
+      profile: null,
+      reason: 'default-profile-unavailable',
+    })
+    expect(pref.apply('set').profilePath).toBeNull()
+    await expect(readFile(join(other, 'user.js'), 'utf8')).rejects.toThrow()
   })
 
   it('refuses a missing install default in profiles.ini instead of writing another profile', async () => {
@@ -207,7 +286,7 @@ describe('Firefox preference manager', () => {
       available: false,
       writable: false,
       profile: null,
-      reason: 'default-profile-outside-root',
+      reason: 'default-profile-unavailable',
     })
     const applied = pref.apply('set')
     expect(applied.profilePath).toBeNull()
@@ -230,7 +309,7 @@ describe('Firefox preference manager', () => {
       available: false,
       writable: false,
       profile: null,
-      reason: 'default-profile-outside-root',
+      reason: 'default-profile-unavailable',
     })
     const applied = pref.apply('set')
     expect(applied.profilePath).toBeNull()
@@ -252,7 +331,7 @@ describe('Firefox preference manager', () => {
       available: false,
       writable: false,
       profile: null,
-      reason: 'default-profile-outside-root',
+      reason: 'default-profile-unavailable',
     })
     const applied = pref.apply('set')
     expect(applied.profilePath).toBeNull()
