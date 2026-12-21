@@ -336,4 +336,50 @@ describe('SseHub', () => {
     expect(hub.size).toBe(0)
     expect(closed).toHaveBeenCalledTimes(1)
   })
+
+  it('reports a browser delivery only after the frame is written', () => {
+    const hub = new SseHub({ pingMs: 60_000, queueDepth: 2 })
+    const res = response()
+    hub.open(pageId, res)
+    const written = vi.fn()
+    expect(hub.sendDelivery(pageId, delivery(1), written)).toBe('sent')
+    expect(written).toHaveBeenCalledTimes(1)
+
+    res.shouldBlock = true
+    const accepted = vi.fn()
+    expect(hub.sendDelivery(pageId, delivery(2), accepted)).toBe('sent')
+    expect(accepted).toHaveBeenCalledTimes(1)
+    const queued = vi.fn()
+    expect(hub.sendDelivery(pageId, delivery(3), queued)).toBe('sent')
+    expect(queued).not.toHaveBeenCalled()
+    res.shouldBlock = false
+    res.emit('drain')
+    expect(queued).toHaveBeenCalledTimes(1)
+    hub.closeAll('shutdown')
+  })
+
+  it('does not report a queued delivery that is discarded before it is written', () => {
+    const hub = new SseHub({ pingMs: 60_000, queueDepth: 2 })
+    const res = response()
+    res.shouldBlock = true
+    hub.open(pageId, res)
+    expect(hub.sendDelivery(pageId, delivery(0))).toBe('sent')
+    const queued = vi.fn()
+    expect(hub.sendDelivery(pageId, delivery(1), queued)).toBe('sent')
+    hub.closeAll('shutdown')
+    expect(queued).not.toHaveBeenCalled()
+  })
+
+  it('keeps a written delivery successful when the report callback throws', () => {
+    const hub = new SseHub({ pingMs: 60_000 })
+    const res = response()
+    hub.open(pageId, res)
+    expect(
+      hub.sendDelivery(pageId, delivery(1), () => {
+        throw new Error('listener failed')
+      }),
+    ).toBe('sent')
+    expect(res.chunks.some((frame) => frame.includes('event: deliver'))).toBe(true)
+    hub.closeAll('shutdown')
+  })
 })

@@ -39,8 +39,8 @@ import type {
 import { ProcessPool } from './process-pool.ts'
 import { windowsPowerShellPath, windowsRegPath } from './system-paths.ts'
 import { createSpawnRunner } from './win32-process-runner.ts'
-import { activationPort, toastLaunch } from './win32-toast-activation.ts'
-import { toastTag } from './win32-toast-command.ts'
+import { clickPort, toastLaunch } from './win32-toast-activation.ts'
+import { protocolCommand, toastTag } from './win32-toast-command.ts'
 import {
   APP_ID,
   CLEAR_TIMEOUT_MS,
@@ -50,7 +50,6 @@ import {
   POWERSHELL_FLAGS,
   PROCESS_TIMEOUT_MS,
   REGISTRATION_RETRY_MS,
-  REGISTRY_OWNER,
   REGISTRY_TIMEOUT_MS,
   TOAST_CONCURRENCY,
   TOAST_QUEUE_DEPTH,
@@ -63,17 +62,29 @@ import {
   regAddArgs,
   regQueryArgs,
 } from './win32-toast-registry.ts'
-import { CLICK_SCRIPT_URL, OWNER_QUERY_SCRIPT, TOAST_HELPER_SCRIPT } from './win32-toast-scripts.ts'
+import {
+  CLICK_SCRIPT_URL,
+  OWNER_QUERY_SCRIPT,
+  REMOVE_PROTOCOL_SCRIPT,
+  TOAST_HELPER_SCRIPT,
+  VERIFY_PROTOCOL_SCRIPT,
+} from './win32-toast-scripts.ts'
 import type {
   ProcessOutcome,
   ProcessRequest,
   RegistryWrite,
+  Win32PortIo,
   Win32ProcessRunner,
   Win32ToastOptions,
 } from './win32-toast-types.ts'
 import { buildToastXml, hasInvalidXmlCharacter } from './win32-toast-xml.ts'
 
-export { activationPort, toastLaunch, windowsActivationPortFile } from './win32-toast-activation.ts'
+export {
+  activationPort,
+  clickPort,
+  toastLaunch,
+  windowsActivationPortFile,
+} from './win32-toast-activation.ts'
 export { protocolCommand, toastTag } from './win32-toast-command.ts'
 export {
   clickWrites,
@@ -88,6 +99,7 @@ export type {
   ProcessOutcomeKind,
   ProcessRequest,
   RegistryWrite,
+  Win32PortIo,
   Win32ProcessRunner,
   Win32ToastOptions,
 } from './win32-toast-types.ts'
@@ -108,9 +120,15 @@ class Win32ToastBackend implements NotificationBackend {
   private readonly runner: Win32ProcessRunner
   private readonly now: () => number
   private readonly portFile: string | undefined
+  private readonly portIo: Win32PortIo
+  private readonly clickScriptPath: string
   private readonly activationOrigin: (() => string) | undefined
-  /** The port already written to `portFile`; null before the first write. */
-  private portFileWritten: number | null = null
+  /** The loopback port already written, or `undefined` before a write / after a retryable failure. */
+  private portFileWritten: number | undefined = undefined
+  /** Incremented on every desired-state change and on close. */
+  private portGeneration = 0
+  /** Serializes port-file updates so the last request always wins on disk. */
+  private portWrites: Promise<void> = Promise.resolve()
   private readonly pool = new ProcessPool({
     maxActive: TOAST_CONCURRENCY,
     maxQueued: TOAST_QUEUE_DEPTH,
@@ -153,28 +171,55 @@ class Win32ToastBackend implements NotificationBackend {
   private readonly active = new Set<AbortController>()
   private readonly pending = new Set<Promise<void>>()
 
+  /** Serializes protocol-key registration and removal. */
+  private clickChain: Promise<unknown> = Promise.resolve()
+  /** Set by unregister(): this process must not re-register afterwards. */
+  private clickDisabled = false
+
   constructor(options: Win32ToastOptions) {
     this.platform = options.platform ?? process.platform
     this.runner = options.processes ?? createSpawnRunner()
     this.now = options.now ?? Date.now
     this.portFile = options.portFile
+    this.clickScriptPath = options.clickScriptPath ?? fileURLToPath(CLICK_SCRIPT_URL)
     this.activationOrigin = options.activationOrigin
+    this.portIo = options.portIo ?? {
+      mkdir: async (path) => {
+        await mkdir(path, { recursive: true })
+      },
+      writeFile: async (path, text) => {
+        await writeFile(path, text, 'utf8')
+      },
+      unlink: async (path) => {
+        await unlink(path)
+      },
+    }
   }
 
   /**
    * Record the port this process serves so the protocol forwarder only sends a
    * token back to it. Best effort: the toast never waits on this write.
    */
-  private recordClickPort(activationUrl: string | null): void {
-    if (this.portFile === undefined || activationUrl === null) return
-    const port = activationPort(activationUrl)
-    if (port === null || this.portFileWritten === port) return
+  private recordClickPort(launchUrl: string | null): void {
+    if (this.portFile === undefined || this.disposed) return
+    const port = clickPort(launchUrl)
+    // A notification without a verified loopback click target must leave the
+    // last usable port in place for toasts that are still on screen.
+    if (port === null || port === this.portFileWritten) return
     this.portFileWritten = port
+    const generation = ++this.portGeneration
     const path = this.portFile
-    void mkdir(dirname(path), { recursive: true })
-      .then(() => writeFile(path, `${port}\n`, 'utf8'))
+    this.portWrites = this.portWrites
+      .then(async () => {
+        // A newer show or close superseded this request.
+        if (generation !== this.portGeneration) return
+        await this.portIo.mkdir(dirname(path))
+        if (generation !== this.portGeneration) return
+        await this.portIo.writeFile(path, `${port}\n`)
+      })
       .catch(() => {
-        if (this.portFileWritten === port) this.portFileWritten = null
+        // A stale failure must not cancel a newer same-value request.
+        if (generation === this.portGeneration) this.portFileWritten = undefined
       })
   }
 
@@ -319,7 +364,7 @@ class Win32ToastBackend implements NotificationBackend {
         if (activationInvalid) this.recordError('activation', 'activation-url-invalid')
       }
     }
-    if (launch !== null) this.recordClickPort(item.activationUrl)
+    if (launch !== null) this.recordClickPort(launch)
     const iconSrc = this.iconUriFor(item.iconPath)
     const xml = buildToastXml({ title: item.title, body: item.body, launch, iconSrc })
     // The identity is required for the OS to accept the toast; the click
@@ -398,7 +443,11 @@ class Win32ToastBackend implements NotificationBackend {
 
   private async disposeOnce(): Promise<void> {
     this.disposed = true
+    // Invalidate queued file work, then wait for an already-running write so
+    // nothing touches the file after dispose resolves.
+    this.portGeneration += 1
     await this.stopShowing()
+    await this.portWrites
     await this.removeHelper()
   }
 
@@ -438,72 +487,87 @@ class Win32ToastBackend implements NotificationBackend {
   }
 
   private async ensureClick(): Promise<boolean> {
+    if (this.clickDisabled) return false
     if (this.clickOk) return true
     if (this.clickFailedAt !== 0 && this.now() - this.clickFailedAt < REGISTRATION_RETRY_MS) {
       return false
     }
-    this.click ??= this.registerClick()
-      .then((ok) => {
+    if (this.click !== undefined) return this.click
+    const pending = this.runClickTask(async () => {
+      if (this.clickDisabled) return false
+      const ok = await this.registerClick().catch(() => false)
+      if (!this.clickDisabled) {
         this.clickOk = ok
         if (!ok) this.clickFailedAt = this.now()
-        return ok
-      })
-      .finally(() => {
-        this.click = undefined
-      })
-    return this.click
+      }
+      return ok
+    }).finally(() => {
+      this.click = undefined
+    })
+    this.click = pending
+    return pending
+  }
+
+  /**
+   * Run one protocol-key operation. Registration and removal both check then
+   * write the registry across several processes; serializing them here keeps
+   * this plugin's own operations from interleaving with each other.
+   */
+  private runClickTask<T>(task: () => Promise<T>): Promise<T> {
+    const run = this.clickChain.then(task, task)
+    this.clickChain = run.then(
+      () => undefined,
+      () => undefined,
+    )
+    return run
   }
 
   private async registerClick(): Promise<boolean> {
     // The script is the only executable part of the click path; a registration
     // pointing at a missing file would turn every click into a no-op.
-    const scriptPath = fileURLToPath(CLICK_SCRIPT_URL)
+    const scriptPath = this.clickScriptPath
     if (!existsSync(scriptPath)) return false
     const writes = clickWrites(scriptPath)
     if (writes === null) return false
+    const commandKey = `HKCU\\Software\\Classes\\${CLICK_SCHEME}\\shell\\open\\command`
+    const expected = writes.find((write) => write.key === commandKey && write.value === null)?.data
+    if (expected === undefined) return false
     const owner = await this.clickKeyOwner()
     if (owner !== 'ours' && owner !== 'absent') {
       this.clickConflicted = owner === 'other'
       return false
     }
     this.clickConflicted = false
-    return this.writeValues(writes)
+    if (!(await this.addValues(writes))) return false
+    // The install path can contain Unicode that reg.exe's stdout cannot represent.
+    return (await this.runProtocolScript(VERIFY_PROTOCOL_SCRIPT, expected)) === 0
+  }
+
+  private async runProtocolScript(script: string, stdin?: string): Promise<number | null> {
+    const outcome = await this.runProcess({
+      file: this.powershellPath,
+      args: [...POWERSHELL_FLAGS, '-Command', script],
+      ...(stdin === undefined ? {} : { stdin }),
+      timeoutMs: REGISTRY_TIMEOUT_MS,
+    })
+    return outcome.kind === 'ok' || outcome.kind === 'exit' ? outcome.code : null
   }
 
   /**
-   * Who owns the click protocol key. A key carrying another program's owner is
-   * left untouched: overwriting it would break that program's links, and an
-   * uninstall would delete its key. An owner that cannot be established is
-   * reported as unknown, never assumed to be absent: a failed `reg query` must
-   * not turn a foreign key into one this plugin may overwrite or delete.
+   * Ownership is proved by the exact registry value, never inferred from a
+   * failed read. A foreign or unreadable key is left untouched.
    */
   private async clickKeyOwner(): Promise<'ours' | 'other' | 'absent' | 'unknown'> {
-    const key = `HKCU\\Software\\Classes\\${CLICK_SCHEME}`
-    const outcome = await this.runProcess({
-      file: this.regPath,
-      args: regQueryArgs(key, 'Owner'),
-      timeoutMs: REGISTRY_TIMEOUT_MS,
-    })
-    if (outcome.kind === 'ok') {
-      const owner = parseRegQueryValue(outcome.stdout, 'Owner')
-      return owner === REGISTRY_OWNER ? 'ours' : 'other'
+    switch (await this.runProtocolScript(OWNER_QUERY_SCRIPT)) {
+      case 10:
+        return 'absent'
+      case 12:
+        return 'ours'
+      case 13:
+        return 'other'
+      default:
+        return 'unknown'
     }
-    const probe = await this.runProcess({
-      file: this.powershellPath,
-      args: [
-        '-NoProfile',
-        '-NonInteractive',
-        '-ExecutionPolicy',
-        'Bypass',
-        '-Command',
-        OWNER_QUERY_SCRIPT,
-      ],
-      timeoutMs: REGISTRY_TIMEOUT_MS,
-    })
-    if ((probe.kind === 'ok' || probe.kind === 'exit') && probe.code === 10) return 'absent'
-    if ((probe.kind === 'ok' || probe.kind === 'exit') && probe.code === 12) return 'ours'
-    if ((probe.kind === 'ok' || probe.kind === 'exit') && probe.code === 13) return 'other'
-    return 'unknown'
   }
 
   /**
@@ -515,35 +579,42 @@ class Win32ToastBackend implements NotificationBackend {
    */
   async unregister(): Promise<boolean> {
     if (this.platform !== 'win32') return false
+    // Once removal was requested this process must not register the key again.
+    this.clickDisabled = true
     try {
-      const owner = await this.clickKeyOwner()
-      this.clickConflicted = owner === 'other'
-      if (owner !== 'ours') return false
-      const outcome = await this.runProcess({
-        file: this.regPath,
-        args: ['delete', `HKCU\\Software\\Classes\\${CLICK_SCHEME}`, '/f'],
-        timeoutMs: REGISTRY_TIMEOUT_MS,
+      return await this.runClickTask(async () => {
+        const owner = await this.clickKeyOwner()
+        this.clickConflicted = owner === 'other'
+        if (owner !== 'ours') return false
+        const scriptPath = this.clickScriptPath
+        const expected = protocolCommand(scriptPath)
+        if (expected === null) return false
+        if ((await this.runProtocolScript(REMOVE_PROTOCOL_SCRIPT, expected)) !== 12) return false
+        this.clickOk = false
+        this.clickFailedAt = 0
+        return true
       })
-      if (outcome.kind !== 'ok') return false
-      this.clickOk = false
-      this.clickFailedAt = 0
-      return true
     } catch {
       return false
     }
   }
 
-  /** Apply every write, then read each one back and compare exactly. */
+  private async addValues(writes: readonly RegistryWrite[]): Promise<boolean> {
+    for (const write of writes) {
+      const outcome = await this.runProcess({
+        file: this.regPath,
+        args: regAddArgs(write),
+        timeoutMs: REGISTRY_TIMEOUT_MS,
+      })
+      if (outcome.kind !== 'ok') return false
+    }
+    return true
+  }
+
+  /** Apply the identity writes, then read each one back and compare exactly. */
   private async writeValues(writes: readonly RegistryWrite[]): Promise<boolean> {
     try {
-      for (const write of writes) {
-        const outcome = await this.runProcess({
-          file: this.regPath,
-          args: regAddArgs(write),
-          timeoutMs: REGISTRY_TIMEOUT_MS,
-        })
-        if (outcome.kind !== 'ok') return false
-      }
+      if (!(await this.addValues(writes))) return false
       for (const write of writes) {
         const outcome = await this.runProcess({
           file: this.regPath,

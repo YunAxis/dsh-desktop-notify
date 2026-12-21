@@ -37,8 +37,13 @@ interface Connection {
   readonly chatGptPeerId: string | undefined
   pingTimer: NodeJS.Timeout | undefined
   blockTimer: NodeJS.Timeout | undefined
-  readonly queue: string[]
+  readonly queue: QueuedFrame[]
   closed: boolean
+}
+
+interface QueuedFrame {
+  readonly body: string
+  readonly onWritten?: () => void
 }
 
 function responseEnded(res: ServerResponse): boolean {
@@ -147,8 +152,8 @@ export class SseHub {
   }
 
   /** Send one delivery and say why a refusal happened, for the caller's diagnostics. */
-  sendDelivery(pageId: string, delivery: Delivery): SseSendResult {
-    return this.sendFrame(pageId, 'deliver', delivery, true)
+  sendDelivery(pageId: string, delivery: Delivery, onWritten?: () => void): SseSendResult {
+    return this.sendFrame(pageId, 'deliver', delivery, true, onWritten)
   }
 
   /** Ask an open page to select a target without showing a notification. */
@@ -180,12 +185,13 @@ export class SseHub {
     event: string,
     data: unknown,
     countsAsDelivery: boolean,
+    onWritten?: () => void,
   ): SseSendResult {
     const connection = this.connections.get(pageId)
     if (connection === undefined || connection.closed) return 'missing'
     const body = frame(event, data)
     if (Buffer.byteLength(body, 'utf8') > MAX_FRAME_BYTES) return 'too-large'
-    const accepted = this.write(connection, body)
+    const accepted = this.write(connection, body, onWritten)
     if (accepted && countsAsDelivery) this.deliveryCounter += 1
     if (accepted) return 'sent'
     // `write` closes the connection only when the socket itself failed; an
@@ -219,16 +225,27 @@ export class SseHub {
     return this.deliveryCounter
   }
 
-  private write(connection: Connection, body: string): boolean {
+  private write(connection: Connection, body: string, onWritten?: () => void): boolean {
     if (connection.closed) return false
     if (responseEnded(connection.res)) {
       this.finish(connection, 'transport-closed')
       return false
     }
-    if (connection.blockTimer !== undefined) return this.enqueue(connection, body)
+    if (connection.blockTimer !== undefined) {
+      return this.enqueue(connection, onWritten === undefined ? { body } : { body, onWritten })
+    }
     try {
       const ready = connection.res.write(body)
       if (connection.closed) return false
+      // The response accepted this frame. A queued frame only reaches this
+      // point when a drain flushes it, and a dropped queue entry never does.
+      if (onWritten !== undefined) {
+        try {
+          onWritten()
+        } catch {
+          // A diagnostic callback must not turn an accepted write into a failure.
+        }
+      }
       if (!ready) this.startBlockTimer(connection)
       return true
     } catch {
@@ -237,19 +254,19 @@ export class SseHub {
     }
   }
 
-  private enqueue(connection: Connection, body: string): boolean {
+  private enqueue(connection: Connection, queued: QueuedFrame): boolean {
     if (connection.queue.length >= this.queueDepth) {
       this.droppedFrames += 1
       return false
     }
-    connection.queue.push(body)
+    connection.queue.push(queued)
     return true
   }
 
   private flush(connection: Connection): void {
     while (!connection.closed && connection.blockTimer === undefined) {
-      const body = connection.queue.shift()
-      if (body === undefined || !this.write(connection, body)) return
+      const queued = connection.queue.shift()
+      if (queued === undefined || !this.write(connection, queued.body, queued.onWritten)) return
     }
   }
 

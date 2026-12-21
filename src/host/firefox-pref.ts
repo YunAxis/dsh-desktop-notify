@@ -145,22 +145,55 @@ function realDirectory(path: string): string | null {
   }
 }
 
+type DefaultProfileProblem = 'default-profile-outside-root' | 'default-profile-unavailable'
+
 interface ProfileLookup {
   readonly profile: Profile | undefined
   /**
-   * True when profiles.ini marks a default profile whose directory is outside
-   * the Firefox root. Writing another profile then would silently change a
-   * profile the user did not choose, so the manager refuses instead.
+   * Set when the effective installation record, or a legacy default profile
+   * when no installation record applies, cannot be used. Writing another
+   * profile then would silently change a profile the user did not choose.
    */
-  readonly rejectedDefault: boolean
+  readonly problem: DefaultProfileProblem | null
 }
 
-const NO_PROFILE: ProfileLookup = { profile: undefined, rejectedDefault: false }
+const NO_PROFILE: ProfileLookup = { profile: undefined, problem: null }
+const UNAVAILABLE_DEFAULT: ProfileLookup = {
+  profile: undefined,
+  problem: 'default-profile-unavailable',
+}
 
 function compareProfiles(left: Profile, right: Profile): number {
   if (left.installDefault !== right.installDefault) return left.installDefault ? -1 : 1
   if (left.default !== right.default) return left.default ? -1 : 1
   return right.prefsMtime - left.prefsMtime
+}
+
+type DefaultTarget =
+  | { readonly ok: true; readonly path: string }
+  | { readonly ok: false; readonly problem: DefaultProfileProblem }
+
+/**
+ * Resolve one profile directory selected by an index without allowing an
+ * absolute path, `..`, or a junction/symlink to escape the Firefox root.
+ */
+function defaultTarget(root: string, rootReal: string, rawPath: string | undefined): DefaultTarget {
+  if (rawPath === undefined || rawPath.length === 0) {
+    return { ok: false, problem: 'default-profile-unavailable' }
+  }
+  let path: string
+  try {
+    path = resolve(root, rawPath)
+  } catch {
+    return { ok: false, problem: 'default-profile-unavailable' }
+  }
+  if (!insideRoot(root, path)) return { ok: false, problem: 'default-profile-outside-root' }
+  const realPath = realDirectory(path)
+  if (realPath === null) return { ok: false, problem: 'default-profile-unavailable' }
+  if (!insideRoot(rootReal, realPath)) {
+    return { ok: false, problem: 'default-profile-outside-root' }
+  }
+  return { ok: true, path: realPath }
 }
 
 function findProfile(root: string): ProfileLookup {
@@ -169,78 +202,72 @@ function findProfile(root: string): ProfileLookup {
   const profilesText = readTextFile(join(root, 'profiles.ini'), MAX_INI_BYTES)
   if (!profilesText.ok) return NO_PROFILE
   const sections = parseIni(profilesText.text)
-  // Installation defaults use different section names in the two files:
-  // profiles.ini names them `[Install<HASH>]`, while installs.ini uses the bare
-  // `[<HASH>]` section. Either file naming a default outside the root must
-  // refuse the whole operation: dropping the escaped value and picking another
-  // profile inside the root would silently edit a profile the user did not
-  // choose.
-  const installDefaults = new Set<string>()
-  let rejectedDefault = false
-  const installsText = readTextFile(join(root, 'installs.ini'), MAX_INI_BYTES)
-  const installSources: ReadonlyArray<{
-    readonly sections: readonly IniSection[]
-    readonly isInstallSection: (name: string) => boolean
-  }> = [
-    { sections, isInstallSection: (name) => name.startsWith('Install') },
-    {
-      sections: installsText.ok ? parseIni(installsText.text) : [],
-      isInstallSection: (name) => /^[0-9A-Fa-f]+$/.test(name),
-    },
-  ]
-  for (const source of installSources) {
-    for (const section of source.sections) {
-      if (!source.isInstallSection(section.name)) continue
-      const rawDefault = section.values.Default
-      if (rawDefault === undefined || rawDefault.length === 0) continue
-      const defaultPath = resolve(root, rawDefault)
-      if (!insideRoot(root, defaultPath)) {
-        rejectedDefault = true
-        continue
-      }
-      const realDefault = realDirectory(defaultPath)
-      if (realDefault === null) continue
-      if (!insideRoot(rootReal, realDefault)) {
-        rejectedDefault = true
-        continue
-      }
-      installDefaults.add(realDefault)
+
+  // installs.ini only restores records lost when an older Firefox rewrote
+  // profiles.ini. A Version key or a primary Install section rules that out,
+  // even if the primary index does not name an installation default.
+  const versioned = sections.some(
+    (section) => section.name === 'General' && section.values.Version !== undefined,
+  )
+  let installSections = sections.filter((section) => section.name.startsWith('Install'))
+  if (!versioned && installSections.length === 0) {
+    const installsText = readTextFile(join(root, 'installs.ini'), MAX_INI_BYTES)
+    if (installsText.ok) {
+      installSections = parseIni(installsText.text).filter((section) =>
+        /^[0-9A-Fa-f]+$/.test(section.name),
+      )
+    } else if (installsText.error !== 'missing') {
+      return UNAVAILABLE_DEFAULT
     }
   }
 
+  const installDefaults = new Set<string>()
+  for (const section of installSections) {
+    const rawDefault = section.values.Default
+    // An absent key declares no target. An empty key explicitly selects no
+    // profile and must not cause a write to a fallback profile.
+    if (rawDefault === undefined) continue
+    const target = defaultTarget(root, rootReal, rawDefault)
+    if (!target.ok) return { profile: undefined, problem: target.problem }
+    installDefaults.add(target.path)
+  }
+
   let profile: Profile | undefined
+  let profileDefaultProblem: DefaultProfileProblem | null = null
+  const matchedInstallDefaults = new Set<string>()
   for (const section of sections) {
     if (!section.name.startsWith('Profile')) continue
-    const rawPath = section.values.Path
-    if (rawPath === undefined || rawPath.length === 0) continue
     const isDefault = section.values.Default === '1'
-    const path = resolve(root, rawPath)
-    if (!insideRoot(root, path)) {
-      if (isDefault) rejectedDefault = true
+    const target = defaultTarget(root, rootReal, section.values.Path)
+    if (!target.ok) {
+      if (isDefault) profileDefaultProblem ??= target.problem
       continue
     }
-    // Resolving the directory rejects a profile linked outside the Firefox root.
-    const realPath = realDirectory(path)
-    if (realPath === null || !insideRoot(rootReal, realPath)) {
-      if (isDefault) rejectedDefault = true
-      continue
-    }
+    const installDefault = installDefaults.has(target.path)
+    if (installDefault) matchedInstallDefaults.add(target.path)
     let prefsMtime = 0
     try {
-      prefsMtime = statSync(join(realPath, 'prefs.js')).mtimeMs
+      prefsMtime = statSync(join(target.path, 'prefs.js')).mtimeMs
     } catch {
       // A profile without prefs.js is still a valid write target.
     }
     const candidate: Profile = {
-      name: section.values.Name ?? basename(realPath),
-      path: realPath,
+      name: section.values.Name ?? basename(target.path),
+      path: target.path,
       default: isDefault,
-      installDefault: installDefaults.has(realPath),
+      installDefault,
       prefsMtime,
     }
     if (profile === undefined || compareProfiles(candidate, profile) < 0) profile = candidate
   }
-  return { profile, rejectedDefault }
+
+  // Every declared installation default must match a listed profile. A broken
+  // legacy default matters only when there is no installation default.
+  if (matchedInstallDefaults.size !== installDefaults.size) return UNAVAILABLE_DEFAULT
+  if (installDefaults.size === 0 && profileDefaultProblem !== null) {
+    return { profile: undefined, problem: profileDefaultProblem }
+  }
+  return { profile, problem: null }
 }
 
 type TextRead =
@@ -415,7 +442,7 @@ function snapshotOf(
   profile: Profile | undefined,
   supported: boolean,
   local: boolean,
-  rejectedDefault: boolean,
+  problem: DefaultProfileProblem | null,
 ): FirefoxPrefSnapshot {
   const base: FirefoxPrefSnapshot = {
     available: profile !== undefined,
@@ -429,12 +456,12 @@ function snapshotOf(
   }
   if (!supported) return { ...base, available: false, reason: 'not-windows' }
   if (!local) return { ...base, reason: 'remote' }
-  if (rejectedDefault) {
+  if (problem !== null) {
     return {
       ...base,
       available: false,
       profile: null,
-      reason: 'default-profile-outside-root',
+      reason: problem,
     }
   }
   if (profile === undefined) return { ...base, available: false, reason: 'no-profile' }
@@ -466,26 +493,26 @@ export function createFirefoxPrefManager(options: FirefoxPrefOptions = {}): Fire
   return {
     status(statusOptions = {}) {
       const local = statusOptions.local ?? true
-      const { profile, rejectedDefault } = lookup(local)
-      return snapshotOf(profile, supported, local, rejectedDefault)
+      const { profile, problem } = lookup(local)
+      return snapshotOf(profile, supported, local, problem)
     },
     apply(action, statusOptions = {}) {
       const local = statusOptions.local ?? true
-      const { profile, rejectedDefault } = lookup(local)
-      if (profile === undefined || rejectedDefault) {
+      const { profile, problem } = lookup(local)
+      if (profile === undefined || problem !== null) {
         return {
-          snapshot: snapshotOf(profile, supported, local, rejectedDefault),
+          snapshot: snapshotOf(profile, supported, local, problem),
           profilePath: null,
           profileName: null,
-          defaultProfile: rejectedDefault,
+          defaultProfile: problem !== null,
         }
       }
       const error = writeBlock(join(profile.path, 'user.js'), action !== 'set')
       return {
-        snapshot: snapshotOf(profile, supported, local, rejectedDefault),
+        snapshot: snapshotOf(profile, supported, local, problem),
         profilePath: error === null ? profile.path : null,
         profileName: profile.name,
-        defaultProfile: profile.default,
+        defaultProfile: profile.default || profile.installDefault,
         ...(error === null ? {} : { error }),
       }
     },

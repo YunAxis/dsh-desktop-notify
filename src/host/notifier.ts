@@ -61,6 +61,8 @@ export interface NotifierDeps {
   /** Absolute PNG path used as the native notification logo. */
   readonly iconPath?: string | null
   readonly makeDeliveryId?: () => DeliveryId
+  /** Called when a browser delivery frame is actually written, for ack issuance tracking. */
+  readonly onBrowserDelivered?: (deliveryId: DeliveryId) => void
 }
 
 /** Per-call lane overrides. The external API uses both fields. */
@@ -286,7 +288,17 @@ function sendBrowser(
     deepLink,
   }
   deps.log.debug({ lane: 'browser', pageId, kind: intent.kind }, 'lane.decided')
-  const sendResult = deps.hub.sendDelivery(pageId, delivery)
+  // Issuance follows the actual response write, not merely acceptance into a
+  // backpressure queue: a frame dropped before a drain was never delivered and
+  // must not make its delivery id eligible for acks.
+  const onWritten = (): void => {
+    try {
+      deps.onBrowserDelivered?.(prepared.deliveryId)
+    } catch {
+      // Ack issuance tracking is diagnostic and must not undo a sent delivery.
+    }
+  }
+  const sendResult = deps.hub.sendDelivery(pageId, delivery, onWritten)
   if (sendResult !== 'sent') {
     const reason =
       sendResult === 'missing'

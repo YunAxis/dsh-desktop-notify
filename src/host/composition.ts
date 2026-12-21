@@ -34,6 +34,7 @@ import { currentRuntime, runtimeFromProfile } from './desktop.ts'
 import type { HostContext, LoggerLike } from './dsh.ts'
 import { buildDeepLink, type DeepLink } from './entry-url.ts'
 import { createFirefoxPrefManager } from './firefox-pref.ts'
+import { IssuedDeliveries } from './issued-deliveries.ts'
 import { createLauncher } from './launcher.ts'
 import { ClickLedger, type ClickRecord, targetKindOfDetail } from './ledger.ts'
 import { createSafeLogger } from './logger.ts'
@@ -255,6 +256,7 @@ export async function compose(ctx: HostContext, config: PluginConfig): Promise<C
     return nativeReadiness.snapshot().state
   }
   let disposed = false
+  const issuedDeliveries = new IssuedDeliveries()
   const notifier = createNotifier({
     isDisposed: () => disposed,
     registry,
@@ -269,6 +271,9 @@ export async function compose(ctx: HostContext, config: PluginConfig): Promise<C
     runtime,
     origin: () => ctx.webServer.getOrigin(),
     iconPath: notificationIconPath(root),
+    onBrowserDelivered: (deliveryId) => {
+      issuedDeliveries.add(deliveryId)
+    },
   })
   const api = createNotifyApi({ config, notifier, now })
   const chatGptRelogin = createChatGptRelogin({
@@ -392,6 +397,7 @@ export async function compose(ctx: HostContext, config: PluginConfig): Promise<C
       limiter: ackLimiter,
       now,
       logger,
+      isIssuedDelivery: (deliveryId) => issuedDeliveries.has(deliveryId),
       onAck: (ack) => {
         recordClick({
           clickId: ack.clickId,

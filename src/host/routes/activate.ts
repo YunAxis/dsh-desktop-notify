@@ -41,19 +41,37 @@ export function createActivateHandler(deps: ActivateRouteDeps): WebRouteLike['ha
       sendProblem(res, 'token-invalid', '缺少通知令牌。', '/dnotify/activate')
       return
     }
-    // Invalid tokens share the same admission budget and are verified at most once.
-    const decision = deps.limiter.take(remoteKey(req), deps.now())
-    if (!decision.allowed) {
-      rejectRateLimited(res, decision, '/dnotify/activate')
+    // Verify without consuming first. Malformed, expired or foreign tokens
+    // share the address bucket; a well-formed token is governed by its own
+    // per-jti budget. That budget is checked before the first persistent write
+    // so a rate-limited attempt leaves no consumed or released journal entry.
+    const verified = deps.token.verify(raw)
+    if (!verified.ok) {
+      const decision = deps.limiter.take(remoteKey(req), deps.now())
+      if (!decision.allowed) {
+        rejectRateLimited(res, decision, '/dnotify/activate')
+        return
+      }
+      rejectToken(res, verified, '/dnotify/activate')
       return
     }
-    // Single-use: reserve the token before the forwarder can cause a launch or
-    // a delivery, and return the reservation when nothing was reached.
+    // A no-effect attempt returns the reservation, so the same capability can
+    // be presented again. Cap that retry loop per token without sharing the
+    // address bucket that failed attempts use.
+    const tokenBudget = deps.limiter.take(`token:${verified.claims.jti}`, deps.now())
+    if (!tokenBudget.allowed) {
+      rejectRateLimited(res, tokenBudget, '/dnotify/activate')
+      return
+    }
+    // Verification and reservation happen atomically here; a lost race or a
+    // full journal is rejected without writing anything back.
     const claimed = deps.token.consume(raw)
     if (!claimed.ok) {
       rejectToken(res, claimed, '/dnotify/activate')
       return
     }
+    // Single-use: reserve the token before the forwarder can cause a launch or
+    // a delivery, and return the reservation when nothing was reached.
     const release = (): void => {
       deps.token.release(claimed.claims.jti)
     }
@@ -62,8 +80,8 @@ export function createActivateHandler(deps: ActivateRouteDeps): WebRouteLike['ha
     try {
       outcome = await deps.activator.activate(claimed.target, 'protocol')
     } catch {
-      // Nothing was reached, so the token must not stay spent.
-      release()
+      // The activator did not report whether anything was reached. Treat the
+      // token as spent: replaying it could open the target a second time.
       sendProblem(res, 'internal', '打开目标失败，详情见宿主日志。', '/dnotify/activate')
       return
     }
@@ -111,7 +129,7 @@ export function createActivateHandler(deps: ActivateRouteDeps): WebRouteLike['ha
             res,
             'server-busy',
             outcome.effective
-              ? '桌面窗口已唤起，但页面投递未完成；本次点击不会重复执行，请直接在 DSH 中打开目标。'
+              ? '桌面窗口的唤起结果未确认，页面投递也未完成；本次点击不会重复执行，请直接在 DSH 中打开目标。'
               : '页面连接刚刚断开，请再点一次通知。',
             '/dnotify/activate',
           )

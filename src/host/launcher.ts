@@ -18,12 +18,31 @@ export type LaunchResult =
   | { readonly ok: true }
   | {
       readonly ok: false
-      readonly reason: 'invalid-url' | 'unsupported-platform' | 'spawn-failed' | 'timeout' | 'exit'
+      readonly reason:
+        | 'invalid-url'
+        | 'unsupported-platform'
+        | 'spawn-failed'
+        | 'launch-error'
+        | 'timeout'
+        | 'exit'
     }
 
 /** The launcher port. */
 export interface Launcher {
   open(url: string): Promise<LaunchResult>
+}
+
+/**
+ * Whether a failed launch may still have opened something.
+ *
+ * `invalid-url`, `unsupported-platform` and `spawn-failed` all happen before a
+ * target is handed to the OS. Once the child has emitted `spawn`, an error,
+ * timeout or non-zero exit may already have opened the target, so it must be
+ * treated as effective.
+ */
+export function launchMayHaveEffect(result: LaunchResult): boolean {
+  if (result.ok) return true
+  return result.reason === 'launch-error' || result.reason === 'timeout' || result.reason === 'exit'
 }
 
 /** Spawn shape used by tests. */
@@ -101,18 +120,29 @@ export function createLauncher(options: LauncherOptions = {}): Launcher {
       }
       return new Promise<LaunchResult>((resolve) => {
         let settled = false
+        let spawned = false
         const finish = (result: LaunchResult): void => {
           if (settled) return
           settled = true
           clearTimeout(timer)
           resolve(result)
         }
+        child.once('spawn', () => {
+          spawned = true
+        })
         const timer = setTimeout(() => {
-          child.kill()
+          // Settle the uncertain outcome before cleanup: a kill error or a
+          // late child error must not reclassify a started launcher as a
+          // pre-spawn failure that would let the same token run again.
           finish({ ok: false, reason: 'timeout' })
+          try {
+            child.kill()
+          } catch {
+            // The outcome is already settled as uncertain.
+          }
         }, timeoutMs)
         child.once('error', () => {
-          finish({ ok: false, reason: 'spawn-failed' })
+          finish({ ok: false, reason: spawned ? 'launch-error' : 'spawn-failed' })
         })
         child.once('exit', (code) => {
           finish(code === 0 ? { ok: true } : { ok: false, reason: 'exit' })

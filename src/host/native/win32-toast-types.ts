@@ -43,12 +43,21 @@ export interface Win32ProcessRunner {
   run(request: ProcessRequest, signal: AbortSignal): Promise<ProcessOutcome>
 }
 
-/** Construction seam; production passes neither field. */
+/** File operations for the loopback port record, injectable for controlled tests. */
+export interface Win32PortIo {
+  mkdir(path: string): Promise<void>
+  writeFile(path: string, text: string): Promise<void>
+  unlink(path: string): Promise<void>
+}
+
+/** Construction seams; production normally relies on the defaults. */
 export interface Win32ToastOptions {
   /** Defaults to `process.platform`. */
   readonly platform?: NodeJS.Platform
   /** Defaults to a `spawn`-based runner with a hard timeout. */
   readonly processes?: Win32ProcessRunner
+  /** Defaults to the shipped click forwarder; tests inject a fixture path. */
+  readonly clickScriptPath?: string
   /** Defaults to `Date.now`; only the registration retry window reads it. */
   readonly now?: () => number
   /**
@@ -57,6 +66,8 @@ export interface Win32ToastOptions {
    * real profile.
    */
   readonly portFile?: string
+  /** Defaults to node:fs/promises; tests inject controlled I/O. */
+  readonly portIo?: Win32PortIo
   /**
    * Origin the host issued the activation URL for. When supplied, the toast
    * backend accepts that origin (HTTP or HTTPS, loopback or LAN); when omitted
