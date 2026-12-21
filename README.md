@@ -96,7 +96,9 @@ DSH Web 必须挂在根路径；带前缀的反向代理不支持。反向代理
 
 ### Firefox 问题
 
-Windows Firefox 的「设置并重启」在宿主默认 Firefox 配置的 `user.js` 中写入 `alerts.useSystemBackend.windows.notificationserver.enabled=false`。自动重启只关闭经验证的 Firefox 窗口，并等 Firefox 进程全部退出；不会关闭 Chrome、Edge 等浏览器，不强杀进程。无法验证进程或同时运行不同路径的 Firefox 时，改由用户手动重启。自动重启最多额外打开一个不带凭据的 DSH 入口，其他 Firefox 标签页由浏览器自己的[会话恢复](https://firefox-source-docs.mozilla.org/browser/components/sessionstore/docs/index.html)处理。插件不修改会话恢复设置。「撤回并重启」把托管偏好写回 `true`。默认配置优先读取现代主索引 `profiles.ini` 的 `[Install<HASH>] Default=...` 安装记录；只有主索引没有安装记录时，才读取 `installs.ini` 的 `[<HASH>] Default=...` 恢复旧版改写后丢失的记录。主索引有效时忽略备份中过时、越界或不可读的内容；实际选中的安装记录指向缺失、不可解析或未列入 `profiles.ini` 的目录时拒绝写入并显示原因。没有安装记录时依次选择 `profiles.ini` 中 `ProfileN Default=1` 的默认配置和最近使用的配置；默认目标位于 Firefox 目录外时同样拒绝，不会改写其它 profile。
+Windows Firefox 的「设置并重启」在宿主默认 Firefox 配置的 `user.js` 中写入 `alerts.useSystemBackend.windows.notificationserver.enabled=false`。自动重启只关闭经验证的 Firefox 窗口，并等 Firefox 进程全部退出；不会关闭 Chrome、Edge 等浏览器，不强杀进程。无法验证进程或同时运行不同路径的 Firefox 时，改由用户手动重启。自动重启最多额外打开一个不带凭据的 DSH 入口，其他 Firefox 标签页由浏览器自己的[会话恢复](https://firefox-source-docs.mozilla.org/browser/components/sessionstore/docs/index.html)处理。插件不修改会话恢复设置。「撤回并重启」把托管偏好写回 `true`。
+
+`profiles.ini` 是主索引。只有主索引同时缺少 `[General] Version` 和安装节时，才尝试从 `installs.ini` 恢复旧版改写后丢失的安装记录；备份存在却无法读取时拒绝自动写入。安装节显式写入 `Default=` 表示没有选定默认配置，插件不猜选或修改其他配置。已声明的默认目录缺失、不可解析、越界或未列入主索引时，也拒绝写入。没有安装默认声明时，才按 `ProfileN Default=1` 和最近使用时间选择配置；标记了默认但未填写路径时不回退。
 
 兼容项只在 Windows Firefox 显示。远程浏览器需在接收端的实际 Firefox 配置中手动设置；即使同时有本地页面，插件也不会替远程浏览器修改宿主文件或重启宿主 Firefox。根据已验证的 Firefox 行为，`false` 用于修复点击后的会话跳转，不能保证窗口获得 Windows 前台焦点。无法确认 Firefox 兼容性的页面仍可显示通知，但有其他合格接收端时不优先选择它。
 
