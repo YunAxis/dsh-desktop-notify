@@ -174,6 +174,18 @@ afterEach(() => {
 })
 
 describe('notification permission prompt', () => {
+  it('does not recheck permission or show a prompt when only the sound changes', () => {
+    const test = page({ permission: 'granted' })
+    const browserPreferences = createBrowserPreferences(
+      test.window as unknown as Parameters<typeof createBrowserPreferences>[0],
+    )
+    test.install({ browserPreferences })
+    test.notification.permission = 'default'
+    browserPreferences.set('sound', 'drop')
+    expect(test.modals()).toHaveLength(0)
+    browserPreferences.dispose()
+  })
+
   it('does not prompt when the current browser lane is off', () => {
     const test = page()
     const browserPreferences = createBrowserPreferences(

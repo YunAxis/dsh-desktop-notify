@@ -23,8 +23,8 @@ function fakeReact(): ReactLike {
 }
 
 const browserPreferences: BrowserPreferencesStore = {
-  get: () => ({ browserEnabled: true, focusGateEnabled: true }),
-  getPageOnly: () => ({ browserEnabled: false, focusGateEnabled: false }),
+  get: () => ({ browserEnabled: true, focusGateEnabled: true, sound: 'system' }),
+  getPageOnly: () => ({ browserEnabled: false, focusGateEnabled: false, sound: false }),
   set: () => 'saved',
   resetFocusGate: () => 'saved',
   subscribe: () => () => undefined,

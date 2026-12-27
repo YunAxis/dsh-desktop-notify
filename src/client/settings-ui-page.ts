@@ -9,7 +9,7 @@
  * permission watcher, and Firefox compatibility state into the view.
  */
 
-import type { BrowserPreferences, BrowserPreferencesStore } from './browser-preferences.ts'
+import type { BrowserPreferencesStore } from './browser-preferences.ts'
 import { type ClientContext, type ConfigFormLike, type LocaleLike, serviceOf } from './dsh-ctx.ts'
 import { isFirefoxOnWindows } from './firefox-pref.ts'
 import type { PagePipelineSource } from './page-pipeline.ts'
@@ -86,9 +86,7 @@ function useBrowserPreferences(React: ReactLike, store: BrowserPreferencesStore,
   }, [store, visible])
   return {
     ...local,
-    set(field: keyof BrowserPreferences, next: boolean): void {
-      store.set(field, next)
-    },
+    set: store.set,
     resetFocusGate(): void {
       store.resetFocusGate()
     },

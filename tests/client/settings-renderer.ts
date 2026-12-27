@@ -215,15 +215,23 @@ export function rowLabels(tree: unknown): string[] {
 }
 
 export function browserPreferencesFixture() {
-  let value: BrowserPreferences = { browserEnabled: true, focusGateEnabled: undefined }
-  let pageOnly: PageOnlyPreferences = { browserEnabled: false, focusGateEnabled: false }
+  let value: BrowserPreferences = {
+    browserEnabled: true,
+    focusGateEnabled: undefined,
+    sound: 'system',
+  }
+  let pageOnly: PageOnlyPreferences = {
+    browserEnabled: false,
+    focusGateEnabled: false,
+    sound: false,
+  }
   let result: ReturnType<BrowserPreferencesStore['set']> = 'saved'
   const listeners = new Set<(next: BrowserPreferences) => void>()
   const update = (
-    next: BrowserPreferences,
-    unsaved: PageOnlyPreferences = { browserEnabled: false, focusGateEnabled: false },
+    next: Partial<BrowserPreferences>,
+    unsaved: PageOnlyPreferences = { browserEnabled: false, focusGateEnabled: false, sound: false },
   ): void => {
-    value = next
+    value = { ...value, ...next }
     pageOnly = unsaved
     for (const listener of listeners) listener(value)
   }

@@ -159,7 +159,13 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
     desktopPermissionRequested = true
     void requestNotificationPermission().then(presence.refresh, presence.refresh)
   }
-  const stopPreferenceReporting = browserPreferences.subscribe(presence.refresh)
+  let previous = browserPreferences.get()
+  const stopPreferenceReporting = browserPreferences.subscribe((next) => {
+    const enabledChanged = next.browserEnabled !== previous.browserEnabled
+    const gateChanged = next.focusGateEnabled !== previous.focusGateEnabled
+    previous = next
+    if (enabledChanged || gateChanged) presence.refresh()
+  })
 
   const retirePageLane = (reason: PageNotificationFailure): void => {
     // A surface that cannot construct a notification would swallow every

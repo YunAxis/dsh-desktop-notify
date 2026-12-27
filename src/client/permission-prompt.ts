@@ -296,7 +296,12 @@ function startPrompt(
   win.addEventListener('pageshow', onForeground)
   doc.addEventListener('visibilitychange', onForeground)
   const stopWatch = watchPermission(reconcile)
-  const stopPreferences = browserPreferences?.subscribe(() => reconcile(readPermissionState()))
+  let enabled = browserPreferences?.get().browserEnabled
+  const stopPreferences = browserPreferences?.subscribe((next) => {
+    if (enabled === next.browserEnabled) return
+    enabled = next.browserEnabled
+    reconcile(readPermissionState())
+  })
   return () => {
     disposed = true
     stopWatch()

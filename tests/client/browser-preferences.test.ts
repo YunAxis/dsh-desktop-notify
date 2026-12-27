@@ -6,6 +6,7 @@ import { createBrowserPreferences } from '../../src/client/browser-preferences.t
 
 const BROWSER_KEY = 'dsh-desktop-notify:browser-notifications:v1'
 const FOCUS_KEY = 'dsh-desktop-notify:focus-gate:v1'
+const SOUND_KEY = 'dsh-desktop-notify:sound:v1'
 type PreferenceWindow = Parameters<typeof createBrowserPreferences>[0]
 
 function makeTab(values = new Map<string, string>()) {
@@ -26,6 +27,48 @@ function makeTab(values = new Map<string, string>()) {
 }
 
 describe('browser notification choices', () => {
+  it('persists only known local sounds and shares them without rewriting the switches', () => {
+    const values = new Map([[SOUND_KEY, 'https://example.invalid/track']])
+    const first = createBrowserPreferences(makeTab(values).window)
+    const tab = makeTab(values)
+    const other = createBrowserPreferences(tab.window)
+    const changed = vi.fn()
+    other.subscribe(changed)
+    expect(first.get().sound).toBe('system')
+    expect(first.set('sound', 'bell')).toBe('saved')
+    expect([...values]).toEqual([[SOUND_KEY, 'bell']])
+    tab.notify(SOUND_KEY, {})
+    expect(other.get().sound).toBe('system')
+    tab.notify(SOUND_KEY)
+    tab.notify(SOUND_KEY)
+    expect(changed).toHaveBeenCalledOnce()
+    expect(other.get().sound).toBe('bell')
+    first.set('sound', 'silent')
+    tab.window.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: true }))
+    expect(other.get().sound).toBe('silent')
+    const next = createBrowserPreferences(makeTab(values).window)
+    expect(next.get().sound).toBe('silent')
+    values.clear()
+    tab.notify(null)
+    expect(other.get().sound).toBe('system')
+    for (const prefs of [first, other, next]) prefs.dispose()
+  })
+
+  it('keeps a failed sound choice on this page until retry or explicit storage change', () => {
+    const tab = makeTab()
+    const prefs = createBrowserPreferences(tab.window)
+    vi.spyOn(tab.window.localStorage, 'setItem').mockImplementationOnce(() => {
+      throw new Error('quota')
+    })
+    expect(prefs.set('sound', 'drop')).toBe('page-only')
+    tab.window.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: true }))
+    expect(prefs.get().sound).toBe('drop')
+    expect(prefs.getPageOnly().sound).toBe(true)
+    expect(prefs.set('sound', 'drop')).toBe('saved')
+    expect(prefs.getPageOnly().sound).toBe(false)
+    prefs.dispose()
+  })
+
   it('saves independent switches, updates this tab immediately, and shares only same-site profile storage', () => {
     const values = new Map<string, string>()
     const first = createBrowserPreferences(makeTab(values).window)
@@ -34,18 +77,35 @@ describe('browser notification choices', () => {
     const independent = createBrowserPreferences(makeTab().window)
     const listener = vi.fn()
     const off = first.subscribe(listener)
-    expect(first.get()).toEqual({ browserEnabled: true, focusGateEnabled: undefined })
+    expect(first.get()).toEqual({
+      browserEnabled: true,
+      focusGateEnabled: undefined,
+      sound: 'system',
+    })
     expect(first.set('browserEnabled', false)).toBe('saved')
     expect(listener).toHaveBeenCalledExactlyOnceWith({
       browserEnabled: false,
       focusGateEnabled: undefined,
+      sound: 'system',
     })
     expect(sibling.set('focusGateEnabled', false)).toBe('saved')
     siblingTab.notify(BROWSER_KEY, {})
-    expect(sibling.get()).toEqual({ browserEnabled: true, focusGateEnabled: false })
+    expect(sibling.get()).toEqual({
+      browserEnabled: true,
+      focusGateEnabled: false,
+      sound: 'system',
+    })
     siblingTab.notify(BROWSER_KEY)
-    expect(sibling.get()).toEqual({ browserEnabled: false, focusGateEnabled: false })
-    expect(independent.get()).toEqual({ browserEnabled: true, focusGateEnabled: undefined })
+    expect(sibling.get()).toEqual({
+      browserEnabled: false,
+      focusGateEnabled: false,
+      sound: 'system',
+    })
+    expect(independent.get()).toEqual({
+      browserEnabled: true,
+      focusGateEnabled: undefined,
+      sound: 'system',
+    })
     const reloaded = createBrowserPreferences(makeTab(values).window)
     expect(reloaded.get()).toEqual(sibling.get())
     off()
@@ -62,10 +122,14 @@ describe('browser notification choices', () => {
     const first = createBrowserPreferences(makeTab(values).window)
     const otherTab = makeTab(values)
     const second = createBrowserPreferences(otherTab.window)
-    expect(first.get()).toEqual({ browserEnabled: false, focusGateEnabled: true })
+    expect(first.get()).toEqual({ browserEnabled: false, focusGateEnabled: true, sound: 'system' })
     expect(first.resetFocusGate()).toBe('saved')
     expect(values.has(FOCUS_KEY)).toBe(false)
-    expect(first.get()).toEqual({ browserEnabled: false, focusGateEnabled: undefined })
+    expect(first.get()).toEqual({
+      browserEnabled: false,
+      focusGateEnabled: undefined,
+      sound: 'system',
+    })
     otherTab.notify(FOCUS_KEY)
     expect(second.get()).toEqual(first.get())
     first.dispose()
@@ -104,6 +168,7 @@ describe('browser notification choices', () => {
     expect(listener).toHaveBeenCalledExactlyOnceWith({
       browserEnabled: true,
       focusGateEnabled: undefined,
+      sound: 'system',
     })
     prefs.dispose()
     values.set(BROWSER_KEY, 'false')
@@ -123,7 +188,7 @@ describe('browser notification choices', () => {
     values.set(BROWSER_KEY, 'false')
     values.set(FOCUS_KEY, 'true')
     tab.window.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: true }))
-    expect(prefs.get()).toEqual({ browserEnabled: false, focusGateEnabled: false })
+    expect(prefs.get()).toEqual({ browserEnabled: false, focusGateEnabled: false, sound: 'system' })
     expect(prefs.getPageOnly().focusGateEnabled).toBe(true)
     tab.notify(FOCUS_KEY)
     expect(prefs.get().focusGateEnabled).toBe(true)
@@ -140,8 +205,16 @@ describe('browser notification choices', () => {
     }) as unknown as PreferenceWindow
     const prefs = createBrowserPreferences(disabled)
     expect(prefs.set('browserEnabled', false)).toBe('page-only')
-    expect(prefs.get()).toEqual({ browserEnabled: false, focusGateEnabled: undefined })
-    expect(prefs.getPageOnly()).toEqual({ browserEnabled: true, focusGateEnabled: false })
+    expect(prefs.get()).toEqual({
+      browserEnabled: false,
+      focusGateEnabled: undefined,
+      sound: 'system',
+    })
+    expect(prefs.getPageOnly()).toEqual({
+      browserEnabled: true,
+      focusGateEnabled: false,
+      sound: false,
+    })
     const reset = createBrowserPreferences(disabled)
     expect(reset.get().browserEnabled).toBe(true)
     prefs.dispose()

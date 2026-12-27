@@ -15,7 +15,12 @@ import {
   type NotificationKind,
   type SilenceMode,
 } from '../shared/kinds.ts'
-import type { BrowserPreferences, PageOnlyPreferences } from './browser-preferences.ts'
+import type {
+  BrowserPreferences,
+  BrowserPreferencesStore,
+  BrowserSwitch,
+  PageOnlyPreferences,
+} from './browser-preferences.ts'
 import type { LocalizedText } from './dsh-ctx.ts'
 import type { PagePipelineSnapshot } from './page-pipeline.ts'
 import type { PermissionState } from './permission-state.ts'
@@ -56,7 +61,7 @@ export interface SettingsRenderInput {
   readonly firefoxBusy: boolean
   readonly firefoxStatus: { readonly label: string; readonly tone: 'ok' | 'warn' | 'error' }
   readonly onRequestPermission: () => void
-  readonly onBrowserPreference: (field: keyof BrowserPreferences, next: boolean) => void
+  readonly onBrowserPreference: BrowserPreferencesStore['set']
   readonly onResetFocusGate: () => void
   readonly onSwitch: (field: string, next: boolean) => void
   readonly onKind: (kind: NotificationKind, patch: Partial<Omit<KindSetting, 'kind'>>) => void
@@ -226,10 +231,7 @@ function renderRestoreDefault(input: SettingsRenderInput): unknown {
   )
 }
 
-function renderBrowserPreference(
-  input: SettingsRenderInput,
-  field: keyof BrowserPreferences,
-): unknown {
+function renderBrowserPreference(input: SettingsRenderInput, field: BrowserSwitch): unknown {
   const { react, resolveText } = input
   const unsaved = input.pageOnly[field]
   const focusGate = field === 'focusGateEnabled'

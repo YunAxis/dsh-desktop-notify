@@ -82,6 +82,11 @@ function page(protocol: 'dsh-app:' | 'https:', command = false, nativeOnly = fal
     endpoints,
     notifications: notification,
     reports,
+    setSound(value: string) {
+      const key = 'dsh-desktop-notify:sound:v1'
+      prefs.set(key, value)
+      window.dispatchEvent(Object.assign(new Event('storage'), { key, storageArea: storage }))
+    },
     enableHostBrowser() {
       hostBrowserDisabled = false
       window.dispatchEvent(new Event('focus'))
@@ -103,6 +108,23 @@ function page(protocol: 'dsh-app:' | 'https:', command = false, nativeOnly = fal
 }
 
 describe('the page client notification permission', () => {
+  it('does not send audio choices to the host or refresh presence for sound alone', async () => {
+    const test = page('https:')
+    try {
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      const count = test.reports.length
+      test.setSound('drop')
+      test.setSound('silent')
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      expect(test.reports).toHaveLength(count)
+      test.setBrowser(true)
+      expect(test.reports.at(-1)).not.toHaveProperty('sound')
+      expect(test.notifications.requestPermission).not.toHaveBeenCalled()
+    } finally {
+      test.dispose()
+    }
+  })
+
   it.each(['dsh-app:', 'https:'] as const)(
     'handles a native navigation only in the desktop renderer (%s)',
     async (protocol) => {
