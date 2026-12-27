@@ -180,8 +180,8 @@ export function locationPrefix(workspace: string | null, sessionTitle: string | 
 export function buildChatGptReloginNotice(): NotificationIntent {
   return {
     kind: CHATGPT_RELOGIN_KIND,
-    title: '🔑 DSH ChatGPT 需要重新登录',
-    body: '请在插件页重新登录 ChatGPT 账号。',
+    title: '🔑 DSH ChatGPT账户 需要重新登录',
+    body: '点击跳转dsh-chatgpt-sub重新绑定 ChatGPT 订阅',
     target: { kind: 'page', page: CHATGPT_SUB_PAGE },
   }
 }
