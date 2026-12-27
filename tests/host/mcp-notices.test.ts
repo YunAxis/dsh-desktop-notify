@@ -2,6 +2,7 @@
 // Copyright (C) 2026 苏拾柒 and 沐云Mvyvn
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import * as notification from '../../src/domain/notification.ts'
 import type { HostContext, LoggerLike } from '../../src/host/dsh.ts'
 import { startMcpNotices } from '../../src/host/mcp-notices.ts'
 import type { Notifier } from '../../src/host/notifier.ts'
@@ -148,6 +149,42 @@ describe('MCP connection failures', () => {
     test.dispose()
   })
 
+  it('reads once per promise burst and never rebuilds ongoing failure notices', async () => {
+    const rows = Array.from({ length: 128 }, (_, i) => server(`s${i}`, 'failed'))
+    const test = setup(rows)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(test.notify).toHaveBeenCalledTimes(rows.length)
+    test.notify.mockClear()
+    test.list.mockClear()
+    const build = vi.spyOn(notification, 'buildMcpFailureNotice')
+    try {
+      for (let i = 0; i < 32; i++) {
+        test.update(rows)
+        await Promise.resolve()
+      }
+      await vi.advanceTimersByTimeAsync(0)
+      expect({ reads: test.list.mock.calls.length, builds: build.mock.calls.length }).toEqual({
+        reads: 1,
+        builds: 0,
+      })
+      expect(test.notify).not.toHaveBeenCalled()
+    } finally {
+      build.mockRestore()
+      test.dispose()
+    }
+  })
+
+  it('ignores transient failures resolved by another promise in the same burst', async () => {
+    const test = setup([])
+    await vi.advanceTimersByTimeAsync(0)
+    test.update([failure])
+    await Promise.resolve()
+    test.update([server('docs', 'connected'), server('wiki', 'waiting-credentials')])
+    await vi.advanceTimersByTimeAsync(0)
+    expect(test.notify.mock.calls.map(([notice]) => notice.body)).toEqual(['wiki：缺少凭据'])
+    test.dispose()
+  })
+
   it('coalesces a burst before reading the current snapshot and ignores a recovered failure', async () => {
     const test = setup([])
     await vi.advanceTimersByTimeAsync(0)
@@ -206,6 +243,7 @@ describe('MCP connection failures', () => {
     expect(test.list).not.toHaveBeenCalled()
     test.toggle(true)
     test.toggle(false)
+    expect(vi.getTimerCount()).toBe(0)
     await vi.advanceTimersByTimeAsync(0)
     expect(test.notify).not.toHaveBeenCalled()
     test.toggle(true)
@@ -213,6 +251,7 @@ describe('MCP connection failures', () => {
     expect(test.notify).toHaveBeenCalledOnce()
     test.update([server('other', 'failed')])
     test.dispose()
+    expect(vi.getTimerCount()).toBe(0)
     await vi.advanceTimersByTimeAsync(0)
     expect(test.notify).toHaveBeenCalledOnce()
   })

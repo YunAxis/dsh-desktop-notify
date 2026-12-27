@@ -199,7 +199,7 @@ interface ConnectionStatus {
 }
 
 // Missing authorization also describes a new connector or a deliberate sign-out.
-function mcpFailureLabel({ state, reason }: ConnectionStatus): string | null {
+export function mcpFailureLabel({ state, reason }: ConnectionStatus): string | null {
   if (state === 'waiting-credentials') return '缺少凭据'
   if (state === 'waiting-authorization') {
     switch (reason) {
