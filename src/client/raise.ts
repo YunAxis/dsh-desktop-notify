@@ -11,6 +11,7 @@
  */
 
 import { CLIENT_HEADER, CLIENT_HEADER_VALUE, type Runtime } from '../shared/contract.ts'
+import { SAME_ORIGIN } from './request-policy.ts'
 import { detectRuntime } from './runtime.ts'
 
 /** Injectable surface for tests. */
@@ -42,8 +43,7 @@ export function raiseDesktopWindow(options: RaiseOptions = {}): void {
       send('/dnotify/raise', {
         method: 'POST',
         headers: { [CLIENT_HEADER]: CLIENT_HEADER_VALUE },
-        credentials: 'same-origin',
-        cache: 'no-store',
+        ...SAME_ORIGIN,
         signal: AbortSignal.timeout(RAISE_TIMEOUT_MS),
       }),
     )

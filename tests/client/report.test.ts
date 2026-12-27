@@ -2,7 +2,7 @@
 // Copyright (C) 2026 苏拾柒 and 沐云Mvyvn
 
 import { describe, expect, it, vi } from 'vitest'
-import { postPageReport } from '../../src/client/report.ts'
+import { postAck, postPageReport } from '../../src/client/report.ts'
 import { CLIENT_HEADER, CLIENT_HEADER_VALUE, type PageReport } from '../../src/shared/contract.ts'
 
 const report: PageReport = {
@@ -26,6 +26,41 @@ function response(body: unknown, status = 200): Response {
   })
 }
 
+describe('postAck', () => {
+  it.each(['browser-page', 'browser-sw'] as const)(
+    'keeps %s click reports local and contains failures',
+    async (entry) => {
+      const send = vi.fn<typeof fetch>().mockRejectedValue(new Error('redirect'))
+      vi.stubGlobal('fetch', send)
+      try {
+        const ack = {
+          clickId: 'c_0123456789abcdef',
+          deliveryId: 'd_0123456789abcdef',
+          result: 'focus-failed',
+          entry,
+        } as const
+        await postAck(ack)
+        expect(send).toHaveBeenCalledExactlyOnceWith(
+          '/dnotify/ack',
+          expect.objectContaining({
+            mode: 'same-origin',
+            redirect: 'error',
+            referrerPolicy: 'origin',
+            credentials: 'same-origin',
+            cache: 'no-store',
+            method: 'POST',
+            headers: expect.objectContaining({ [CLIENT_HEADER]: CLIENT_HEADER_VALUE }),
+            signal: expect.any(AbortSignal),
+            body: JSON.stringify(ack),
+          }),
+        )
+      } finally {
+        vi.unstubAllGlobals()
+      }
+    },
+  )
+})
+
 describe('postPageReport', () => {
   it('sends the client header and asks for a reconnect when the host does', async () => {
     const fetchImpl = vi.fn<typeof fetch>(async () =>
@@ -35,8 +70,21 @@ describe('postPageReport', () => {
     expect(result).toEqual({ status: 'accepted', reconnect: true })
     const init = fetchImpl.mock.calls[0]?.[1]
     expect(init?.method).toBe('POST')
+    expect(init).toMatchObject({
+      mode: 'same-origin',
+      redirect: 'error',
+      referrerPolicy: 'origin',
+    })
     expect(new Headers(init?.headers).get(CLIENT_HEADER)).toBe(CLIENT_HEADER_VALUE)
     expect(init?.keepalive).toBeFalsy()
+  })
+
+  it('never confirms desktop permissions from a redirected response', async () => {
+    const answer = response({ accepted: true })
+    Object.defineProperty(answer, 'redirected', { value: true })
+    expect(
+      await postPageReport({ ...report, runtime: 'desktop' }, { fetchImpl: async () => answer }),
+    ).toEqual(unconfirmed)
   })
 
   it('keeps only bounded diagnostics from an accepted report', async () => {
@@ -156,6 +204,7 @@ describe('postPageReport', () => {
     expect(await postPageReport(report, { fetchImpl, keepalive: true })).toEqual(unconfirmed)
     const init = fetchImpl.mock.calls[0]?.[1]
     expect(init?.keepalive).toBe(true)
+    expect(init?.redirect).toBe('error')
     expect(init?.signal).toBeUndefined()
     expect(json).not.toHaveBeenCalled()
   })

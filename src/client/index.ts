@@ -9,14 +9,7 @@
  * can use the plugin's dedicated service worker.
  */
 
-import {
-  type AckReport,
-  type AckResult,
-  CLIENT_HEADER,
-  CLIENT_HEADER_VALUE,
-  type Delivery,
-  type Runtime,
-} from '../shared/contract.ts'
+import type { AckResult, Delivery, Runtime } from '../shared/contract.ts'
 import { makePageId } from '../shared/ids.ts'
 import { createBrowserPreferences } from './browser-preferences.ts'
 import { confirmChatGptRelogin } from './chatgpt-relogin.ts'
@@ -43,31 +36,15 @@ import {
 import { createPresence, type Presence } from './presence.ts'
 import { raiseDesktopWindow } from './raise.ts'
 import { createReceiver } from './receiver.ts'
-import { postPageReport } from './report.ts'
+import { postAck, postPageReport } from './report.ts'
 import { detectRuntime } from './runtime.ts'
 import { createSessionTracker } from './session-tracker.ts'
 import { type ReactLike, registerSettingsUi } from './settings-ui.ts'
 import { reportStartup } from './startup.ts'
 import { createNotificationWorker, type NotificationWorker } from './sw-client.ts'
 
-const ACK_ENDPOINT = '/dnotify/ack'
 /** How long the desktop page lane steps aside after a failed show. */
 const PAGE_LANE_RETRY_MS = 60_000
-const ACK_TIMEOUT_MS = 1_500
-
-function postAck(report: AckReport): void {
-  void fetch(ACK_ENDPOINT, {
-    method: 'POST',
-    headers: {
-      'content-type': 'application/json',
-      [CLIENT_HEADER]: CLIENT_HEADER_VALUE,
-    },
-    credentials: 'same-origin',
-    cache: 'no-store',
-    body: JSON.stringify(report),
-    signal: AbortSignal.timeout(ACK_TIMEOUT_MS),
-  }).catch(() => undefined)
-}
 
 function resultOf(outcome: NavigateOutcome): AckResult {
   if (outcome.ok) return 'navigated'
@@ -214,7 +191,7 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
     },
     onActivate: (delivery, clickId) => {
       dispatch(delivery.target, (outcome) => {
-        postAck({
+        void postAck({
           clickId,
           deliveryId: delivery.deliveryId,
           entry: 'browser-page',
@@ -259,7 +236,7 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
           onlineTarget: window,
           onNavigate: ({ message, target }) => {
             dispatch(target, (outcome) => {
-              postAck({
+              void postAck({
                 clickId: message.clickId,
                 deliveryId: message.deliveryId,
                 entry: 'browser-sw',

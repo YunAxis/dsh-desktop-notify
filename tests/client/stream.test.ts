@@ -317,31 +317,34 @@ describe('createEventStream', () => {
     expect(onChatGptCheck.mock.calls[0]?.[1].aborted).toBe(true)
   })
 
-  it('cancels a successful response with the wrong MIME without opening the stream', async () => {
-    const cancelled = vi.fn()
-    const states = vi.fn()
-    const fetchImpl = vi.fn(
-      async () =>
-        new Response(new ReadableStream({ cancel: cancelled }), {
-          headers: { 'content-type': 'text/html' },
-        }),
-    )
-    const stream = createEventStream({
-      pageId: 'p_0123456789abcdef',
-      fetchImpl,
-      document: new FakeDocument() as unknown as Document,
-      window: new FakeWindow() as unknown as Window,
-      onDelivery: vi.fn(),
-      onState: states,
-    })
-    stream.start()
-    try {
-      await vi.waitFor(() => expect(cancelled).toHaveBeenCalledTimes(1))
-      expect(states).toHaveBeenCalledExactlyOnceWith('closed')
-    } finally {
-      stream.dispose()
-    }
-  })
+  it.each(['wrong MIME', 'redirect'])(
+    'cancels a response with %s before opening the stream',
+    async (reason) => {
+      const cancelled = vi.fn()
+      const states = vi.fn()
+      const fetchImpl = vi.fn(async () => {
+        const answer = new Response(new ReadableStream({ cancel: cancelled }), {
+          headers: reason === 'redirect' ? SSE_HEADERS : { 'content-type': 'text/html' },
+        })
+        return Object.defineProperty(answer, 'redirected', { value: reason === 'redirect' })
+      })
+      const stream = createEventStream({
+        pageId: 'p_0123456789abcdef',
+        fetchImpl,
+        document: new FakeDocument() as unknown as Document,
+        window: new FakeWindow() as unknown as Window,
+        onDelivery: vi.fn(),
+        onState: states,
+      })
+      stream.start()
+      try {
+        await vi.waitFor(() => expect(cancelled).toHaveBeenCalledTimes(1))
+        expect(states).toHaveBeenCalledExactlyOnceWith('closed')
+      } finally {
+        stream.dispose()
+      }
+    },
+  )
 
   it('takes a fresh report sequence once per connection attempt', async () => {
     vi.useFakeTimers()
@@ -499,6 +502,11 @@ describe('createEventStream', () => {
     expect(hello).toHaveBeenCalledTimes(1)
     expect(deliveries[0]).toEqual(validDelivery())
     expect(String(fetchImpl.mock.calls[0]?.[0])).toContain('pageId=p_0123456789abcdef')
+    expect(fetchImpl.mock.calls[0]?.[1]).toMatchObject({
+      mode: 'same-origin',
+      redirect: 'error',
+      referrerPolicy: 'origin',
+    })
 
     stream.dispose()
   })

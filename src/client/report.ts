@@ -2,7 +2,7 @@
 // Copyright (C) 2026 苏拾柒 and 沐云Mvyvn
 
 /**
- * The page's presence report transport.
+ * Presence reports and best-effort click acknowledgements from pages and workers.
  *
  * The host can ask the page to rebuild a missing stream and report what it
  * knows about this page's access and native fallback. Both use the existing
@@ -10,11 +10,30 @@
  */
 
 import {
+  type AckReport,
   CLIENT_HEADER,
   CLIENT_HEADER_VALUE,
   type PagePipelineDiagnostics,
   type PageReport,
 } from '../shared/contract.ts'
+import { SAME_ORIGIN } from './request-policy.ts'
+
+const ACK_TIMEOUT_MS = 1_500
+
+/** Both the page and the worker report the click without risking a second action on failure. */
+export async function postAck(report: AckReport): Promise<void> {
+  try {
+    await fetch('/dnotify/ack', {
+      ...SAME_ORIGIN,
+      method: 'POST',
+      headers: { 'content-type': 'application/json', [CLIENT_HEADER]: CLIENT_HEADER_VALUE },
+      body: JSON.stringify(report),
+      signal: AbortSignal.timeout(ACK_TIMEOUT_MS),
+    })
+  } catch {
+    // The click has already been handled; the acknowledgement is diagnostic only.
+  }
+}
 
 /** Where a page reports presence. */
 const REPORT_ENDPOINT = '/dnotify/pages/report'
@@ -93,8 +112,7 @@ export async function postPageReport(
         'content-type': 'application/json',
         [CLIENT_HEADER]: CLIENT_HEADER_VALUE,
       },
-      credentials: 'same-origin',
-      cache: 'no-store',
+      ...SAME_ORIGIN,
       keepalive,
       body: JSON.stringify(report),
       ...(keepalive ? {} : { signal: AbortSignal.timeout(REPORT_TIMEOUT_MS) }),
@@ -103,7 +121,7 @@ export async function postPageReport(
     return UNCONFIRMED
   }
   // An unload report has no page left to reconnect, so its body is not read.
-  if (!response.ok || keepalive) return UNCONFIRMED
+  if (!response.ok || response.redirected || keepalive) return UNCONFIRMED
   try {
     const body: unknown = await response.json()
     if (typeof body !== 'object' || body === null) return UNCONFIRMED

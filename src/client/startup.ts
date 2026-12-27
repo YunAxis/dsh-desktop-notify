@@ -10,6 +10,7 @@
  */
 
 import { CLIENT_HEADER, CLIENT_HEADER_VALUE, type HelloData } from '../shared/contract.ts'
+import { SAME_ORIGIN } from './request-policy.ts'
 
 const MARKET_SUMMARY = '/dsh-market/api/v1/updates/summary'
 const MARKET_NOTIFICATIONS = '/dsh-market/update-notifications'
@@ -51,11 +52,10 @@ function delay(ms: number): Promise<void> {
 async function readQuietUpdates(timeoutMs: number): Promise<ReadonlySet<string> | undefined> {
   try {
     const response = await fetch(MARKET_NOTIFICATIONS, {
-      credentials: 'same-origin',
-      cache: 'no-store',
+      ...SAME_ORIGIN,
       signal: AbortSignal.timeout(timeoutMs),
     })
-    if (!response.ok) return
+    if (!response.ok || response.redirected) return
     const value: unknown = await response.json()
     if (typeof value !== 'object' || value === null) return
     const exempt = (value as { updateExempt?: unknown }).updateExempt
@@ -75,11 +75,10 @@ async function readMarket(timeoutMs: number): Promise<number | null> {
   const startedAt = Date.now()
   try {
     const response = await fetch(MARKET_SUMMARY, {
-      credentials: 'same-origin',
-      cache: 'no-store',
+      ...SAME_ORIGIN,
       signal: AbortSignal.timeout(timeoutMs),
     })
-    if (!response.ok) return null
+    if (!response.ok || response.redirected) return null
     const value: unknown = await response.json()
     if (typeof value !== 'object' || value === null) return null
     const { updatable: count, packages } = value as { updatable?: unknown; packages?: unknown }
@@ -131,8 +130,7 @@ async function sendReport(): Promise<void> {
         'content-type': 'application/json',
         [CLIENT_HEADER]: CLIENT_HEADER_VALUE,
       },
-      credentials: 'same-origin',
-      cache: 'no-store',
+      ...SAME_ORIGIN,
       body: JSON.stringify({ updatable }),
       signal: AbortSignal.timeout(REPORT_TIMEOUT_MS),
     })

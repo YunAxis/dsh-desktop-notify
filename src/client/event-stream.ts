@@ -24,6 +24,7 @@ import {
   isValidUrlTarget,
   SESSION_ID_PATTERN,
 } from '../shared/target.ts'
+import { SAME_ORIGIN } from './request-policy.ts'
 import { createSseParser, type SseMessage } from './sse-parser.ts'
 
 export { createSseParser, type SseMessage } from './sse-parser.ts'
@@ -275,6 +276,7 @@ async function readConnection(run: Connection, options: EventStreamOptions, onTr
 
 function isEventResponse(response: Response): boolean {
   return (
+    !response.redirected &&
     response.status === 200 &&
     response.headers.get('content-type')?.split(';', 1)[0]?.trim().toLowerCase() === SSE_MEDIA_TYPE
   )
@@ -344,9 +346,7 @@ export function createEventStream(options: EventStreamOptions): EventStream {
       const response = await fetchImpl(url, {
         method: 'GET',
         headers: { [CLIENT_HEADER]: CLIENT_HEADER_VALUE, accept: SSE_MEDIA_TYPE },
-        credentials: 'same-origin',
-        cache: 'no-store',
-        redirect: 'error',
+        ...SAME_ORIGIN,
         signal: run.controller.signal,
       })
       run.body = response.body
