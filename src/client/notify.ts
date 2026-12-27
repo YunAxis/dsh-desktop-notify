@@ -47,7 +47,16 @@ export interface NotificationRegistration {
 
 type Permission = 'granted' | 'denied' | 'default' | 'unsupported'
 
-function permission(): Permission {
+/** A platform close failure must not interrupt a click or the rest of a batch. */
+export function closeNotification(notification: Pick<Notification, 'close'>): void {
+  try {
+    notification.close()
+  } catch {
+    // Dismissal is best-effort.
+  }
+}
+
+export function notificationPermission(): Permission {
   if (typeof Notification === 'undefined') return 'unsupported'
   switch (Notification.permission) {
     case 'granted':
@@ -59,7 +68,7 @@ function permission(): Permission {
   }
 }
 
-function failureOf(state: Exclude<Permission, 'granted'>): ShowFailure {
+export function permissionFailure(state: Exclude<Permission, 'granted'>): ShowFailure {
   switch (state) {
     case 'denied':
       return 'permission-denied'
@@ -85,8 +94,8 @@ export async function showDelivery(
   silent = false,
   clickId = makeClickId(),
 ): Promise<ShowResult> {
-  const state = permission()
-  if (state !== 'granted') return { shown: false, reason: failureOf(state) }
+  const state = notificationPermission()
+  if (state !== 'granted') return { shown: false, reason: permissionFailure(state) }
 
   try {
     const target = encodeTarget(delivery.target)

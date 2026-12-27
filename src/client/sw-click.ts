@@ -13,6 +13,7 @@
 import type { AckReport, AckResult, ClickEntry } from '../shared/contract.ts'
 import type { ClickTarget } from '../shared/target.ts'
 import { notificationLink } from './deeplink.ts'
+import { closeNotification } from './notify.ts'
 import { parseClickData } from './sw-message.ts'
 import type { NavigateMessage, SwNotificationClickEvent, SwWindowClient } from './sw-types.ts'
 
@@ -124,7 +125,7 @@ export async function handleNotificationClick(
   const deepLink = notificationLink(port.origin, data.wireTarget)
   if (data.target.kind !== 'url' && data.target.kind !== 'none' && data.deepLink !== deepLink)
     return
-  event.notification.close()
+  closeNotification(event.notification)
   if (!claimClick(data.clickId, port.now())) return
   if (data.target.kind === 'none') return
 

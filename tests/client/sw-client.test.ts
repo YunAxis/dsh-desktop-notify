@@ -130,7 +130,7 @@ describe('notification worker registration', () => {
     },
   )
 
-  it.each(['shutdown', 'dispose', 'disabled', 'late'])(
+  it.each(['shutdown', 'dispose', 'disabled', 'denied', 'late'])(
     'does not hold up delivery or replay a pending mute check after %s',
     async (reason) => {
       vi.useFakeTimers()
@@ -147,9 +147,32 @@ describe('notification worker registration', () => {
       if (reason === 'shutdown') await t.worker.closeNotifications()
       if (reason === 'dispose') t.worker.dispose()
       if (reason === 'disabled') enabled = false
+      if (reason === 'denied') vi.stubGlobal('Notification', { permission: 'denied' })
       if (reason === 'late') vi.setSystemTime(Date.now() + 30_000)
       check.resolve([t.own.showNotification.mock.calls[0]?.[1]])
       await flush()
+      expect(onShown).not.toHaveBeenCalled()
+      t.worker.dispose()
+    },
+  )
+
+  it.each(['resolve', 'reject'])(
+    'cancels a show after site permission is revoked (%s)',
+    async (finish) => {
+      vi.useFakeTimers()
+      const permission = { permission: 'granted' }
+      vi.stubGlobal('Notification', permission)
+      const onShown = vi.fn()
+      const t = fixture(undefined, undefined, () => ({ silent: true, onShown }))
+      await flush()
+      const result = Promise.withResolvers<undefined>()
+      t.own.showNotification.mockImplementationOnce(() => result.promise)
+      const pending = t.worker.show(DELIVERY)
+      permission.permission = 'denied'
+      if (finish === 'reject') result.reject(new Error('permission revoked'))
+      else result.resolve(undefined)
+      expect(await pending).toEqual({ shown: false, reason: 'cancelled' })
+      expect(t.own.getNotifications).toHaveBeenCalledTimes(finish === 'resolve' ? 1 : 0)
       expect(onShown).not.toHaveBeenCalled()
       t.worker.dispose()
     },
@@ -330,24 +353,49 @@ describe('notification worker registration', () => {
     },
   )
 
-  it('dismisses only the late delivery if a show succeeds after shutdown', async () => {
+  it.each(['shutdown', 'opt-out'])(
+    'only dismisses the interrupted show after %s',
+    async (cause) => {
+      vi.useFakeTimers()
+      vi.stubGlobal('Notification', { permission: 'granted' })
+      const t = fixture()
+      await flush()
+      let enabled = true
+      const result = Promise.withResolvers<undefined>()
+      t.own.showNotification.mockImplementationOnce(() => result.promise)
+      const pending = t.worker.show(DELIVERY, () => enabled)
+      if (cause === 'shutdown') await t.worker.closeNotifications()
+      else enabled = false
+      const data = t.own.showNotification.mock.calls[0]?.[1].data
+      if (!data) throw new Error('missing notification data')
+      const late = closeable(DELIVERY.tag, data)
+      const replacement = closeable(DELIVERY.tag, { ...data, clickId: 'c_1111111111111111' })
+      const nextId = 'd_1111111111111111'
+      const next = closeable(`ddn:${nextId}`, { ...data, deliveryId: nextId })
+      t.own.getNotifications.mockResolvedValue([late, next, replacement])
+      result.resolve(undefined)
+      expect(await pending).toEqual({ shown: false, reason: 'cancelled' })
+      expect(late.close).toHaveBeenCalledOnce()
+      expect(next.close).not.toHaveBeenCalled()
+      expect(replacement.close).not.toHaveBeenCalled()
+      t.worker.dispose()
+    },
+  )
+
+  it('continues shutdown cleanup when one persistent notification refuses to close', async () => {
     vi.useFakeTimers()
-    vi.stubGlobal('Notification', { permission: 'granted' })
     const t = fixture()
     await flush()
-    const result = Promise.withResolvers<undefined>()
-    t.own.showNotification.mockImplementation(() => result.promise)
-    const pending = t.worker.show(DELIVERY)
+    const first = closeable(DELIVERY.tag, { ...MESSAGE, deepLink: ORIGIN })
+    first.close.mockImplementationOnce(() => {
+      throw new Error('close failed')
+    })
+    const deliveryId = 'd_1111111111111111'
+    const next = closeable(`ddn:${deliveryId}`, { ...MESSAGE, deliveryId, deepLink: ORIGIN })
+    t.own.getNotifications.mockResolvedValue([first, next])
     await t.worker.closeNotifications()
-    const data = { ...MESSAGE, deepLink: `${ORIGIN}/#dsh-notify=session%3Aexample` }
-    const late = closeable(DELIVERY.tag, data)
-    const nextId = 'd_1111111111111111'
-    const next = closeable(`ddn:${nextId}`, { ...data, deliveryId: nextId })
-    t.own.getNotifications.mockResolvedValue([late, next])
-    result.resolve(undefined)
-    expect(await pending).toEqual({ shown: false, reason: 'cancelled' })
-    expect(late.close).toHaveBeenCalledOnce()
-    expect(next.close).not.toHaveBeenCalled()
+    expect(first.close).toHaveBeenCalledOnce()
+    expect(next.close).toHaveBeenCalledOnce()
     t.worker.dispose()
   })
 

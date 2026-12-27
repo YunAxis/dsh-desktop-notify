@@ -4,7 +4,12 @@
 import type { Delivery } from '../shared/contract.ts'
 import { type ClickId, makeClickId } from '../shared/ids.ts'
 import type { NotificationSound } from './notification-sound.ts'
-import { type ShowResult, showDelivery } from './notify.ts'
+import {
+  closeNotification,
+  notificationPermission,
+  type ShowResult,
+  showDelivery,
+} from './notify.ts'
 import { type ParsedNavigateMessage, parseClickData, parseNavigateMessage } from './sw-message.ts'
 import { WORKER_SCOPE_PATH, WORKER_SCRIPT_PATH } from './sw-paths.ts'
 import { createServiceWorkerRegistrar, type OnlineListenerTarget } from './sw-register.ts'
@@ -160,13 +165,18 @@ export function createNotificationWorker(options: WorkerOptions): NotificationWo
     if (parsed !== null) onNavigate(parsed)
   }
 
-  const dismiss = async (current: ServiceWorkerRegistration, tag?: string): Promise<void> => {
+  const dismiss = async (
+    current: ServiceWorkerRegistration,
+    match?: { tag: string; clickId: ClickId },
+  ): Promise<void> => {
     try {
-      const notifications = await current.getNotifications(tag === undefined ? {} : { tag })
+      const notifications = await current.getNotifications(match ? { tag: match.tag } : {})
       if (usable() !== current) return
       for (const notification of notifications) {
-        if (tag !== undefined && notification.tag !== tag) continue
-        if (parseClickData(notification.data, notification.tag) !== null) notification.close()
+        if (match && notification.tag !== match.tag) continue
+        const data = parseClickData(notification.data, notification.tag)
+        if (!data || (match && data.clickId !== match.clickId)) continue
+        closeNotification(notification)
       }
     } catch {
       // Closing persistent notifications is best-effort.
@@ -191,17 +201,22 @@ export function createNotificationWorker(options: WorkerOptions): NotificationWo
       const { silent, onShown } = options.sound?.() ?? { silent: false }
       const clickId = makeClickId()
       const result = await showDelivery(current, delivery, origin, silent, clickId)
-      if (before === generation) {
-        if (result.shown && silent && onShown && usable() === current) {
-          void confirmSilent(current, delivery.tag, clickId, () => {
-            if (before === generation && usable() === current && enabled?.() !== false) onShown()
-          })
-        }
-        return result
+      // A refusal before show is a permission result, not a failure of this lane.
+      if (!result.shown && result.reason !== 'show-failed') return result
+      const allowed = () =>
+        before === generation && enabled?.() !== false && notificationPermission() === 'granted'
+      if (!allowed()) {
+        // A successful late show can already have a replacement with the same tag.
+        if (result.shown && usable() === current)
+          void dismiss(current, { tag: delivery.tag, clickId })
+        return { shown: false, reason: 'cancelled' }
       }
-      // A show already handed to the browser may finish after shutdown cleanup.
-      if (result.shown && usable() === current) await dismiss(current, delivery.tag)
-      return { shown: false, reason: 'cancelled' }
+      if (result.shown && silent && onShown && usable() === current) {
+        void confirmSilent(current, delivery.tag, clickId, () => {
+          if (usable() === current && allowed()) onShown()
+        })
+      }
+      return result
     },
     async closeNotifications() {
       generation += 1

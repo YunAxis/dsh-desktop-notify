@@ -291,6 +291,18 @@ describe('notification click orchestration', () => {
     expect(harness.acks[0]?.result).toBe('focus-failed')
   })
 
+  it('dispatches and acknowledges once even if the browser refuses to close the notification', async () => {
+    const harness = makePort({ windows: [] })
+    const { event } = clickEvent(clickData('c_c105ed0000000001'))
+    vi.spyOn(event.notification, 'close').mockImplementation(() => {
+      throw new Error('close failed')
+    })
+    await handleNotificationClick(harness.port, event)
+    await handleNotificationClick(harness.port, event)
+    expect(harness.opened).toEqual([DEEP_LINK])
+    expect(harness.acks).toMatchObject([{ result: 'no-window' }])
+  })
+
   it('given the same clickId twice then only the first dispatch acts', async () => {
     const harness = makePort({ windows: [] })
     const data = clickData('c_0000000000000006')

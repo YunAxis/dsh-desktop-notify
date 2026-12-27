@@ -52,6 +52,26 @@ function ctor(): PageNotificationCtor {
   return FakeNotification as unknown as PageNotificationCtor
 }
 
+function notifierWithFailingClose(maxActive = 2) {
+  const focus = vi.fn()
+  const onActivate = vi.fn()
+  const notifier = createPageNotifier({
+    ctor: ctor(),
+    permission: () => 'granted',
+    sound: () => ({ silent: true, onShown: vi.fn() }),
+    focus,
+    onActivate,
+    maxActive,
+  })
+  const result = notifier.show(delivery)
+  const first = FakeNotification.instances.at(-1)
+  if (!result.shown || !first) throw new Error('missing notification')
+  first.close = vi.fn(() => {
+    throw new Error('close failed')
+  })
+  return { notifier, first, clickId: result.clickId, focus, onActivate }
+}
+
 describe('createPageNotifier', () => {
   it.each([false, null, undefined, 'throws'])(
     'skips the preset when silent reads as %s',
@@ -167,6 +187,60 @@ describe('createPageNotifier', () => {
     expect(pageLaneUnavailable('unsupported')).toBe(true)
     expect(pageLaneUnavailable('permission-denied')).toBe(false)
     expect(pageLaneUnavailable('permission-default')).toBe(false)
+  })
+
+  it('does not play a preset if site permission is lost before the show event', () => {
+    const onShown = vi.fn()
+    let state: NotificationPermission = 'granted'
+    const notifier = createPageNotifier({
+      ctor: ctor(),
+      permission: () => state,
+      sound: () => ({ silent: true, onShown }),
+      focus: vi.fn(),
+      onActivate: vi.fn(),
+    })
+    expect(notifier.show(delivery).shown).toBe(true)
+    state = 'denied'
+    FakeNotification.instances.at(-1)?.onshow?.()
+    expect(onShown).not.toHaveBeenCalled()
+    notifier.closeAll()
+  })
+
+  it('activates a click once even if closing the notification throws', () => {
+    const { notifier, first, clickId, focus, onActivate } = notifierWithFailingClose()
+    first.click()
+    first.click()
+    expect(first.close).toHaveBeenCalledOnce()
+    expect(focus).toHaveBeenCalledOnce()
+    expect(onActivate).toHaveBeenCalledExactlyOnceWith(delivery, clickId)
+    expect(notifier.active).toBe(0)
+  })
+
+  it('keeps the replacement clickable when closing the evicted notification throws', () => {
+    const { notifier, first, onActivate } = notifierWithFailingClose(1)
+    const next = { ...delivery, deliveryId: 'd_1111111111111111' }
+    const result = notifier.show(next)
+    if (!result.shown) throw new Error('replacement not shown')
+    expect(notifier.active).toBe(1)
+    expect(first.close).toHaveBeenCalledOnce()
+    first.click()
+    FakeNotification.instances.at(-1)?.click()
+    expect(onActivate).toHaveBeenCalledExactlyOnceWith(next, result.clickId)
+    expect(notifier.active).toBe(0)
+  })
+
+  it('detaches failed notifications and closes the rest when closeAll encounters an error', () => {
+    const { notifier, first } = notifierWithFailingClose()
+    notifier.show(delivery)
+    const second = FakeNotification.instances.at(-1)
+    notifier.closeAll()
+    expect(first).toMatchObject({ onshow: null, onclick: null, onclose: null, onerror: null })
+    expect(second?.closed).toBe(true)
+    expect(notifier.active).toBe(0)
+    notifier.closeAll()
+    expect(first.close).toHaveBeenCalledOnce()
+    expect(notifier.show(delivery).shown).toBe(true)
+    notifier.closeAll()
   })
 
   it('evicts the oldest notification at the active bound and closes all on demand', () => {
