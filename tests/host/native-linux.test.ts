@@ -127,10 +127,115 @@ describe('Linux D-Bus backend', () => {
     await expect(backend.probe()).resolves.toBe(false)
   })
 
-  it('probes true when the notification service answers GetCapabilities', async () => {
+  it('shares one capabilities call across cold probes and shows, then only sends Notify', async () => {
+    vi.useFakeTimers()
     const h = createHarness()
-    await openReady(h)
+    const probes = [h.backend.probe(), h.backend.probe()]
+    const first = h.backend.show(ITEM)
+    const fake = await fakeAt(h, 0)
+    await pumpHandshake(fake)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(fake.frames.map((call) => call.member)).toEqual(['GetCapabilities'])
+    expect(h.backend.clickStatus?.()).toBe('pending')
+    await fake.capabilities()
+    await expect(Promise.all(probes)).resolves.toEqual([true, true])
+    expect(h.backend.clickStatus?.()).toBe('ready')
+    await fake.notify(1)
+    await expect(first).resolves.toEqual({ ok: true })
+    const warm = Promise.all([h.backend.probe(), h.backend.show(ITEM)])
+    await vi.advanceTimersByTimeAsync(0)
+    expect(fake.frames.map((call) => call.member)).toEqual(['Notify'])
+    await fake.notify(2)
+    await expect(warm).resolves.toEqual([true, { ok: true }])
     expect(h.addresses).toEqual([{ kind: 'path', name: '/run/user/1000/bus' }])
+  })
+
+  it.each([false, true])('displays text without actions (body-markup: %s)', async (markup) => {
+    const caps = markup ? ['body-markup'] : []
+    const h = createHarness()
+    expect(h.backend.clickStatus?.()).toBe('pending')
+    const probe = h.backend.probe()
+    const fake = await fakeAt(h, 0)
+    await expect(finishProbe(fake, probe, caps)).resolves.toBe(true)
+    expect(h.backend.clickStatus?.()).toBe('unsupported')
+    const text = '<a href="x">&amp;</a>'
+    const show = h.backend.show({ ...ITEM, title: text, body: `${text}\u0000` })
+    const notify = await fake.notify(42)
+    expect(notify.body[3]).toBe(text)
+    expect(notify.body[4]).toBe(markup ? '&lt;a href="x"&gt;&amp;amp;&lt;/a&gt;' : text)
+    expect(notify.body[5]).toEqual([])
+    await expect(show).resolves.toEqual({ ok: true })
+    fake.action(42)
+    expect(h.activations).toEqual([])
+  })
+
+  it('shows a standalone notification without advertising an absent callback', async () => {
+    const fake = new FakeTransport()
+    const backend = createLinuxDbusBackend({ address: BUS_ADDRESS, connect: () => fake })
+    const show = backend.show(ITEM)
+    await pumpHandshake(fake)
+    await fake.capabilities()
+    expect((await fake.notify(42)).body[5]).toEqual([])
+    await expect(show).resolves.toEqual({ ok: true })
+    expect(backend.clickStatus?.()).toBe('unsupported')
+  })
+
+  it('displays conservatively on a malformed capabilities reply and retries on demand', async () => {
+    const h = createHarness()
+    const first = h.backend.show({ ...ITEM, body: '<b>' })
+    const fake = await fakeAt(h, 0)
+    await pumpHandshake(fake)
+    const query = await fake.nextFrame()
+    expect(query.member).toBe('GetCapabilities')
+    fake.reply(query, 's', ['actions'])
+    expect((await fake.notify(42)).body.slice(4, 6)).toEqual(['&lt;b&gt;', []])
+    await expect(first).resolves.toEqual({ ok: true })
+    fake.action(42)
+    expect(h.activations).toEqual([])
+    expect(h.backend.clickStatus?.()).toBe('pending')
+    const retry = h.backend.show(ITEM)
+    await fake.capabilities()
+    await fake.notify(43)
+    await expect(retry).resolves.toEqual({ ok: true })
+    expect(h.backend.clickStatus?.()).toBe('ready')
+  })
+
+  it('ignores a late capabilities reply after a handoff without sending to either owner', async () => {
+    const h = createHarness()
+    const probe = h.backend.probe()
+    const show = h.backend.show(ITEM)
+    const fake = await fakeAt(h, 0)
+    await pumpHandshake(fake)
+    const old = await fake.nextFrame()
+    expect(old.member).toBe('GetCapabilities')
+    fake.ownerChanged(NOTIFICATION_OWNER, NEXT_NOTIFICATION_OWNER)
+    await expect(probe).resolves.toBe(false)
+    await expect(show).resolves.toEqual({ ok: false, reason: 'stale-session' })
+    const next = h.backend.show(ITEM)
+    await fake.capabilities([], NEXT_NOTIFICATION_OWNER)
+    await fake.notify(42, NEXT_NOTIFICATION_OWNER)
+    await expect(next).resolves.toEqual({ ok: true })
+    fake.reply(old, 'as', [['actions']])
+    expect(h.backend.clickStatus?.()).toBe('unsupported')
+    expect(fake.frames).toEqual([])
+  })
+
+  it('discards a timed-out query even if it answers during the next delivery', async () => {
+    vi.useFakeTimers()
+    const h = createHarness()
+    const probe = h.backend.probe()
+    const fake = await fakeAt(h, 0)
+    await pumpHandshake(fake)
+    const late = await fake.nextFrame()
+    await vi.advanceTimersByTimeAsync(2000)
+    await expect(probe).resolves.toBe(false)
+    const show = h.backend.show(ITEM)
+    fake.reply(late, 'as', [['actions']])
+    await fake.capabilities([])
+    expect((await fake.notify(42)).body[5]).toEqual([])
+    await expect(show).resolves.toEqual({ ok: true })
+    expect(h.backend.clickStatus?.()).toBe('unsupported')
+    expect(vi.getTimerCount()).toBe(0)
   })
 
   it('probes false when the notification service is unknown', async () => {
@@ -169,9 +274,8 @@ describe('Linux D-Bus backend', () => {
         expect(snapshot).toMatchObject({ destination: BUS_NAME, member: 'GetNameOwner' })
         fake.reply(snapshot, 's', [NOTIFICATION_OWNER])
       }
-      const notify = await fake.nextFrame()
-      expect(notify).toMatchObject({ destination: NOTIFICATION_OWNER, member: 'Notify' })
-      fake.reply(notify, 'u', [1])
+      await fake.capabilities()
+      await fake.notify(1)
       await expect(show).resolves.toEqual({ ok: true })
     },
   )
@@ -236,14 +340,17 @@ describe('Linux D-Bus backend', () => {
     await expect(show).resolves.toEqual({ ok: true })
   })
 
-  it('omits the action for an item with no click target', async () => {
+  it('omits the action and clears a reused id for an item with no click target', async () => {
     const h = createHarness()
     const fake = await openReady(h)
+    const first = h.backend.show(ITEM)
+    await fake.notify(43)
+    await expect(first).resolves.toEqual({ ok: true })
     const show = h.backend.show({ ...ITEM, activationUrl: null })
-    const notify = await fake.nextFrame()
-    expect(notify.body[5]).toEqual([])
-    fake.reply(notify, 'u', [43])
+    expect((await fake.notify(43)).body[5]).toEqual([])
     await expect(show).resolves.toEqual({ ok: true })
+    fake.action(43)
+    expect(h.activations).toEqual([])
   })
 
   it('invokes the activation callback once for the default action', async () => {
@@ -254,14 +361,31 @@ describe('Linux D-Bus backend', () => {
     fake.reply(notify, 'u', [42])
     await expect(show).resolves.toEqual({ ok: true })
 
-    fake.signal(NOTIFICATIONS_INTERFACE, 'ActionInvoked', 'us', [99, 'default'])
-    fake.signal(NOTIFICATIONS_INTERFACE, 'ActionInvoked', 'us', [42, 'other'])
+    fake.action(99)
+    fake.action(42, 'other')
+    fake.action(42, '打开')
     expect(h.activations).toEqual([])
 
     fake.signal(NOTIFICATIONS_INTERFACE, 'ActionInvoked', 'us', [42, 'default'])
     expect(h.activations).toEqual([ITEM.activationUrl])
 
     fake.signal(NOTIFICATIONS_INTERFACE, 'ActionInvoked', 'us', [42, 'default'])
+    expect(h.activations).toEqual([ITEM.activationUrl])
+  })
+
+  it('processes close and click signals in wire order even immediately after a Notify reply', async () => {
+    const h = createHarness()
+    const fake = await openReady(h)
+    const closed = h.backend.show(ITEM)
+    fake.reply(await fake.nextFrame(), 'u', [42])
+    fake.signal(NOTIFICATIONS_INTERFACE, 'NotificationClosed', 'uu', [42, 1])
+    await expect(closed).resolves.toEqual({ ok: true })
+    fake.action(42)
+    expect(h.activations).toEqual([])
+    const clicked = h.backend.show(ITEM)
+    fake.reply(await fake.nextFrame(), 'u', [42])
+    fake.action(42)
+    await expect(clicked).resolves.toEqual({ ok: true })
     expect(h.activations).toEqual([ITEM.activationUrl])
   })
 
@@ -277,11 +401,7 @@ describe('Linux D-Bus backend', () => {
         return retryable
       },
     })
-    const probe = backend.probe()
-    await pumpHandshake(fake)
-    const capabilities = await fake.nextFrame()
-    fake.reply(capabilities, 'as', [[]])
-    await expect(probe).resolves.toBe(true)
+    await expect(finishProbe(fake, backend.probe())).resolves.toBe(true)
 
     const show = backend.show(ITEM)
     const notify = await fake.nextFrame()
@@ -313,11 +433,7 @@ describe('Linux D-Bus backend', () => {
       },
       onError: (reason) => errors.push(reason),
     })
-    const probe = backend.probe()
-    await pumpHandshake(fake)
-    const capabilities = await fake.nextFrame()
-    fake.reply(capabilities, 'as', [[]])
-    await expect(probe).resolves.toBe(true)
+    await expect(finishProbe(fake, backend.probe())).resolves.toBe(true)
 
     const show = backend.show(ITEM)
     const notify = await fake.nextFrame()
@@ -342,7 +458,10 @@ describe('Linux D-Bus backend', () => {
     await expect(show).resolves.toEqual({ ok: true })
 
     fake.signal('org.example.Other', 'ActionInvoked', 'us', [7, 'default'])
-    fake.signal(NOTIFICATIONS_INTERFACE, 'NotificationClosed', 'uu', [7, 2])
+    fake.signal(NOTIFICATIONS_INTERFACE, 'NotificationClosed', 'u', [7])
+    fake.signal(NOTIFICATIONS_INTERFACE, 'NotificationClosed', 'uu', [7, 2], {
+      sender: NEXT_NOTIFICATION_OWNER,
+    })
     fake.signal(NOTIFICATIONS_INTERFACE, 'ActionInvoked', 's', ['default'])
     fake.signal(NOTIFICATIONS_INTERFACE, 'ActionInvoked', 'us', [7, 'default'], {
       path: '/org/example/Other',
@@ -395,68 +514,64 @@ describe('Linux D-Bus backend', () => {
     }
     expect(h.activations).toEqual([])
 
-    const replacement = h.backend.show(ITEM)
-    const notify = await fake.nextFrame()
-    expect(notify.destination).toBe(NEXT_NOTIFICATION_OWNER)
-    fake.reply(notify, 'u', [41])
+    expect(h.backend.clickStatus?.()).toBe('pending')
+    const replacement = h.backend.show({ ...ITEM, body: '<test>' })
+    await fake.capabilities(['actions', 'body-markup'], NEXT_NOTIFICATION_OWNER)
+    const notify = await fake.notify(41, NEXT_NOTIFICATION_OWNER)
+    expect(notify.body[4]).toBe('&lt;test&gt;')
     await expect(replacement).resolves.toEqual({ ok: true })
+    expect(h.backend.clickStatus?.()).toBe('ready')
     fake.signal(NOTIFICATIONS_INTERFACE, 'ActionInvoked', 'us', [41, 'default'], {
       sender: NEXT_NOTIFICATION_OWNER,
     })
     expect(h.activations).toEqual([ITEM.activationUrl])
   })
 
-  it('keeps a pending click for the new owner when the old callback finishes', async () => {
-    vi.useFakeTimers()
-    const fake = new FakeTransport()
-    const completion: Array<(retryable: boolean) => void> = []
-    const backend = createLinuxDbusBackend({
-      address: BUS_ADDRESS,
-      connect: () => fake,
-      onActivate: () => new Promise<boolean>((resolve) => completion.push(resolve)),
-    })
-    const probe = backend.probe()
-    await expect(finishProbe(fake, probe)).resolves.toBe(true)
-
-    const first = backend.show(ITEM)
-    fake.reply(await fake.nextFrame(), 'u', [42])
-    await expect(first).resolves.toEqual({ ok: true })
-    fake.signal(NOTIFICATIONS_INTERFACE, 'ActionInvoked', 'us', [42, 'default'])
-    expect(completion).toHaveLength(1)
-
-    fake.ownerChanged(NOTIFICATION_OWNER, NEXT_NOTIFICATION_OWNER)
-    const second = backend.show(ITEM)
-    fake.reply(await fake.nextFrame(), 'u', [42])
-    await expect(second).resolves.toEqual({ ok: true })
-    const clickAgain = (): void => {
-      fake.signal(NOTIFICATIONS_INTERFACE, 'ActionInvoked', 'us', [42, 'default'], {
-        sender: NEXT_NOTIFICATION_OWNER,
+  it.each([NOTIFICATION_OWNER, NEXT_NOTIFICATION_OWNER])(
+    'isolates pending clicks when %s reuses an id',
+    async (owner) => {
+      vi.useFakeTimers()
+      const fake = new FakeTransport()
+      const completion: Array<(retryable: boolean) => void> = []
+      const backend = createLinuxDbusBackend({
+        address: BUS_ADDRESS,
+        connect: () => fake,
+        onActivate: () => new Promise<boolean>((resolve) => completion.push(resolve)),
       })
-    }
-    clickAgain()
-    expect(completion).toHaveLength(2)
-    completion[0]?.(false)
-    await vi.advanceTimersByTimeAsync(0)
-    clickAgain()
-    expect(completion).toHaveLength(2)
-    completion[1]?.(true)
-    await vi.advanceTimersByTimeAsync(0)
-    clickAgain()
-    expect(completion).toHaveLength(3)
-    completion[2]?.(false)
-    await backend.dispose()
-  })
+      const probe = backend.probe()
+      await expect(finishProbe(fake, probe)).resolves.toBe(true)
+
+      const first = backend.show(ITEM)
+      fake.reply(await fake.nextFrame(), 'u', [42])
+      await expect(first).resolves.toEqual({ ok: true })
+      fake.signal(NOTIFICATIONS_INTERFACE, 'ActionInvoked', 'us', [42, 'default'])
+      expect(completion).toHaveLength(1)
+
+      if (owner !== NOTIFICATION_OWNER) fake.ownerChanged(NOTIFICATION_OWNER, owner)
+      const second = backend.show(ITEM)
+      if (owner !== NOTIFICATION_OWNER) await fake.capabilities(['actions'], owner)
+      await fake.notify(42, owner)
+      await expect(second).resolves.toEqual({ ok: true })
+      const clickAgain = (): void => fake.action(42, 'default', owner)
+      clickAgain()
+      expect(completion).toHaveLength(2)
+      completion[0]?.(false)
+      await vi.advanceTimersByTimeAsync(0)
+      clickAgain()
+      expect(completion).toHaveLength(2)
+      completion[1]?.(true)
+      await vi.advanceTimersByTimeAsync(0)
+      clickAgain()
+      expect(completion).toHaveLength(3)
+      completion[2]?.(false)
+      await backend.dispose()
+    },
+  )
 
   it('times out a Notify call and reports a safe failure reason', async () => {
     vi.useFakeTimers()
     const h = createHarness()
-    const probe = h.backend.probe()
-    const fake = await fakeAt(h, 0)
-    await pumpHandshake(fake)
-    const capabilities = await fake.nextFrame()
-    fake.reply(capabilities, 'as', [[]])
-    await expect(probe).resolves.toBe(true)
-
+    const fake = await openReady(h)
     const show = h.backend.show(ITEM)
     const notify = await fake.nextFrame()
     expect(notify.member).toBe('Notify')
@@ -520,12 +635,9 @@ describe('Linux D-Bus backend', () => {
     const second = h.backend.show({ ...ITEM, deliveryId: 'd_0000000000000002' })
     const fake = await fakeAt(h, 0)
     await pumpHandshake(fake)
-    const one = await fake.nextFrame()
-    const two = await fake.nextFrame()
-    expect(one.member).toBe('Notify')
-    expect(two.member).toBe('Notify')
-    fake.reply(one, 'u', [1])
-    fake.reply(two, 'u', [2])
+    await fake.capabilities()
+    await fake.notify(1)
+    await fake.notify(2)
     await expect(first).resolves.toEqual({ ok: true })
     await expect(second).resolves.toEqual({ ok: true })
     expect(h.addresses).toHaveLength(1)
@@ -641,14 +753,17 @@ describe('Linux D-Bus backend', () => {
     const h = createHarness()
     const fake = await openReady(h)
     fake.emitClose()
+    expect(h.backend.clickStatus?.()).toBe('pending')
 
     const show = h.backend.show(ITEM)
     const retry = await fakeAt(h, 1)
     await pumpHandshake(retry)
-    const notify = await retry.nextFrame()
-    expect(notify.member).toBe('Notify')
-    retry.reply(notify, 'u', [42])
+    await retry.capabilities([])
+    expect((await retry.notify(42)).body[5]).toEqual([])
     await expect(show).resolves.toEqual({ ok: true })
+    expect(h.backend.clickStatus?.()).toBe('unsupported')
+    retry.action(42)
+    expect(h.activations).toEqual([])
     expect(h.addresses).toHaveLength(2)
   })
 
@@ -668,8 +783,8 @@ describe('Linux D-Bus backend', () => {
     })
     const retry = await fakeAt(h, 1)
     await pumpHandshake(retry)
-    const secondNotify = await retry.nextFrame()
-    retry.reply(secondNotify, 'u', [43])
+    await retry.capabilities()
+    await retry.notify(43)
     await expect(second).resolves.toEqual({ ok: true })
 
     // The old id is not reused by this session; a stale signal for it must
@@ -694,8 +809,8 @@ describe('Linux D-Bus backend', () => {
     const show = h.backend.show(ITEM)
     const retry = await fakeAt(h, 1)
     await pumpHandshake(retry)
-    const notify = await retry.nextFrame()
-    retry.reply(notify, 'u', [42])
+    await retry.capabilities()
+    await retry.notify(42)
     await expect(show).resolves.toEqual({ ok: true })
     expect(fake.closed).toBe(true)
     expect(h.addresses).toHaveLength(2)

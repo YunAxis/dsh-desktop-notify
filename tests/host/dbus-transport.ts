@@ -143,6 +143,26 @@ export class FakeTransport implements DbusTransport {
     })
   }
 
+  async capabilities(
+    values: readonly string[] = ['actions'],
+    owner = NOTIFICATION_OWNER,
+  ): Promise<void> {
+    const call = await this.nextFrame()
+    expect(call).toMatchObject({ member: 'GetCapabilities', destination: owner })
+    this.reply(call, 'as', [values])
+  }
+
+  async notify(id: number, owner = NOTIFICATION_OWNER): Promise<DbusMessage> {
+    const call = await this.nextFrame()
+    expect(call).toMatchObject({ member: 'Notify', destination: owner })
+    this.reply(call, 'u', [id])
+    return call
+  }
+
+  action(id: number, key = 'default', sender = NOTIFICATION_OWNER): void {
+    this.signal(NOTIFICATIONS_INTERFACE, 'ActionInvoked', 'us', [id, key], { sender })
+  }
+
   async waitForWrite(index: number): Promise<Buffer> {
     while (this.writes.length <= index) {
       await new Promise<void>((resolve) => this.#writeWaiters.push(resolve))
@@ -267,8 +287,10 @@ export async function pumpMatches(fake: FakeTransport): Promise<void> {
     destination: BUS_NAME,
     member: 'AddMatch',
   })
-  expect(actionMatch.body[0]).toContain("member='ActionInvoked'")
+  expect(actionMatch.body[0]).toContain(`sender='${NOTIFICATIONS_INTERFACE}'`)
+  expect(actionMatch.body[0]).toContain(`interface='${NOTIFICATIONS_INTERFACE}'`)
   expect(actionMatch.body[0]).toContain(`path='${NOTIFICATIONS_PATH}'`)
+  expect(actionMatch.body[0]).not.toContain('member=')
   fake.reply(actionMatch, '', [])
 }
 
@@ -284,12 +306,10 @@ export async function pumpHandshake(fake: FakeTransport): Promise<void> {
 export async function finishProbe(
   fake: FakeTransport,
   probe: Promise<boolean>,
-  capabilities: readonly WireValue[] = [],
+  capabilities: readonly string[] = ['actions'],
 ): Promise<boolean> {
   await pumpHandshake(fake)
-  const call = await fake.nextFrame()
-  expect(call.member).toBe('GetCapabilities')
-  fake.reply(call, 'as', [capabilities])
+  await fake.capabilities(capabilities)
   return probe
 }
 
