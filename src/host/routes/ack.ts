@@ -50,6 +50,10 @@ export function createAckHandler(deps: AckDeps): WebRouteLike['handler'] {
       return
     }
     const body = await readBoundedBody(req, maxBytes)
+    if (peer?.signal?.aborted === true) {
+      sendProblem(res, 'forbidden', '当前所有者会话已失效。', '/dnotify/ack')
+      return
+    }
     if (!body.ok) {
       if (body.reason === 'too-large') {
         sendProblem(res, 'body-too-large', '请求体超过 4 KiB。', '/dnotify/ack')

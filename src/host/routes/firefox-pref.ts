@@ -77,6 +77,10 @@ export function createFirefoxPrefHandler(deps: FirefoxPrefRouteDeps): WebRouteLi
       return
     }
     const body = await readBoundedBody(req, BODY_MAX_BYTES)
+    if (peer.signal?.aborted === true) {
+      sendProblem(res, 'forbidden', '当前所有者会话已失效。', '/dnotify/firefox-pref')
+      return
+    }
     if (!body.ok) {
       sendProblem(res, 'body-invalid', '请求体无法读取。', '/dnotify/firefox-pref')
       return
