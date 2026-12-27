@@ -13,11 +13,12 @@ import { Metrics } from '../../src/host/metrics.ts'
 import type { NotificationBackend } from '../../src/host/native/backend.ts'
 import { createNotifier, type NativePort } from '../../src/host/notifier.ts'
 import { PageRegistry } from '../../src/host/page-registry.ts'
-import type { SseHub } from '../../src/host/sse-channel.ts'
+import { SseHub } from '../../src/host/sse-channel.ts'
 import { createTokenService } from '../../src/host/token.ts'
 import { type Delivery, LIMITS, type Runtime } from '../../src/shared/contract.ts'
 import { makeDeliveryId, makePageId } from '../../src/shared/ids.ts'
 import { normalizeKindSettings } from '../../src/shared/kinds.ts'
+import { FakeResponse } from './fake-http.ts'
 
 const NOW = 1_767_225_600_000
 const ORIGIN = 'http://127.0.0.1:3080'
@@ -140,6 +141,95 @@ function attach(registry: PageRegistry, sessionId: string | null, focused = true
     true,
   )
 }
+
+describe('browser deliveries queued behind a slow stream', () => {
+  function blocked() {
+    const test = setup()
+    const hub = new SseHub()
+    const res = new FakeResponse()
+    vi.spyOn(res, 'write').mockReturnValueOnce(false)
+    hub.open(pageId, res.asResponse())
+    test.hub.sendDelivery.mockImplementation(hub.sendDelivery.bind(hub))
+    test.registry.attach(pageId, true)
+    const report = {
+      seq: 1,
+      focused: false,
+      visibility: 'visible',
+      sessionId: 'session-a',
+      path: '/',
+      runtime: 'web',
+      receiverId: 'original',
+    } as const
+    test.registry.report(pageId, report, true)
+    return { ...test, res, report, stream: hub }
+  }
+
+  it.each([
+    'browser',
+    'permission',
+    'opt-out',
+    'receiver',
+    'access',
+    'kind',
+    'focus',
+    'expired',
+    'disposed',
+  ])('discards a waiting delivery when %s changes before drain', async (gate) => {
+    const test = blocked()
+    try {
+      expect(await test.notifier.notify(intent)).toEqual({ lane: 'browser', delivered: true })
+      if (gate === 'browser') test.settings.browser = false
+      if (gate === 'kind')
+        test.settings.kindSettings = normalizeKindSettings([{ kind: intent.kind, enabled: false }])
+      if (gate === 'disposed') test.dispose()
+      test.registry.report(
+        pageId,
+        {
+          ...test.report,
+          seq: 2,
+          permission: gate === 'permission' ? 'denied' : 'granted',
+          browserEnabled: gate !== 'opt-out',
+          receiverId: gate === 'receiver' ? 'other' : test.report.receiverId,
+        },
+        gate !== 'access',
+      )
+      if (gate === 'focus') {
+        const sibling = makePageId(() => 0x34 / 256)
+        test.registry.attach(sibling, true)
+        test.registry.report(sibling, { ...test.report, focused: true }, true)
+      }
+      if (gate === 'expired') test.advance(LIMITS.pageIdleMs + 1)
+      test.res.emit('drain')
+      expect(test.res.body).not.toContain('event: deliver')
+      expect(test.stream.dropped).toBe(1)
+      expect(test.ensureAvailable).not.toHaveBeenCalled()
+      expect(test.backend.show).not.toHaveBeenCalled()
+    } finally {
+      test.stream.closeAll('shutdown')
+    }
+  })
+
+  it('rechecks each pending source without losing permitted frames after a heartbeat', async () => {
+    const test = blocked()
+    try {
+      test.notifier.enqueue(
+        { ...intent, kind: 'external', title: 'external' },
+        { skipKindSetting: true },
+      )
+      await test.notifier.notify(buildChatGptReloginNotice())
+      await test.notifier.notify(intent)
+      test.settings.api = false
+      test.settings.activeIntegrations = false
+      test.registry.report(pageId, { ...test.report, seq: 2, beat: true }, true)
+      test.res.emit('drain')
+      expect(test.res.body.match(/event: deliver/g)).toHaveLength(1)
+      expect(test.res.body).toContain(intent.title)
+      expect(test.stream.dropped).toBe(2)
+    } finally {
+      test.stream.closeAll('shutdown')
+    }
+  })
+})
 
 describe('createNotifier', () => {
   it('gates MCP failures on active integrations, not API access, startup or focus', async () => {

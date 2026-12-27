@@ -18,6 +18,8 @@
 
 import { decideLane, type NativeReason } from '../domain/lane.ts'
 import type { NotificationIntent } from '../domain/notification.ts'
+import { type DeliveryPage, isDeliverable } from '../domain/page-selection.ts'
+import { mutedReceiverOf } from '../domain/silence.ts'
 import type { Delivery, Runtime } from '../shared/contract.ts'
 import { type DeliveryId, makeDeliveryId } from '../shared/ids.ts'
 import {
@@ -276,6 +278,36 @@ async function showNative(
   return { ok: true }
 }
 
+// Recheck only the selected receiver. A change in ranking never transfers a queued frame.
+function canFlushBrowser(
+  deps: NotifierDeps,
+  intent: NotificationIntent,
+  options: NotifyOptions | undefined,
+  selected: DeliveryPage,
+): boolean {
+  if (deps.isDisposed?.() || !deps.config.browser) return false
+  const setting = settingFor(deps.config, intent, options)
+  if (!setting.enabled) return false
+  const pages = deps.registry.deliveryPages()
+  const current = pages.find((page) => page.pageId === selected.pageId)
+  const now = deps.now()
+  if (
+    !current ||
+    current.access !== selected.access ||
+    current.receiverId !== selected.receiverId ||
+    !isDeliverable(current, now)
+  )
+    return false
+  const muted = mutedReceiverOf({
+    mode: setting.silence,
+    sessionId: sessionIdOf(intent.target),
+    ...(intent.sessionIds === undefined ? {} : { sessionIds: intent.sessionIds }),
+    pages,
+    now,
+  })
+  return !muted?.(current)
+}
+
 /**
  * Send one browser-lane delivery.
  *
@@ -286,8 +318,10 @@ function sendBrowser(
   deps: NotifierDeps,
   intent: NotificationIntent,
   prepared: PreparedDelivery,
-  pageId: string,
+  selected: DeliveryPage,
+  options: NotifyOptions | undefined,
 ): NotifyOutcome {
+  const { pageId } = selected
   let deepLink: string
   try {
     // The page that receives this delivery already holds a session; putting
@@ -309,7 +343,9 @@ function sendBrowser(
     deepLink,
   }
   deps.log.debug({ lane: 'browser', pageId, kind: intent.kind }, 'lane.decided')
-  const sendResult = deps.hub.sendDelivery(pageId, delivery)
+  const sendResult = deps.hub.sendDelivery(pageId, delivery, () =>
+    canFlushBrowser(deps, intent, options, selected) ? delivery : null,
+  )
   if (sendResult !== 'sent') {
     const reason =
       sendResult === 'missing'
@@ -388,7 +424,7 @@ function resolve(
   if (lane.kind === 'browser') {
     return {
       kind: 'done',
-      outcome: sendBrowser(deps, intent, prepared ?? prepare(deps), lane.pageId),
+      outcome: sendBrowser(deps, intent, prepared ?? prepare(deps), lane.page, options),
     }
   }
 

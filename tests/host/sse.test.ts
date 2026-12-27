@@ -172,6 +172,46 @@ describe('SseHub', () => {
     expect(second.chunks.some((frame) => frame.includes('event: bye'))).toBe(true)
   })
 
+  it('refuses a blocked navigation instead of replaying it after desktop access can change', () => {
+    const hub = new SseHub()
+    const res = response()
+    res.shouldBlock = true
+    hub.open(pageId, res)
+    const { target, deepLink } = delivery(1)
+    const command = { clickId: 'c_0000000000000001', target, deepLink, atMs: 1 }
+    try {
+      expect(hub.sendNavigate(pageId, command)).toBe(false)
+      res.shouldBlock = false
+      res.emit('drain')
+      expect(res.chunks).toHaveLength(1)
+      expect(hub.sendNavigate(pageId, command)).toBe(true)
+      expect(res.chunks[1]).toContain('event: navigate')
+    } finally {
+      hub.closeAll('shutdown')
+    }
+  })
+
+  it('fails closed per item if delayed checks throw or return an oversized replacement', () => {
+    const hub = new SseHub()
+    const res = response()
+    res.shouldBlock = true
+    hub.open(pageId, res)
+    try {
+      hub.sendDelivery(pageId, delivery(1), () => {
+        throw new Error('unavailable')
+      })
+      hub.sendDelivery(pageId, delivery(2), () => ({ ...delivery(2), body: 'x'.repeat(40_000) }))
+      hub.sendDelivery(pageId, delivery(3), () => delivery(3))
+      res.shouldBlock = false
+      res.emit('drain')
+      expect(res.chunks).toHaveLength(2)
+      expect(dataOf(res.chunks[1] as string)).toEqual(delivery(3))
+      expect(hub.dropped).toBe(2)
+    } finally {
+      hub.closeAll('shutdown')
+    }
+  })
+
   it('buffers bounded frames under backpressure and refuses the overflow', () => {
     const hub = new SseHub({ pingMs: 60_000, queueDepth: 2 })
     const res = response()

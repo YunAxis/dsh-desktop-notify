@@ -124,7 +124,7 @@ describe('idle page presence', () => {
     test.presence.reportNow()
     keepAlive(test, LIMITS.pageIdleMs + 2 * PING_MS)
     expect(test.now()).toBeGreaterThan(T0 + LIMITS.pageIdleMs)
-    expect(lane(test.registry, test.now())).toEqual({ kind: 'browser', pageId })
+    expect(lane(test.registry, test.now())).toMatchObject({ kind: 'browser', page: { pageId } })
     test.presence.dispose()
   })
 
@@ -145,7 +145,10 @@ describe('idle page presence', () => {
     keepAlive(test, LIMITS.pageFreshMs + PING_MS)
     const pages = test.registry.deliveryPages()
     // Still deliverable, but a beat is not evidence someone is watching.
-    expect(lane(test.registry, test.now(), 'session-a')).toEqual({ kind: 'browser', pageId })
+    expect(lane(test.registry, test.now(), 'session-a')).toMatchObject({
+      kind: 'browser',
+      page: { pageId },
+    })
     expect(
       silenceReason({ mode: 'session', sessionId: 'session-a', pages, now: test.now() }),
     ).toBeNull()

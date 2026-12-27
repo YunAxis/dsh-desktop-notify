@@ -9,7 +9,7 @@ import { mutedReceiverOf, type SilenceMode, type SilenceReason, silenceReason } 
 
 /** The one channel a notification takes. */
 export type Lane =
-  | { readonly kind: 'browser'; readonly pageId: string }
+  | { readonly kind: 'browser'; readonly page: DeliveryPage }
   | { readonly kind: 'native'; readonly reason: NativeReason }
   | { readonly kind: 'silent'; readonly reason: SilenceReason }
   | {
@@ -69,7 +69,7 @@ export function decideLane(input: LaneInput): Lane {
         // When only OS display is blocked, the selected page is still eligible.
         if (desktop.kind !== 'blocked') return desktop
       }
-      return { kind: 'browser', pageId: choice.page.pageId }
+      return { kind: 'browser', page: choice.page }
     case 'unavailable':
       return nativeLane(input, choice.reason)
     case 'silenced':
