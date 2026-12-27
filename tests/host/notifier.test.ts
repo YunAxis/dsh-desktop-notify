@@ -16,7 +16,7 @@ import { PageRegistry } from '../../src/host/page-registry.ts'
 import type { SseHub } from '../../src/host/sse-channel.ts'
 import { createTokenService } from '../../src/host/token.ts'
 import { type Delivery, LIMITS, type Runtime } from '../../src/shared/contract.ts'
-import { makePageId } from '../../src/shared/ids.ts'
+import { makeDeliveryId, makePageId } from '../../src/shared/ids.ts'
 import { normalizeKindSettings } from '../../src/shared/kinds.ts'
 
 const NOW = 1_767_225_600_000
@@ -88,7 +88,9 @@ function setup(
   })
   const metrics = new Metrics()
   let disposed = false
+  const allocate = vi.fn(() => makeDeliveryId())
   const notifier = createNotifier({
+    makeDeliveryId: allocate,
     isDisposed: () => disposed,
     registry,
     hub,
@@ -104,6 +106,7 @@ function setup(
     iconPath,
   })
   return {
+    allocate,
     registry,
     hub,
     backend,
@@ -352,6 +355,100 @@ describe('createNotifier', () => {
     expect(test.hub.send).toHaveBeenCalledTimes(1)
   })
 
+  function desktopWithActions() {
+    const test = setup('desktop')
+    test.registry.attach(pageId, true)
+    test.registry.report(
+      pageId,
+      {
+        seq: 1,
+        focused: false,
+        visibility: 'hidden',
+        sessionId: null,
+        path: '/',
+        runtime: 'desktop',
+      },
+      true,
+    )
+    const click = vi
+      .fn<NonNullable<NotificationBackend['clickStatus']>>()
+      .mockReturnValue('pending')
+    Object.assign(test.backend, { kind: 'linux-dbus', clickStatus: click })
+    return { ...test, click }
+  }
+
+  it('selects one native delivery when the local desktop gains actions on first use', async () => {
+    const test = desktopWithActions()
+    test.ensureAvailable.mockImplementation(async () => {
+      test.click.mockReturnValue('ready')
+      return { ok: true }
+    })
+    expect(await test.notifier.notify(intent)).toEqual({ lane: 'native', delivered: true })
+    expect(test.ensureAvailable).toHaveBeenCalledOnce()
+    expect(test.allocate).toHaveBeenCalledOnce()
+    expect(test.backend.show).toHaveBeenCalledOnce()
+    expect(test.hub.send).not.toHaveBeenCalled()
+    expect(test.notifier.enqueue(intent)).toEqual({
+      lane: 'native',
+      delivered: false,
+      queued: true,
+    })
+    await vi.waitFor(() => expect(test.backend.show).toHaveBeenCalledTimes(2))
+  })
+
+  it.each(['probe-failed', 'unsupported', 'remote', 'disabled', 'watching'])(
+    'rechecks %s before deciding on the native desktop surface',
+    async (gate) => {
+      const test = desktopWithActions()
+      test.ensureAvailable.mockImplementation(async () => {
+        test.click.mockReturnValue(gate === 'unsupported' ? 'unsupported' : 'ready')
+        if (gate === 'remote') test.fallbackBlocked.mockReturnValue(true)
+        if (gate === 'disabled') test.setNative(false)
+        if (gate === 'watching')
+          test.registry.report(
+            pageId,
+            {
+              seq: 2,
+              focused: true,
+              visibility: 'visible',
+              sessionId: 'session-a',
+              path: '/',
+              runtime: 'desktop',
+            },
+            true,
+          )
+        return gate === 'probe-failed' ? { ok: false, reason: 'probe-failed' } : { ok: true }
+      })
+      const result = await test.notifier.notify(intent)
+      expect(test.ensureAvailable).toHaveBeenCalledOnce()
+      expect(result.lane).toBe(gate === 'watching' ? 'silent' : 'browser')
+      expect(test.hub.send).toHaveBeenCalledTimes(gate === 'watching' ? 0 : 1)
+      expect(test.backend.show).not.toHaveBeenCalled()
+    },
+  )
+
+  it('never transfers an attempted native desktop display to a page', async () => {
+    const test = desktopWithActions()
+    test.click.mockReturnValue('ready')
+    test.backend.show.mockResolvedValue({ ok: false, reason: 'stale-session' })
+    expect(await test.notifier.notify(intent)).toMatchObject({ lane: 'native', delivered: false })
+    expect(test.hub.send).not.toHaveBeenCalled()
+  })
+
+  it.each(['unsupported', 'remote', 'windows'])(
+    'uses only the selected page without probing for %s',
+    async (reason) => {
+      const test = desktopWithActions()
+      if (reason === 'unsupported') test.click.mockReturnValue('unsupported')
+      if (reason === 'remote') test.fallbackBlocked.mockReturnValue(true)
+      if (reason === 'windows')
+        Object.assign(test.backend, { kind: 'win32-toast', clickStatus: () => 'ready' })
+      expect(await test.notifier.notify(intent)).toEqual({ lane: 'browser', delivered: true })
+      expect(test.ensureAvailable).not.toHaveBeenCalled()
+      expect(test.backend.show).not.toHaveBeenCalled()
+    },
+  )
+
   it('does not issue a native activation for a non-clickable target', async () => {
     const test = setup()
     await test.notifier.notify({ ...intent, target: { kind: 'none' } })
@@ -375,6 +472,24 @@ describe('createNotifier', () => {
     expect(outcome).toEqual({ lane: 'native', delivered: true })
     const item = test.backend.show.mock.calls[0]?.[0] as { activationUrl: string | null }
     expect(item.activationUrl).toBeNull()
+  })
+
+  it('avoids signing click capabilities until the probe and the live gates succeed', async () => {
+    const test = setup()
+    const issue = vi.spyOn(test.token, 'issue')
+    const pending = test.notifier.notify(intent)
+    test.setNative(false)
+    await pending
+    expect(issue).not.toHaveBeenCalled()
+  })
+
+  it('does not sign a capability for a Linux service without actions', async () => {
+    const test = setup('desktop')
+    Object.assign(test.backend, { kind: 'linux-dbus', clickStatus: () => 'unsupported' })
+    const issue = vi.spyOn(test.token, 'issue')
+    await test.notifier.notify(intent)
+    expect(issue).not.toHaveBeenCalled()
+    expect(test.backend.show).toHaveBeenCalledWith(expect.objectContaining({ activationUrl: null }))
   })
 
   it('drops a launch target discovered missing during the first probe', async () => {

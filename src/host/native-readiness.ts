@@ -57,6 +57,8 @@ export function createNativeReadiness(backend: NotificationBackend | null, now: 
     backend === null ? { state: 'unavailable', reason: null } : UNCHECKED
   let nextOperation = 0
   let observedOperation = 0
+  let preferAfter = Number.NEGATIVE_INFINITY
+  const lostService = () => backend?.kind === 'linux-dbus' && backend.clickStatus?.() === 'pending'
 
   const observe = (operation: number, next: NativeObservation): void => {
     // A slow result from an older operation cannot overwrite newer evidence.
@@ -66,13 +68,14 @@ export function createNativeReadiness(backend: NotificationBackend | null, now: 
   }
 
   return {
-    snapshot: () => observation,
+    snapshot: () => (observation.state === 'ready' && lostService() ? UNCHECKED : observation),
+    preferDesktop: () => now() >= preferAfter,
     ensureAvailable(): Promise<BackendResult> {
       if (backend === null) return Promise.resolve(MISSING)
       if (pendingProbe !== undefined) return pendingProbe
       if (
         lastProbe !== undefined &&
-        (lastProbe.result.ok || now() - lastProbe.atMs < PROBE_RETRY_MS)
+        (lastProbe.result.ok ? !lostService() : now() - lastProbe.atMs < PROBE_RETRY_MS)
       ) {
         return Promise.resolve(lastProbe.result)
       }
@@ -98,6 +101,10 @@ export function createNativeReadiness(backend: NotificationBackend | null, now: 
       const operation = ++nextOperation
       try {
         const result = await backend.show(item)
+        if (operation >= observedOperation && backend.kind === 'linux-dbus') {
+          if (result.ok) preferAfter = Number.NEGATIVE_INFINITY
+          else if (!ITEM_FAILURES.has(result.reason)) preferAfter = now() + PROBE_RETRY_MS
+        }
         if (result.ok) observe(operation, READY)
         else if (BACKEND_FAILURES.has(result.reason)) {
           observe(operation, { state: 'unavailable', reason: result.reason })
@@ -106,6 +113,8 @@ export function createNativeReadiness(backend: NotificationBackend | null, now: 
         }
         return result
       } catch (error) {
+        if (operation >= observedOperation && backend.kind === 'linux-dbus')
+          preferAfter = now() + PROBE_RETRY_MS
         observe(operation, UNCHECKED)
         throw error
       }

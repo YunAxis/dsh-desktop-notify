@@ -26,6 +26,7 @@ function setup(kind: NotificationBackend['kind'] = 'win32-toast') {
   const backend = { kind, probe, show, dispose: async () => undefined }
   let now = 0
   return {
+    backend,
     native: createNativeReadiness(backend, () => now),
     probe,
     show,
@@ -75,6 +76,27 @@ describe('native readiness', () => {
     expect(await t.native.show(ITEM)).toEqual({ ok: true })
     expect(t.native.snapshot()).toEqual({ state: 'ready', reason: null })
     expect(t.probe).toHaveBeenCalledTimes(1)
+  })
+
+  it('reprobes on a Linux owner change and cools down after a failed display', async () => {
+    const t = setup('linux-dbus')
+    const click = vi.fn(() => 'ready')
+    Object.assign(t.backend, { clickStatus: click })
+    await t.native.ensureAvailable()
+    click.mockReturnValue('pending')
+    expect(t.native.snapshot().state).toBe('unchecked')
+    expect(t.probe).toHaveBeenCalledOnce()
+    await t.native.ensureAvailable()
+    expect(t.probe).toHaveBeenCalledTimes(2)
+    click.mockReturnValue('ready')
+    t.show.mockResolvedValue({ ok: false, reason: 'notify-rejected' })
+    await t.native.show(ITEM)
+    expect(t.native.preferDesktop()).toBe(false)
+    // An explicitly native-only user still has a display path during cooldown.
+    expect((await t.native.ensureAvailable()).ok).toBe(true)
+    t.advance(60_000)
+    expect(t.native.preferDesktop()).toBe(true)
+    expect(t.probe).toHaveBeenCalledTimes(2)
   })
 
   it('uses unchecked for failures that do not prove a backend-wide blocker', async () => {

@@ -76,9 +76,9 @@ export type BackendResult = BackendSuccess | BackendFailure
 /**
  * One platform notification service.
  *
- * `probe()` is a cheap availability check used by the startup self-check; it
- * never throws. `show()` may reject only for a bug, and the notifier treats a
- * rejection as a dropped native delivery.
+ * A delivery requests `probe()` on demand. Self-checks and status reports
+ * read existing observations instead of touching the OS. A `show()` rejection
+ * is treated as a dropped native delivery.
  */
 export interface NotificationBackend {
   readonly kind: 'win32-toast' | 'linux-dbus'

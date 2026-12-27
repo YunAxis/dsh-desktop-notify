@@ -38,6 +38,8 @@ export interface NativePort {
   readonly backend: NotificationBackend | null
   /** Whether the current deployment or earlier remote traffic blocks native fallback. */
   fallbackBlocked(): boolean
+  /** After a failed native show, keep a usable desktop page for the next event. */
+  preferDesktop?(): boolean
   /** Read or perform the delivery probe, independently of show observations. */
   ensureAvailable(): Promise<BackendResult>
   /** Show once and record what the backend actually reported. */
@@ -106,7 +108,7 @@ type Resolution =
   | {
       readonly kind: 'native'
       readonly intent: NotificationIntent
-      readonly item: NotificationItem
+      readonly prepared: PreparedDelivery
       readonly backend: NotificationBackend
       readonly laneReason: NativeReason
     }
@@ -170,11 +172,8 @@ function activationUrlFor(
   intent: NotificationIntent,
   backend: NotificationBackend,
 ): string | null {
-  // A Windows Desktop toast must not open the default browser. The shell's
-  // only registered entrance is `dsh://open`; page-level notifications are
-  // the primary desktop path, so this is the no-page fallback. When the
-  // entrance is known to be missing the toast still displays without one:
-  // a launch that cannot work only pretends the click is alive.
+  if (intent.target.kind === 'none') return null
+  if (backend.kind === 'linux-dbus' && backend.clickStatus?.() === 'unsupported') return null
   if (deps.runtime() === 'desktop' && backend.kind === 'win32-toast') {
     return backend.launchStatus?.() === 'unavailable' ? null : DESKTOP_OPEN_URL
   }
@@ -184,13 +183,11 @@ function activationUrlFor(
 
 async function showNative(
   deps: NotifierDeps,
-  intent: NotificationIntent,
-  item: NotificationItem,
-  backend: NotificationBackend,
-  laneReason: NativeReason,
+  delivery: Extract<Resolution, { kind: 'native' }>,
   options: NotifyOptions | undefined,
+  probe: BackendResult,
 ): Promise<BackendResult> {
-  const probe = await deps.native.ensureAvailable()
+  const { intent, backend, prepared, laneReason } = delivery
   // A shared probe may outlive the plugin or the user's permission to send.
   if (deps.isDisposed?.()) {
     deps.metrics.increment('dropped')
@@ -223,17 +220,18 @@ async function showNative(
     }
     deps.log.warn({ reason: probe.reason, lane: laneReason }, 'delivery.native-probe-failed')
   }
-  // The first Windows probe is what learns whether `dsh://` exists. The item
-  // was assembled before that probe, so re-read the status here and drop a
-  // now-known-dead launch target without dropping the toast itself.
-  const shownItem =
-    deps.runtime() === 'desktop' &&
-    backend.kind === 'win32-toast' &&
-    item.activationUrl === DESKTOP_OPEN_URL &&
-    backend.launchStatus?.() === 'unavailable'
-      ? { ...item, activationUrl: null }
-      : item
-  const result = await deps.native.show(shownItem)
+  let activationUrl: string | null
+  try {
+    activationUrl = activationUrlFor(deps, intent, backend)
+  } catch {
+    deps.metrics.increment('dropped')
+    deps.log.warn({ reason: 'origin-unavailable' }, 'delivery.native-failed')
+    return { ok: false, reason: 'origin-unavailable' }
+  }
+  const item = nativeItem(intent, prepared, activationUrl, deps.iconPath)
+  const result = await deps.native
+    .show(item)
+    .catch(() => ({ ok: false, reason: 'show-failed' }) as const)
   if (!result.ok) {
     deps.metrics.increment('dropped')
     deps.log.warn(
@@ -307,17 +305,22 @@ function sendBrowser(
   return { lane: 'browser', delivered: true }
 }
 
-/**
- * Decide one intent's lane.
- *
- * Everything up to the native show happens here, once: the browser lane is
- * delivered, and every refusal returns an outcome. A native result leaves the
- * show to the caller, because `notify()` awaits it while `enqueue()` does not.
- */
+/** Only a Linux default action is a body click. A Windows button is not a substitute. */
+function preferDesktop(deps: NotifierDeps, probe?: BackendResult): boolean {
+  const { backend } = deps.native
+  if (!deps.config.native || backend?.kind !== 'linux-dbus' || probe?.ok === false) return false
+  if (deps.native.preferDesktop?.() === false) return false
+  const click = backend.clickStatus?.()
+  return click === 'ready' || (click === 'pending' && probe === undefined)
+}
+
+/** A desktop candidate is provisional until its on-demand probe completes. */
 function resolve(
   deps: NotifierDeps,
   intent: NotificationIntent,
   options: NotifyOptions | undefined,
+  probe?: BackendResult,
+  prepared?: PreparedDelivery,
 ): Resolution {
   if (deps.isDisposed?.()) {
     return { kind: 'done', outcome: { lane: 'silent', delivered: false, reason: 'unloaded' } }
@@ -330,8 +333,10 @@ function resolve(
       outcome: { lane: 'silent', delivered: false, reason: 'kind-disabled' },
     }
   }
+  const runtime = deps.runtime()
   const lane = decideLane({
-    runtime: deps.runtime(),
+    runtime,
+    preferDesktopNative: runtime === 'desktop' && deps.config.browser && preferDesktop(deps, probe),
     sessionId: sessionIdOf(intent.target),
     ...(intent.sessionIds === undefined ? {} : { sessionIds: intent.sessionIds }),
     mode: setting.silence,
@@ -355,13 +360,16 @@ function resolve(
     return { kind: 'done', outcome: { lane: 'browser', delivered: false, reason: lane.reason } }
   }
 
-  const prepared = prepare(deps)
-
   if (lane.kind === 'browser') {
-    return { kind: 'done', outcome: sendBrowser(deps, intent, prepared, lane.pageId) }
+    return {
+      kind: 'done',
+      outcome: sendBrowser(deps, intent, prepared ?? prepare(deps), lane.pageId),
+    }
   }
 
-  deps.log.debug({ lane: 'native', reason: lane.reason, kind: intent.kind }, 'lane.decided')
+  if (lane.reason !== 'desktop-actions' || probe !== undefined) {
+    deps.log.debug({ lane: 'native', reason: lane.reason, kind: intent.kind }, 'lane.decided')
+  }
   if (!deps.config.native) {
     deps.metrics.increment('dropped')
     deps.log.warn({ reason: 'native-disabled' }, 'delivery.native-disabled')
@@ -380,22 +388,31 @@ function resolve(
     }
   }
 
-  let activationUrl: string | null = null
-  if (intent.target.kind !== 'none') {
-    try {
-      activationUrl = activationUrlFor(deps, intent, backend)
-    } catch {
-      deps.metrics.increment('dropped')
-      deps.log.warn({ reason: 'origin-unavailable' }, 'delivery.native-failed')
-      return {
-        kind: 'done',
-        outcome: { lane: 'native', delivered: false, reason: 'origin-unavailable' },
-      }
-    }
+  return {
+    kind: 'native',
+    intent,
+    prepared: prepared ?? prepare(deps),
+    backend,
+    laneReason: lane.reason,
   }
+}
 
-  const item = nativeItem(intent, prepared, activationUrl, deps.iconPath)
-  return { kind: 'native', intent, item, backend, laneReason: lane.reason }
+/** Re-select only before the first display attempt: never spill a failed show to another lane. */
+async function deliverNative(
+  deps: NotifierDeps,
+  candidate: Extract<Resolution, { kind: 'native' }>,
+  options: NotifyOptions | undefined,
+): Promise<NotifyOutcome> {
+  const probe = await deps.native.ensureAvailable()
+  const resolved =
+    candidate.laneReason === 'desktop-actions'
+      ? resolve(deps, candidate.intent, options, probe, candidate.prepared)
+      : candidate
+  if (resolved.kind === 'done') return resolved.outcome
+  const shown = await showNative(deps, resolved, options, probe)
+  return shown.ok
+    ? { lane: 'native', delivered: true }
+    : { lane: 'native', delivered: false, reason: shown.reason }
 }
 
 /** Build the notifier. */
@@ -404,17 +421,7 @@ export function createNotifier(deps: NotifierDeps): Notifier {
     async notify(intent, options) {
       const resolved = resolve(deps, intent, options)
       if (resolved.kind === 'done') return resolved.outcome
-      const shown = await showNative(
-        deps,
-        resolved.intent,
-        resolved.item,
-        resolved.backend,
-        resolved.laneReason,
-        options,
-      )
-      return shown.ok
-        ? { lane: 'native', delivered: true }
-        : { lane: 'native', delivered: false, reason: shown.reason }
+      return deliverNative(deps, resolved, options)
     },
 
     enqueue(intent, options) {
@@ -422,18 +429,11 @@ export function createNotifier(deps: NotifierDeps): Notifier {
       if (resolved.kind === 'done') {
         return { ...resolved.outcome, queued: resolved.outcome.delivered }
       }
-      void showNative(
-        deps,
-        resolved.intent,
-        resolved.item,
-        resolved.backend,
-        resolved.laneReason,
-        options,
-      ).catch((error: unknown) => {
+      void deliverNative(deps, resolved, options).catch((error: unknown) => {
         deps.metrics.increment('dropped')
         deps.log.warn(
           {
-            deliveryId: resolved.item.deliveryId,
+            deliveryId: resolved.prepared.deliveryId,
             error: error instanceof Error ? error.name : 'unknown',
           },
           'delivery.native-failed',
