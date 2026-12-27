@@ -179,12 +179,41 @@ function activateSetup(runtime: Runtime = 'web') {
 }
 
 describe('createActivateHandler', () => {
+  it('refuses indirect, cross-site or ambiguous activations before reserving the token', async () => {
+    const test = activateSetup('desktop')
+    const raw = test.token.issue({ kind: 'session', sessionId: 'session-a' })
+    for (const [headers, extra] of [
+      [{ 'x-forwarded-for': '192.0.2.1' }, ''],
+      [{ 'sec-fetch-site': 'cross-site' }, ''],
+      [{ host: 'foreign.invalid' }, ''],
+      [{}, '&t=another'],
+      [{}, '&extra=1'],
+    ] as const) {
+      const response = new FakeResponse()
+      await test.handler(
+        fakeRequest({
+          url: `/dnotify/activate?t=${raw}${extra}`,
+          method: 'POST',
+          headers: { host: '127.0.0.1:3080', ...headers },
+        }),
+        response.asResponse(),
+      )
+      expect(response.statusCode).toBe(403)
+    }
+    expect(test.launcher.open).not.toHaveBeenCalled()
+    expect(test.token.consume(raw).ok).toBe(true)
+  })
+
   it('reports opened when no page is attached', async () => {
     const test = activateSetup()
     const raw = test.token.issue({ kind: 'session', sessionId: 'session-a' })
     const response = new FakeResponse()
     await test.handler(
-      fakeRequest({ url: `/dnotify/activate?t=${raw}`, method: 'POST' }),
+      fakeRequest({
+        url: `/dnotify/activate?t=${raw}`,
+        method: 'POST',
+        headers: { host: '127.0.0.1:3080' },
+      }),
       response.asResponse(),
     )
     expect(response.statusCode).toBe(200)
@@ -206,7 +235,11 @@ describe('createActivateHandler', () => {
     const raw = test.token.issue({ kind: 'session', sessionId: 'session-a' })
     const response = new FakeResponse()
     await test.handler(
-      fakeRequest({ url: `/dnotify/activate?t=${raw}`, method: 'POST' }),
+      fakeRequest({
+        url: `/dnotify/activate?t=${raw}`,
+        method: 'POST',
+        headers: { host: '127.0.0.1:3080' },
+      }),
       response.asResponse(),
     )
     expect(response.statusCode).toBe(200)
@@ -234,7 +267,11 @@ describe('createActivateHandler', () => {
     const raw = test.token.issue({ kind: 'session', sessionId: 'session-a' })
     const first = new FakeResponse()
     await test.handler(
-      fakeRequest({ url: `/dnotify/activate?t=${raw}`, method: 'POST' }),
+      fakeRequest({
+        url: `/dnotify/activate?t=${raw}`,
+        method: 'POST',
+        headers: { host: '127.0.0.1:3080' },
+      }),
       first.asResponse(),
     )
     expect(first.statusCode).toBe(503)
@@ -243,7 +280,11 @@ describe('createActivateHandler', () => {
     expect(test.launcher.open).toHaveBeenCalledWith('dsh://open')
     const replay = new FakeResponse()
     await test.handler(
-      fakeRequest({ url: `/dnotify/activate?t=${raw}`, method: 'POST' }),
+      fakeRequest({
+        url: `/dnotify/activate?t=${raw}`,
+        method: 'POST',
+        headers: { host: '127.0.0.1:3080' },
+      }),
       replay.asResponse(),
     )
     expect(replay.statusCode).toBe(409)
@@ -255,7 +296,11 @@ describe('createActivateHandler', () => {
     const raw = test.token.issue({ kind: 'session', sessionId: 'session-a' })
     const response = new FakeResponse()
     await test.handler(
-      fakeRequest({ url: `/dnotify/activate?t=${raw}`, method: 'POST' }),
+      fakeRequest({
+        url: `/dnotify/activate?t=${raw}`,
+        method: 'POST',
+        headers: { host: '127.0.0.1:3080' },
+      }),
       response.asResponse(),
     )
     expect(JSON.parse(response.body)).toEqual({ plan: 'focused', delivered: false })
@@ -266,13 +311,21 @@ describe('createActivateHandler', () => {
     const test = activateSetup()
     const missing = new FakeResponse()
     await test.handler(
-      fakeRequest({ url: '/dnotify/activate', method: 'POST' }),
+      fakeRequest({
+        url: '/dnotify/activate',
+        method: 'POST',
+        headers: { host: '127.0.0.1:3080' },
+      }),
       missing.asResponse(),
     )
     expect(missing.statusCode).toBe(403)
     const invalid = new FakeResponse()
     await test.handler(
-      fakeRequest({ url: '/dnotify/activate?t=ddn1.bad.bad', method: 'POST' }),
+      fakeRequest({
+        url: '/dnotify/activate?t=ddn1.bad.bad',
+        method: 'POST',
+        headers: { host: '127.0.0.1:3080' },
+      }),
       invalid.asResponse(),
     )
     expect(invalid.statusCode).toBe(403)
@@ -295,14 +348,22 @@ describe('createActivateHandler', () => {
     const raw = test.token.issue({ kind: 'session', sessionId: 'session-a' })
     const first = new FakeResponse()
     await handler(
-      fakeRequest({ url: `/dnotify/activate?t=${raw}`, method: 'POST' }),
+      fakeRequest({
+        url: `/dnotify/activate?t=${raw}`,
+        method: 'POST',
+        headers: { host: '127.0.0.1:3080' },
+      }),
       first.asResponse(),
     )
     expect(first.statusCode).toBe(500)
     // The token was released: the retry fails the same way, not as a replay.
     const second = new FakeResponse()
     await handler(
-      fakeRequest({ url: `/dnotify/activate?t=${raw}`, method: 'POST' }),
+      fakeRequest({
+        url: `/dnotify/activate?t=${raw}`,
+        method: 'POST',
+        headers: { host: '127.0.0.1:3080' },
+      }),
       second.asResponse(),
     )
     expect(second.statusCode).toBe(500)
@@ -314,13 +375,21 @@ describe('createActivateHandler', () => {
     const raw = test.token.issue({ kind: 'session', sessionId: 'session-a' })
     const first = new FakeResponse()
     await test.handler(
-      fakeRequest({ url: `/dnotify/activate?t=${raw}`, method: 'POST' }),
+      fakeRequest({
+        url: `/dnotify/activate?t=${raw}`,
+        method: 'POST',
+        headers: { host: '127.0.0.1:3080' },
+      }),
       first.asResponse(),
     )
     expect(first.statusCode).toBe(200)
     const replay = new FakeResponse()
     await test.handler(
-      fakeRequest({ url: `/dnotify/activate?t=${raw}`, method: 'POST' }),
+      fakeRequest({
+        url: `/dnotify/activate?t=${raw}`,
+        method: 'POST',
+        headers: { host: '127.0.0.1:3080' },
+      }),
       replay.asResponse(),
     )
     expect(replay.statusCode).toBe(409)

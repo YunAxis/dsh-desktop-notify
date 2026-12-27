@@ -404,7 +404,7 @@ export interface SelfCheckSnapshot {
 export interface RecentClick {
   readonly clickId: string
   readonly entry: ClickEntry
-  readonly result: AckResult
+  readonly result: AckResult | 'dispatched'
   readonly targetKind: TargetKind
   readonly pageId: string | null
   readonly atMs: number

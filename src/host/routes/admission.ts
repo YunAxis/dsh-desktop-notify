@@ -15,7 +15,9 @@ import { requestUrl, sendProblem } from './http.ts'
 
 /** Read `?t=` from the request target. */
 export function readToken(req: IncomingMessage): string | null {
-  const value = requestUrl(req).searchParams.get('t')
+  const params = requestUrl(req).searchParams
+  if (params.size !== 1) return null
+  const value = params.get('t')
   return value === null || value.length === 0 ? null : value
 }
 

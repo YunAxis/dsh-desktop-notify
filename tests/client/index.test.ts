@@ -10,7 +10,9 @@ const BROWSER_KEY = 'dsh-desktop-notify:browser-notifications:v1'
 
 afterEach(() => vi.unstubAllGlobals())
 
-function page(protocol: 'dsh-app:' | 'https:') {
+function page(protocol: 'dsh-app:' | 'https:', command = false) {
+  const openSession = vi.fn()
+  const endpoints: string[] = []
   const prefs = new Map([[BROWSER_KEY, 'false']])
   const storage = {
     getItem: (key: string) => prefs.get(key) ?? null,
@@ -28,6 +30,21 @@ function page(protocol: 'dsh-app:' | 'https:') {
   })
   const reports: PageReport[] = []
   const fetchImpl: typeof fetch = async (input, init) => {
+    endpoints.push(String(input))
+    if (command && String(input).startsWith('/dnotify/events?')) {
+      const id = new URL(String(input), 'https://example.org').searchParams.get('pageId')
+      const hello = { pageId: id, deliverySeq: 0, serverTimeMs: 1 }
+      const navigate = {
+        clickId: 'c_0123456789abcdef',
+        target: { kind: 'session', sessionId: 'precise-session' },
+        deepLink: '',
+        atMs: 2,
+      }
+      return new Response(
+        `event: hello\ndata: ${JSON.stringify(hello)}\n\nevent: navigate\ndata: ${JSON.stringify(navigate)}\n\n`,
+        { headers: { 'content-type': 'text/event-stream' } },
+      )
+    }
     if (String(input) === '/dnotify/pages/report') {
       reports.push(JSON.parse(String(init?.body)) as PageReport)
       return Response.json({ accepted: true })
@@ -52,11 +69,13 @@ function page(protocol: 'dsh-app:' | 'https:') {
       if (typeof cleanup === 'function') cleanups.push(() => cleanup())
       return () => undefined
     },
-    get: () => undefined,
+    get: (name) => (name === 'uiWorkspace' ? { openSession } : undefined),
     on: () => () => undefined,
   }
   apply(ctx)
   return {
+    openSession,
+    endpoints,
     notifications: notification,
     reports,
     setBrowser(value: boolean) {
@@ -76,6 +95,25 @@ function page(protocol: 'dsh-app:' | 'https:') {
 }
 
 describe('the page client notification permission', () => {
+  it.each(['dsh-app:', 'https:'] as const)(
+    'handles a native navigation only in the desktop renderer (%s)',
+    async (protocol) => {
+      const test = page(protocol, true)
+      try {
+        await vi.waitFor(() => expect(test.reports.length).toBeGreaterThan(0))
+        if (protocol === 'dsh-app:')
+          await vi.waitFor(() =>
+            expect(test.openSession).toHaveBeenCalledExactlyOnceWith('precise-session'),
+          )
+        else expect(test.openSession).not.toHaveBeenCalled()
+        expect(test.endpoints).not.toContain('/dnotify/raise')
+        expect(test.notifications.requestPermission).not.toHaveBeenCalled()
+      } finally {
+        test.dispose()
+      }
+    },
+  )
+
   it('warms up Electron on first opt-in after starting opted out', async () => {
     const test = page('dsh-app:')
     try {

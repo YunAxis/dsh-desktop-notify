@@ -81,6 +81,14 @@ describe('createNativeActivation', () => {
     })
   })
 
+  it('records a successful SSE write without claiming a UI confirmation', async () => {
+    const test = setup()
+    test.setOutcome({ kind: 'delivered', clickId: CLICK_ID, focused: true, pageId: 'renderer' })
+    const raw = test.token.issue({ kind: 'session', sessionId: 'session-a' })
+    await test.handler(activationUrl(raw))
+    expect(test.recordClick).toHaveBeenCalledWith(expect.objectContaining({ result: 'dispatched' }))
+  })
+
   it('records a window-only activation as focused', async () => {
     const test = setup()
     test.setOutcome({ kind: 'focused', clickId: CLICK_ID })

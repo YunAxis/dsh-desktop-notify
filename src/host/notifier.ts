@@ -24,6 +24,7 @@ import { CHATGPT_RELOGIN_KIND, EXTERNAL_KIND, type SilenceMode } from '../shared
 import type { ClickTarget } from '../shared/target.ts'
 import { type PluginConfig, readKindSetting } from './config.ts'
 import { DESKTOP_OPEN_URL } from './desktop.ts'
+import type { createDesktopActions } from './desktop-actions.ts'
 import type { LoggerLike } from './dsh.ts'
 import type { DeepLink } from './entry-url.ts'
 import type { Metrics } from './metrics.ts'
@@ -49,6 +50,7 @@ export interface NativePort {
 /** Dependencies of the notifier. */
 export interface NotifierDeps {
   readonly isDisposed?: () => boolean
+  readonly desktopActions?: Pick<ReturnType<typeof createDesktopActions>, 'issue' | 'forget'>
   readonly registry: PageRegistry
   readonly hub: SseHub
   readonly token: TokenService
@@ -175,7 +177,19 @@ function activationUrlFor(
   if (intent.target.kind === 'none') return null
   if (backend.kind === 'linux-dbus' && backend.clickStatus?.() === 'unsupported') return null
   if (deps.runtime() === 'desktop' && backend.kind === 'win32-toast') {
-    return backend.launchStatus?.() === 'unavailable' ? null : DESKTOP_OPEN_URL
+    const fallback = backend.launchStatus?.() === 'unavailable' ? null : DESKTOP_OPEN_URL
+    if (
+      intent.target.kind === 'url' ||
+      !deps.desktopActions ||
+      backend.clickStatus?.() === 'unsupported' ||
+      (intent.target.kind === 'page' && intent.target.page === 'settings-plugins')
+    )
+      return fallback
+    try {
+      return deps.desktopActions.issue(deps.origin(), intent.target) ?? fallback
+    } catch {
+      return fallback
+    }
   }
   const token = deps.token.issue(intent.target)
   return `${deps.origin().replace(/\/+$/, '')}/dnotify/activate?t=${encodeURIComponent(token)}`
@@ -232,6 +246,12 @@ async function showNative(
   const result = await deps.native
     .show(item)
     .catch(() => ({ ok: false, reason: 'show-failed' }) as const)
+  if (
+    activationUrl?.startsWith('dsh-notify:') &&
+    (!result.ok || backend.clickStatus?.() === 'failed')
+  ) {
+    deps.desktopActions?.forget(activationUrl)
+  }
   if (!result.ok) {
     deps.metrics.increment('dropped')
     deps.log.warn(

@@ -286,8 +286,8 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
       )
     },
     onNavigate: (command) => {
-      raiseDesktopWindow()
-      navigation.dispatch(command.target)
+      // The host already raised the window. Do not launch a second helper.
+      if (runtime === 'desktop' && !disposed) navigation.dispatch(command.target)
     },
   })
   requestReconnect = () => {
@@ -340,9 +340,8 @@ export async function presentDelivery(
 ): Promise<void> {
   // A newer local opt-out wins even if the host queued the delivery earlier.
   if (!enabled()) return
-  // The page path keeps the click handler in the page. On desktop this is the
-  // only path that can avoid opening a browser: Electron still shows the
-  // Notification, but the click stays in the page and can switch the session.
+  // Electron keeps page clicks in the renderer. Only Web can fall back to a
+  // service worker; native desktop actions arrive separately as navigation.
   const pageResult = pageNotifier.show(delivery)
   if (pageResult.shown) return
   const result =

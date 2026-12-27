@@ -98,6 +98,7 @@ function pageState(
 ): PageState {
   return {
     ...page,
+    hostDesktop: !awaitingReport && page.hostDesktop,
     focused: !awaitingReport && page.focused,
     browserReady: !awaitingReport && page.browserReady,
     focusGateEnabled: focusGateOverride ?? defaultFocusGateEnabled,
@@ -306,7 +307,7 @@ export class PageRegistry {
           pageId: page.pageId,
           receiverId: page.receiverId,
           access: page.access,
-          hostDesktop: page.hostDesktop,
+          hostDesktop: !page.awaitingReport && page.hostDesktop,
           focused: !page.awaitingReport && page.focused,
           sessionId: page.sessionId,
           lastSeenMs: page.lastSeenMs,
@@ -326,14 +327,14 @@ export class PageRegistry {
 
   hasAttachedDesktopPage(): boolean {
     for (const page of this.pages.values()) {
-      if (page.hostDesktop && page.streams > 0) return true
+      if (!page.awaitingReport && page.hostDesktop && page.streams > 0) return true
     }
     return false
   }
 
   /** Only the local Desktop renderer is available to a native click. */
   nativeDesktopPages(): readonly DeliveryPage[] {
-    return this.deliveryPages().filter((page) => page.hostDesktop === true)
+    return this.deliveryPages().filter((page) => page.hostDesktop === true && page.streams > 0)
   }
 
   /** Delivery candidate without applying silence. */

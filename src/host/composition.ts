@@ -31,6 +31,7 @@ import { isSupportedDshVersion } from './compat.ts'
 import { type PluginConfig, readKindSetting } from './config.ts'
 import { consumedLogPath } from './consumed-store.ts'
 import { currentRuntime, runtimeFromProfile } from './desktop.ts'
+import { createDesktopActions, createDesktopWake } from './desktop-actions.ts'
 import type { HostContext, LoggerLike } from './dsh.ts'
 import { buildDeepLink, type DeepLink } from './entry-url.ts'
 import { createFirefoxPrefManager } from './firefox-pref.ts'
@@ -229,7 +230,21 @@ async function assemble(
   const profileRuntime = runtimeFromProfile(ctx.get('profileContext'))
   const runtime = (): Runtime => profileRuntime ?? currentRuntime(registry)
   const launcher = createLauncher()
+  const windowRaiser = createWindowRaiser({
+    platform: process.platform,
+    launcher,
+    scriptPath: raiseWindowScriptPath(root),
+  })
+
+  const wake = createDesktopWake(() => registry.hasAttachedDesktopPage())
+  const actions = createDesktopActions(token)
+  lifecycle.onStop(wake.dispose)
+  lifecycle.onStop(actions.clear)
+  const nativeActionBlocked = () => lifecycle.stopped || !config.native || nativeFallbackBlocked()
   const activator = createActivator({
+    raiseWindow: () => windowRaiser.raise(),
+    waitForDesktop: wake.wait,
+    isInactive: nativeActionBlocked,
     registry,
     hub,
     deepLink,
@@ -256,16 +271,18 @@ async function assemble(
   const backend: NotificationBackend | null = selectBackend({
     activationOrigin: () => ctx.webServer.getOrigin(),
     onActivate: (url) =>
-      nativeActivation(url).catch((error: unknown) => {
-        logger.warn(
-          { error: error instanceof Error ? error.name : 'unknown' },
-          'native.activation-failed',
-        )
-        // An unexpected rejection leaves the activation state unknown. Keep the
-        // mapping so a later click can retry under the token journal instead of
-        // silently losing a still-visible notification.
-        return true
-      }),
+      nativeActionBlocked()
+        ? false
+        : nativeActivation(url).catch((error: unknown) => {
+            logger.warn(
+              { error: error instanceof Error ? error.name : 'unknown' },
+              'native.activation-failed',
+            )
+            // An unexpected rejection leaves the activation state unknown. Keep the
+            // mapping so a later click can retry under the token journal instead of
+            // silently losing a still-visible notification.
+            return true
+          }),
     onError: (reason) => {
       logger.warn({ reason }, 'native.error')
     },
@@ -284,6 +301,7 @@ async function assemble(
     return nativeReadiness.snapshot().state
   }
   const notifier = createNotifier({
+    desktopActions: actions,
     isDisposed: () => lifecycle.stopped,
     registry,
     hub,
@@ -326,12 +344,6 @@ async function assemble(
   const activateLimiter = createRateLimiter({ windowMs: 60_000, limit: 30 })
   const firefoxLimiter = createRateLimiter({ windowMs: 60_000, limit: 12 })
   const raiseLimiter = createRateLimiter({ windowMs: 60_000, limit: 30 })
-  const windowRaiser = createWindowRaiser({
-    platform: process.platform,
-    launcher,
-    scriptPath: raiseWindowScriptPath(root),
-  })
-
   const snapshot = (): StatusSnapshot => {
     const pages = registry.snapshot()
     const native = nativeReadiness.snapshot()
@@ -388,11 +400,18 @@ async function assemble(
       now,
     }),
     'uninstall-windows': createUninstallWindowsHandler({
-      unregister: async () => (await backend?.unregister?.()) === true,
+      unregister: async () => {
+        if (!(await backend?.unregister?.())) return false
+        actions.clear()
+        return true
+      },
     }),
     sw: createSwHandler(swLoader, logger),
     events: createEventsHandler(registry, hub, {
-      onAttached: () => startupReporter.pageAttached(),
+      onAttached: () => {
+        wake.changed()
+        startupReporter.pageAttached()
+      },
       wantsMarketReport: () => startupReporter.wantsMarketReport(),
     }),
     'pages-report': createPageReportHandler({
@@ -401,7 +420,10 @@ async function assemble(
       now,
       logger,
       nativeState,
-      onAttachedReport: () => startupReporter.pageReported(),
+      onAttachedReport: () => {
+        wake.changed()
+        startupReporter.pageReported()
+      },
     }),
     click: createClickHandler({
       token,
@@ -412,6 +434,8 @@ async function assemble(
       recordClick,
     }),
     activate: createActivateHandler({
+      blocked: nativeActionBlocked,
+      lookupAction: actions.lookup,
       token,
       activator,
       limiter: activateLimiter,

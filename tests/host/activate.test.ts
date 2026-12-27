@@ -132,6 +132,44 @@ describe('createActivator', () => {
     expect(test.hub.sendNavigate).toHaveBeenCalledTimes(1)
   })
 
+  it('does not reuse a desktop identity after a stream replacement during raise', async () => {
+    const test = setup('desktop')
+    attachPage(test.registry, 'desktop')
+    const pending = test.activator.activate(session, entry)
+    test.registry.detach(pageId)
+    test.registry.attach(pageId, true, 1)
+    expect((await pending).kind).toBe('focused')
+    expect(test.hub.sendNavigate).not.toHaveBeenCalled()
+    expect(test.registry.hasAttachedDesktopPage()).toBe(false)
+    expect(test.registry.nativeDesktopPages()).toEqual([])
+  })
+
+  it('uses a fresh renderer that reported during the raise, not a stale page id', async () => {
+    const test = setup('desktop')
+    const pending = test.activator.activate(session, entry)
+    attachPage(test.registry, 'desktop')
+    expect((await pending).kind).toBe('delivered')
+    expect(test.commands).toMatchObject([{ target: session }])
+    expect(test.launcher.open).toHaveBeenCalledOnce()
+  })
+
+  it('never navigates a replacement remote stream or an older concurrent click', async () => {
+    const test = setup('desktop')
+    attachPage(test.registry, 'desktop')
+    const slow = Promise.withResolvers<{ ok: true }>()
+    test.launcher.open.mockReturnValueOnce(slow.promise)
+    const first = test.activator.activate(session, entry)
+    const latest = { ...session, sessionId: 'latest' }
+    await test.activator.activate(latest, entry)
+    slow.resolve({ ok: true })
+    await first
+    expect(test.commands).toMatchObject([{ target: latest }])
+    const next = test.activator.activate(session, entry)
+    test.registry.attach(pageId, false)
+    await next
+    expect(test.commands).toHaveLength(1)
+  })
+
   it('raises the window only when the desktop has no page to deliver to', async () => {
     const test = setup('desktop')
     const outcome = await test.activator.activate(session, entry)
