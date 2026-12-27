@@ -12,8 +12,9 @@ afterEach(() => vi.unstubAllGlobals())
 
 function page(
   protocol: 'dsh-app:' | 'https:',
-  command: boolean | 'deliver' = false,
+  command: boolean | 'deliver' | 'online' = false,
   nativeOnly = false,
+  reportGate?: Promise<void>,
 ) {
   const openSession = vi.fn()
   const endpoints: string[] = []
@@ -39,6 +40,16 @@ function page(
     if (command && String(input).startsWith('/dnotify/events?')) {
       const id = new URL(String(input), 'https://example.org').searchParams.get('pageId')
       const hello = { pageId: id, deliverySeq: 0, serverTimeMs: 1 }
+      if (command === 'online') {
+        const body = new ReadableStream({
+          start(controller) {
+            controller.enqueue(
+              new TextEncoder().encode(`event: hello\ndata: ${JSON.stringify(hello)}\n\n`),
+            )
+          },
+        })
+        return new Response(body, { headers: { 'content-type': 'text/event-stream' } })
+      }
       const navigate = {
         clickId: 'c_0123456789abcdef',
         target: { kind: 'session', sessionId: 'precise-session' },
@@ -64,6 +75,7 @@ function page(
     }
     if (String(input) === '/dnotify/pages/report') {
       reports.push(JSON.parse(String(init?.body)) as PageReport)
+      if (reportGate) await reportGate
       return Response.json({
         accepted: true,
         ...(hostBrowserDisabled ? { hostBrowserDisabled } : {}),
@@ -200,7 +212,7 @@ describe('the page client notification permission', () => {
   )
 
   it('skips Electron permission on a native-only host until a current report allows it', async () => {
-    const test = page('dsh-app:', false, true)
+    const test = page('dsh-app:', 'online', true)
     try {
       await new Promise<void>((resolve) => setImmediate(resolve))
       expect(test.reports.length).toBeGreaterThan(0)
@@ -216,8 +228,39 @@ describe('the page client notification permission', () => {
     }
   })
 
+  it('does not warm up Electron from a delayed report after the initial stream was refused', async () => {
+    const ack = Promise.withResolvers<void>()
+    const test = page('dsh-app:', false, false, ack.promise)
+    try {
+      test.setBrowser(true)
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      ack.resolve()
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      expect(test.notifications.requestPermission).not.toHaveBeenCalled()
+    } finally {
+      test.dispose()
+    }
+  })
+
+  it('does not warm up Electron from a report acknowledged after its stream closed', async () => {
+    const ack = Promise.withResolvers<void>()
+    const test = page('dsh-app:', true, false, ack.promise)
+    try {
+      test.setBrowser(true)
+      // This stream ends immediately after hello and the navigation command.
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      expect(test.openSession).toHaveBeenCalledOnce()
+      expect(test.reports.at(-1)?.browserEnabled).toBeUndefined()
+      ack.resolve()
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      expect(test.notifications.requestPermission).not.toHaveBeenCalled()
+    } finally {
+      test.dispose()
+    }
+  })
+
   it('warms up Electron on first opt-in after starting opted out', async () => {
-    const test = page('dsh-app:')
+    const test = page('dsh-app:', 'online')
     try {
       expect(test.notifications.requestPermission).not.toHaveBeenCalled()
       test.setBrowser(true)

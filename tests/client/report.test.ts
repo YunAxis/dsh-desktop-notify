@@ -99,6 +99,18 @@ describe('postPageReport', () => {
   })
 
   it.each([
+    { hostBrowserDisabled: 'true' },
+    { hostBrowserDisabled: null },
+    { stream: 'disconnected' },
+    { reason: 'stale' },
+  ])('does not authorize Desktop warm-up with invalid report controls: %o', async (fields) => {
+    const fetchImpl = async () => response({ accepted: true, ...fields })
+    expect(await postPageReport({ ...report, runtime: 'desktop' }, { fetchImpl })).toEqual(
+      unconfirmed,
+    )
+  })
+
+  it.each([
     { access: 'other', native: 'ready' },
     { access: 'remote', native: 'other' },
     { access: 'remote' },

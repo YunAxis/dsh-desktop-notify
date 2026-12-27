@@ -116,14 +116,20 @@ export async function postPageReport(
     } = body as Record<string, unknown>
     const reconnect = stream === 'reconnect'
     if (accepted === false && reason === 'stale') return { status: 'stale', reconnect }
-    if (accepted !== true) return UNCONFIRMED
-    const diagnostics = diagnosticsOf(rawDiagnostics, report.runtime === 'desktop')
+    const desktop = report.runtime === 'desktop'
+    // Older hosts omit controls. Malformed controls cannot grant permission.
+    if (
+      accepted !== true ||
+      reason !== undefined ||
+      (stream !== undefined && !reconnect) ||
+      (desktop && hostBrowserDisabled !== undefined && hostBrowserDisabled !== true)
+    )
+      return UNCONFIRMED
+    const diagnostics = diagnosticsOf(rawDiagnostics, desktop)
     return {
       status: 'accepted',
       reconnect,
-      ...(report.runtime === 'desktop' && hostBrowserDisabled === true
-        ? { hostBrowserDisabled: true }
-        : {}),
+      ...(desktop && hostBrowserDisabled === true ? { hostBrowserDisabled: true } : {}),
       ...(diagnostics === undefined ? {} : { diagnostics }),
     }
   } catch {

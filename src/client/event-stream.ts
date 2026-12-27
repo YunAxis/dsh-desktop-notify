@@ -214,6 +214,7 @@ function connectionParser(run: Connection, options: EventStreamOptions, onTraffi
           return
         }
         case 'deliver': {
+          if (!run.greeted) return
           const delivery = parseDelivery(eventPayload(message))
           if (delivery === null) return
           onTraffic()
@@ -235,6 +236,7 @@ function connectionParser(run: Connection, options: EventStreamOptions, onTraffi
           return
         }
         case 'navigate': {
+          if (!run.greeted) return
           const command = parseNavigate(eventPayload(message))
           if (command === null) return
           onTraffic()

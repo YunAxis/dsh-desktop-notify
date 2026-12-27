@@ -202,6 +202,41 @@ describe('wire navigation', () => {
 })
 
 describe('createEventStream', () => {
+  it('ignores delivery and navigation until hello matches the requested page', async () => {
+    const pageId = 'p_0123456789abcdef'
+    const onDelivery = vi.fn()
+    const onNavigate = vi.fn()
+    const delivery = validDelivery()
+    const command = {
+      clickId: 'c_0123456789abcdef',
+      target: delivery.target,
+      deepLink: '',
+      atMs: 1,
+    }
+    const messages = `event: deliver\ndata: ${JSON.stringify(delivery)}\n\nevent: navigate\ndata: ${JSON.stringify(command)}\n\n`
+    const hello = (id: string) =>
+      `event: hello\ndata: ${JSON.stringify({ pageId: id, serverTimeMs: 1, deliverySeq: 0 })}\n\n`
+    const stream = createEventStream({
+      pageId,
+      document: new FakeDocument() as unknown as Document,
+      window: new FakeWindow() as unknown as Window,
+      fetchImpl: async () =>
+        new Response(streamOf(hello('p_1111111111111111'), messages, hello(pageId), messages), {
+          headers: SSE_HEADERS,
+        }),
+      onDelivery,
+      onNavigate,
+    })
+    stream.start()
+    try {
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      expect(onDelivery).toHaveBeenCalledExactlyOnceWith(delivery)
+      expect(onNavigate).toHaveBeenCalledExactlyOnceWith(command)
+    } finally {
+      stream.dispose()
+    }
+  })
+
   it('negotiates checks, requires a valid hello and cancels a check with its stream', async () => {
     const pageId = 'p_0123456789abcdef'
     const check = { checkId: 'b'.repeat(32) }

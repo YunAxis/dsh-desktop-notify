@@ -135,12 +135,14 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
       void postPageReport(report, { keepalive }).then((result) => {
         if (disposed || keepalive) return
         if (pipeline.receive(report.seq, result)) requestReconnect()
-        // Only the latest accepted report can authorize the one-time Electron warm-up.
+        // Hello re-announces presence. A pre-handshake or disconnected report
+        // cannot authorize an Electron prompt for an unusable stream.
         if (
           result.status === 'accepted' &&
           !result.reconnect &&
           !result.hostBrowserDisabled &&
-          report.seq === presence.seq
+          report.seq === presence.seq &&
+          pipeline.get().connection === 'online'
         )
           prepareDesktopPermission()
       })
