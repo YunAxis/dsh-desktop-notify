@@ -39,6 +39,7 @@ import { createLauncher } from './launcher.ts'
 import { ClickLedger, type ClickRecord, targetKindOfDetail } from './ledger.ts'
 import { HostLifecycle } from './lifecycle.ts'
 import { createSafeLogger } from './logger.ts'
+import { startMcpNotices } from './mcp-notices.ts'
 import { Metrics } from './metrics.ts'
 import type { NotificationBackend } from './native/backend.ts'
 import { selectBackend } from './native/select.ts'
@@ -326,12 +327,19 @@ async function assemble(
     now,
   })
   lifecycle.onStop(() => chatGptRelogin.dispose())
+  const browserPageReady = () => registry.bestPage() !== undefined
+  const mcpPageReported = startMcpNotices(ctx, {
+    enabled: () => config.activeIntegrations,
+    waitingForPage: () => config.browser && !browserPageReady(),
+    notifier,
+    logger,
+  })
   const startupReporter = createStartupReporter({
     ctx,
     notifier,
     logger,
     browserEnabled: () => config.browser,
-    browserPageReady: () => registry.bestPage() !== undefined,
+    browserPageReady,
     integrationsEnabled: () =>
       config.activeIntegrations && readKindSetting(config, 'startup').enabled,
     hasPage: () => registry.deliveryPages().some((page) => page.streams > 0),
@@ -411,6 +419,7 @@ async function assemble(
       onAttached: () => {
         wake.changed()
         startupReporter.pageAttached()
+        mcpPageReported()
       },
       wantsMarketReport: () => startupReporter.wantsMarketReport(),
     }),
@@ -426,6 +435,7 @@ async function assemble(
       onAttachedReport: () => {
         wake.changed()
         startupReporter.pageReported()
+        mcpPageReported()
       },
     }),
     click: createClickHandler({

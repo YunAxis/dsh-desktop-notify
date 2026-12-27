@@ -49,8 +49,15 @@ export const EXTERNAL_KIND = 'external' as const
 /** The optional account integration is not a per-kind setting or an API push. */
 export const CHATGPT_RELOGIN_KIND = 'chatgpt-relogin' as const
 
+/** Connection failures come from the optional MCP manager integration. */
+export const MCP_FAILURE_KIND = 'mcp-failure' as const
+
 /** The kind of a DSH event, active integration, or external push. */
-export type IntentKind = NotificationKind | typeof CHATGPT_RELOGIN_KIND | typeof EXTERNAL_KIND
+export type IntentKind =
+  | NotificationKind
+  | typeof CHATGPT_RELOGIN_KIND
+  | typeof MCP_FAILURE_KIND
+  | typeof EXTERNAL_KIND
 
 /** One row of the per-kind configuration. */
 export interface KindSetting {

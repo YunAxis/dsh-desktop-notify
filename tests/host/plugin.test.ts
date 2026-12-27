@@ -282,6 +282,7 @@ describe('plugin load', () => {
         'tools/result',
         'credentials/record-updated',
         'credentials/reference-updated',
+        'mcp-manager/status',
       ]),
     )
     expect(test.events.filter((event) => event === 'tools/execute')).toHaveLength(2)

@@ -20,7 +20,12 @@ import { decideLane, type NativeReason } from '../domain/lane.ts'
 import type { NotificationIntent } from '../domain/notification.ts'
 import type { Delivery, Runtime } from '../shared/contract.ts'
 import { type DeliveryId, makeDeliveryId } from '../shared/ids.ts'
-import { CHATGPT_RELOGIN_KIND, EXTERNAL_KIND, type SilenceMode } from '../shared/kinds.ts'
+import {
+  CHATGPT_RELOGIN_KIND,
+  EXTERNAL_KIND,
+  MCP_FAILURE_KIND,
+  type SilenceMode,
+} from '../shared/kinds.ts'
 import type { ClickTarget } from '../shared/target.ts'
 import { type PluginConfig, readKindSetting } from './config.ts'
 import { DESKTOP_OPEN_URL } from './desktop.ts'
@@ -124,7 +129,7 @@ function settingFor(
   intent: NotificationIntent,
   options: NotifyOptions | undefined,
 ): EffectiveSetting {
-  if (intent.kind === CHATGPT_RELOGIN_KIND) {
+  if (intent.kind === CHATGPT_RELOGIN_KIND || intent.kind === MCP_FAILURE_KIND) {
     return { enabled: config.activeIntegrations, silence: 'never' }
   }
   if (intent.kind === EXTERNAL_KIND) {

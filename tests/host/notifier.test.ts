@@ -142,6 +142,26 @@ function attach(registry: PageRegistry, sessionId: string | null, focused = true
 }
 
 describe('createNotifier', () => {
+  it('gates MCP failures on active integrations, not API access, startup or focus', async () => {
+    const test = setup('web', {
+      api: false,
+      silence: 'tab',
+      kindSettings: normalizeKindSettings([{ kind: 'startup', enabled: false }]),
+    })
+    attach(test.registry, 'session-a')
+    const notice = {
+      ...intent,
+      kind: 'mcp-failure',
+      target: { kind: 'page', page: 'plugins' },
+    } as const
+    expect(await test.notifier.notify(notice)).toEqual({ lane: 'browser', delivered: true })
+    test.settings.activeIntegrations = false
+    expect(await test.notifier.notify(notice, { skipKindSetting: true })).toMatchObject({
+      reason: 'kind-disabled',
+    })
+    expect(test.hub.send).toHaveBeenCalledOnce()
+  })
+
   it('delivers the relogin integration regardless of focus and external API settings', async () => {
     const test = setup('web', { api: false, silence: 'tab' })
     attach(test.registry, 'session-a')
@@ -272,14 +292,15 @@ describe('createNotifier', () => {
     expect(test.backend.show).not.toHaveBeenCalled()
   })
 
-  it.each(['kind', 'integration', 'dispose'])(
+  it.each(['kind', 'integration', 'mcp', 'dispose'])(
     'cancels a pending native delivery on %s shutdown',
     async (gate) => {
       const test = setup()
+      const mcp = { ...intent, kind: 'mcp-failure' } as const
       const pending = test.notifier.notify(
-        gate === 'integration' ? buildChatGptReloginNotice() : intent,
+        gate === 'integration' ? buildChatGptReloginNotice() : gate === 'mcp' ? mcp : intent,
       )
-      if (gate === 'integration') test.settings.activeIntegrations = false
+      if (gate === 'integration' || gate === 'mcp') test.settings.activeIntegrations = false
       else if (gate === 'dispose') test.dispose()
       else
         test.settings.kindSettings = normalizeKindSettings([{ kind: intent.kind, enabled: false }])

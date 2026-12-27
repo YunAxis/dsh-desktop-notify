@@ -17,7 +17,12 @@
  */
 
 import { LIMITS } from '../shared/contract.ts'
-import { CHATGPT_RELOGIN_KIND, type IntentKind, type NotificationKind } from '../shared/kinds.ts'
+import {
+  CHATGPT_RELOGIN_KIND,
+  type IntentKind,
+  MCP_FAILURE_KIND,
+  type NotificationKind,
+} from '../shared/kinds.ts'
 import { CHATGPT_SUB_PAGE, type ClickTarget } from '../shared/target.ts'
 
 export { NOTIFICATION_KINDS, type NotificationKind } from '../shared/kinds.ts'
@@ -183,6 +188,60 @@ export function buildChatGptReloginNotice(): NotificationIntent {
     title: '🔑 DSH ChatGPT账户 需要重新登录',
     body: '点击跳转dsh-chatgpt-sub重新绑定 ChatGPT 订阅',
     target: { kind: 'page', page: CHATGPT_SUB_PAGE },
+  }
+}
+
+interface ConnectionStatus {
+  readonly state: string
+  readonly reason?: string | undefined
+}
+
+// Missing authorization also describes a new connector or a deliberate sign-out.
+function mcpFailureLabel({ state, reason }: ConnectionStatus): string | null {
+  if (state === 'waiting-credentials') return '缺少凭据'
+  if (state === 'waiting-authorization') {
+    switch (reason) {
+      case 'expired':
+        return '授权已过期'
+      case 'binding':
+        return '授权与服务器不匹配'
+      case 'scope':
+        return '授权范围不足'
+      case 'rejected':
+        return '授权被拒绝'
+      default:
+        return null
+    }
+  }
+  if (state !== 'failed') return null
+  switch (reason) {
+    case 'load':
+      return '加载失败'
+    case 'cleanup':
+      return '连接清理失败'
+    case 'unclosed-generation':
+      return '上次连接未关闭'
+    case 'gave-up':
+      return '已达重试上限'
+    case 'reconnect-disabled':
+      return '连接失败，未开启自动重连'
+    default:
+      return '连接失败'
+  }
+}
+
+/** A validated MCP key and fixed error category, never the upstream error text. */
+export function buildMcpFailureNotice(
+  name: string,
+  status: ConnectionStatus,
+): NotificationIntent | null {
+  const label = mcpFailureLabel(status)
+  if (label === null) return null
+  return {
+    kind: MCP_FAILURE_KIND,
+    title: '⚠️ DSH MCP服务器无法连接',
+    body: `${name}：${label}`,
+    target: { kind: 'page', page: 'plugins' },
   }
 }
 
