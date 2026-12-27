@@ -43,6 +43,8 @@ class FakeWindow extends FakeTarget {}
 
 const encoder = new TextEncoder()
 const SSE_HEADERS = { 'content-type': 'text/event-stream; charset=utf-8' }
+const GREETING =
+  'event: hello\ndata: {"pageId":"p_0123456789abcdef","serverTimeMs":1,"deliverySeq":0}\n\n'
 
 function streamOf(...chunks: string[]): ReadableStream<Uint8Array> {
   return new ReadableStream({
@@ -202,6 +204,42 @@ describe('wire navigation', () => {
 })
 
 describe('createEventStream', () => {
+  it.each(['replaced', 'shutdown'])(
+    'ignores keepalives and %s before a matching hello',
+    async (reason) => {
+      const onBye = vi.fn()
+      const onPing = vi.fn()
+      const onHello = vi.fn()
+      const stream = createEventStream({
+        pageId: 'p_0123456789abcdef',
+        document: new FakeDocument() as unknown as Document,
+        window: new FakeWindow() as unknown as Window,
+        fetchImpl: async () =>
+          new Response(
+            streamOf(
+              GREETING.replace('p_0123456789abcdef', 'p_1111111111111111'),
+              `: ping\n\nevent: bye\ndata: ${JSON.stringify({ reason })}\n\n`,
+              GREETING,
+            ),
+            { headers: SSE_HEADERS },
+          ),
+        onHello,
+        onBye,
+        onPing,
+        onDelivery: vi.fn(),
+      })
+      stream.start()
+      try {
+        await new Promise<void>((resolve) => setImmediate(resolve))
+        expect(onPing).not.toHaveBeenCalled()
+        expect(onBye).not.toHaveBeenCalled()
+        expect(onHello).toHaveBeenCalledOnce()
+      } finally {
+        stream.dispose()
+      }
+    },
+  )
+
   it('ignores delivery and navigation until hello matches the requested page', async () => {
     const pageId = 'p_0123456789abcdef'
     const onDelivery = vi.fn()
@@ -335,16 +373,27 @@ describe('createEventStream', () => {
     }
   })
 
-  it.each(['headers', 'first bytes'] as const)(
+  it.each(['headers', 'first bytes', 'matching hello'] as const)(
     'bounds the wait for %s and reconnects',
     async (stall) => {
       vi.useFakeTimers()
       const cancelled = vi.fn()
-      const body = new ReadableStream({ cancel: cancelled })
+      const states = vi.fn()
+      const body = new ReadableStream({
+        start(controller) {
+          if (stall === 'matching hello') {
+            controller.enqueue(
+              encoder.encode(GREETING.replace('p_0123456789abcdef', 'p_1111111111111111')),
+            )
+            controller.enqueue(encoder.encode(': ping\n\n'))
+          }
+        },
+        cancel: cancelled,
+      })
       let signal: AbortSignal | null | undefined
       const fetchImpl = vi.fn((_input: RequestInfo | URL, init?: RequestInit) => {
         signal = init?.signal
-        if (stall === 'first bytes' && fetchImpl.mock.calls.length === 1) {
+        if (stall !== 'headers' && fetchImpl.mock.calls.length === 1) {
           return Promise.resolve(new Response(body, { headers: SSE_HEADERS }))
         }
         return new Promise<Response>((_resolve, reject) => {
@@ -359,6 +408,7 @@ describe('createEventStream', () => {
         document: new FakeDocument() as unknown as Document,
         window: new FakeWindow() as unknown as Window,
         onDelivery: vi.fn(),
+        onState: states,
         retryDelayMs: 1_000,
       })
       stream.start()
@@ -367,7 +417,8 @@ describe('createEventStream', () => {
         expect(signal?.aborted).toBe(false)
         await vi.advanceTimersByTimeAsync(1)
         expect(signal?.aborted).toBe(true)
-        if (stall === 'first bytes') expect(cancelled).toHaveBeenCalledOnce()
+        if (stall !== 'headers') expect(cancelled).toHaveBeenCalledOnce()
+        expect(states).toHaveBeenCalledExactlyOnceWith('closed')
         expect(body.locked).toBe(false)
         await vi.advanceTimersByTimeAsync(1_000)
         expect(fetchImpl).toHaveBeenCalledTimes(2)
@@ -386,6 +437,7 @@ describe('createEventStream', () => {
         controller.enqueue(
           encoder.encode(
             [
+              GREETING,
               'event: bye\ndata: {"reason":"shutdown"}\n\n',
               `event: deliver\ndata: ${JSON.stringify(validDelivery())}\n\n`,
             ].join(''),
@@ -495,7 +547,7 @@ describe('createEventStream', () => {
     const ping = vi.fn()
     const fetchImpl = vi.fn(
       async () =>
-        new Response(streamOf(': ping\n\nevent: bye\ndata: {"reason":"shutdown"}\n\n'), {
+        new Response(streamOf(GREETING, ': ping\n\nevent: bye\ndata: {"reason":"shutdown"}\n\n'), {
           status: 200,
           headers: SSE_HEADERS,
         }),
@@ -521,7 +573,7 @@ describe('createEventStream', () => {
     const fetchImpl = vi.fn(async () => {
       calls += 1
       if (calls === 1) {
-        return new Response(streamOf('event: bye\ndata: {"reason":"shutdown"}\n\n'), {
+        return new Response(streamOf(GREETING, 'event: bye\ndata: {"reason":"shutdown"}\n\n'), {
           status: 200,
           headers: SSE_HEADERS,
         })
@@ -554,7 +606,7 @@ describe('createEventStream', () => {
   it('does not retry after a replacement bye', async () => {
     const fetchImpl = vi.fn(
       async () =>
-        new Response(streamOf('event: bye\ndata: {"reason":"replaced"}\n\n'), {
+        new Response(streamOf(GREETING, 'event: bye\ndata: {"reason":"replaced"}\n\n'), {
           status: 200,
           headers: SSE_HEADERS,
         }),
@@ -583,7 +635,7 @@ describe('createEventStream', () => {
     const reasons: string[] = []
     const fetchImpl = vi.fn(
       async () =>
-        new Response(streamOf('event: bye\ndata: {"reason":"shutdown"}\n\n'), {
+        new Response(streamOf(GREETING, 'event: bye\ndata: {"reason":"shutdown"}\n\n'), {
           status: 200,
           headers: SSE_HEADERS,
         }),
@@ -748,7 +800,7 @@ describe('createEventStream', () => {
   it('does not resurrect a stream replaced by another tab', async () => {
     const fetchImpl = vi.fn(
       async () =>
-        new Response(streamOf('event: bye\ndata: {"reason":"replaced"}\n\n'), {
+        new Response(streamOf(GREETING, 'event: bye\ndata: {"reason":"replaced"}\n\n'), {
           status: 200,
           headers: SSE_HEADERS,
         }),
@@ -802,7 +854,7 @@ describe('createEventStream', () => {
           new Response(
             new ReadableStream({
               start(controller) {
-                controller.enqueue(encoder.encode(': ping\n\n'))
+                controller.enqueue(encoder.encode(GREETING))
               },
             }),
             { status: 200, headers: SSE_HEADERS },
