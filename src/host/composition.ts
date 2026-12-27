@@ -332,7 +332,7 @@ async function assemble(
     logger,
     browserEnabled: () => config.browser,
     browserPageReady: () => registry.bestPage() !== undefined,
-    marketLinkEnabled: () =>
+    integrationsEnabled: () =>
       config.activeIntegrations && readKindSetting(config, 'startup').enabled,
     hasPage: () => registry.deliveryPages().some((page) => page.streams > 0),
   })
