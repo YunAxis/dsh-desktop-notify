@@ -56,6 +56,8 @@ export interface NotificationIntent {
   readonly sessionIds?: readonly string[]
   readonly title: string
   readonly body: string
+  /** Host-only fallback when integrations are disabled before actual display. */
+  readonly unlinkedBody?: string
 }
 
 interface Template {

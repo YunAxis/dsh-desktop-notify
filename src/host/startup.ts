@@ -228,16 +228,18 @@ export function createStartupReporter(options: StartupReporterOptions): StartupR
     const resumable = integrationsEnabled() ? await optionalRead(500, resumableSessions) : 0
     if (disposed) return
     const linked = integrationsEnabled()
+    const unlinkedBody = startupBody(summary, null)
     const intent = buildNotification({
       kind: 'startup',
       sessionId: null,
       sessionTitle: null,
       detail: linked
         ? startupBody(summary, updatable, connectedServers(options.ctx), resumable)
-        : startupBody(summary, null),
+        : unlinkedBody,
       target: { kind: 'page', page: 'plugins' },
     })
-    void options.notifier.notify(intent).catch((error: unknown) => {
+    const brief = intent.body === unlinkedBody ? intent : { ...intent, unlinkedBody }
+    void options.notifier.notify(brief).catch((error: unknown) => {
       options.logger.error(
         { error: error instanceof Error ? error.name : 'unknown' },
         'startup.notify-failed',

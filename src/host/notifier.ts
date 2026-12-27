@@ -19,7 +19,7 @@
 import { decideLane, type NativeReason } from '../domain/lane.ts'
 import type { NotificationIntent } from '../domain/notification.ts'
 import { type DeliveryPage, isDeliverable } from '../domain/page-selection.ts'
-import { mutedReceiverOf } from '../domain/silence.ts'
+import { mutedReceiverOf, silenceReason } from '../domain/silence.ts'
 import type { Delivery, Runtime } from '../shared/contract.ts'
 import { type DeliveryId, makeDeliveryId } from '../shared/ids.ts'
 import {
@@ -158,19 +158,25 @@ function prepare(deps: NotifierDeps): PreparedDelivery {
   }
 }
 
+function displayBody(config: PluginConfig, intent: NotificationIntent): string {
+  return intent.unlinkedBody !== undefined && !config.activeIntegrations
+    ? intent.unlinkedBody
+    : intent.body
+}
+
 function nativeItem(
+  deps: NotifierDeps,
   intent: NotificationIntent,
   prepared: PreparedDelivery,
   activationUrl: string | null,
-  iconPath: string | null | undefined,
 ): NotificationItem {
   return {
     deliveryId: prepared.deliveryId,
     title: intent.title,
-    body: intent.body,
+    body: displayBody(deps.config, intent),
     tag: prepared.tag,
     activationUrl,
-    iconPath: iconPath ?? null,
+    iconPath: deps.iconPath ?? null,
     targetKind: intent.target.kind,
     createdAtMs: prepared.createdAtMs,
   }
@@ -202,35 +208,42 @@ function activationUrlFor(
   return `${deps.origin().replace(/\/+$/, '')}/dnotify/activate?t=${encodeURIComponent(token)}`
 }
 
+// A shared probe may outlive both permission to send and the original focus state.
+function recheckNative(
+  deps: NotifierDeps,
+  intent: NotificationIntent,
+  options: NotifyOptions | undefined,
+): NotifyOutcome | null {
+  const drop = (reason: string): NotifyOutcome => {
+    deps.metrics.increment('dropped')
+    deps.log.debug({ kind: intent.kind, reason }, 'delivery.native-dropped')
+    return { lane: 'native', delivered: false, reason }
+  }
+  if (deps.isDisposed?.()) return drop('unloaded')
+  const setting = settingFor(deps.config, intent, options)
+  if (!setting.enabled) return drop('kind-disabled')
+  if (deps.native.fallbackBlocked()) return drop('remote-native-blocked')
+  if (!deps.config.native) return drop('native-disabled')
+  if (setting.silence === 'never' || deps.runtime() !== 'desktop') return null
+  const reason = silenceReason(
+    {
+      mode: setting.silence,
+      sessionId: sessionIdOf(intent.target),
+      ...(intent.sessionIds === undefined ? {} : { sessionIds: intent.sessionIds }),
+      pages: deps.registry.deliveryPages(),
+      now: deps.now(),
+    },
+    true,
+  )
+  return reason === null ? null : { lane: 'silent', delivered: false, reason }
+}
+
 async function showNative(
   deps: NotifierDeps,
   delivery: Extract<Resolution, { kind: 'native' }>,
-  options: NotifyOptions | undefined,
   probe: BackendResult,
 ): Promise<BackendResult> {
   const { intent, backend, prepared, laneReason } = delivery
-  // A shared probe may outlive the plugin or the user's permission to send.
-  if (deps.isDisposed?.()) {
-    deps.metrics.increment('dropped')
-    return { ok: false, reason: 'unloaded' }
-  }
-  if (!settingFor(deps.config, intent, options).enabled) {
-    deps.metrics.increment('dropped')
-    return { ok: false, reason: 'kind-disabled' }
-  }
-  if (deps.native.fallbackBlocked()) {
-    deps.metrics.increment('dropped')
-    deps.log.debug(
-      { kind: intent.kind, reason: 'remote-native-blocked' },
-      'delivery.native-dropped',
-    )
-    return { ok: false, reason: 'remote-native-blocked' }
-  }
-  if (!deps.config.native) {
-    deps.metrics.increment('dropped')
-    deps.log.debug({ kind: intent.kind, reason: 'native-disabled' }, 'delivery.native-dropped')
-    return { ok: false, reason: 'native-disabled' }
-  }
   if (!probe.ok) {
     // An inconclusive Windows probe permits one show for this intent. An OS
     // setting, registration, or helper failure is not retried as a show.
@@ -249,7 +262,7 @@ async function showNative(
     deps.log.warn({ reason: 'origin-unavailable' }, 'delivery.native-failed')
     return { ok: false, reason: 'origin-unavailable' }
   }
-  const item = nativeItem(intent, prepared, activationUrl, deps.iconPath)
+  const item = nativeItem(deps, intent, prepared, activationUrl)
   const result = await deps.native
     .show(item)
     .catch(() => ({ ok: false, reason: 'show-failed' }) as const)
@@ -337,15 +350,17 @@ function sendBrowser(
     deliveryId: prepared.deliveryId,
     target: intent.target,
     title: intent.title,
-    body: intent.body,
+    body: displayBody(deps.config, intent),
     tag: prepared.tag,
     createdAtMs: prepared.createdAtMs,
     deepLink,
   }
   deps.log.debug({ lane: 'browser', pageId, kind: intent.kind }, 'lane.decided')
-  const sendResult = deps.hub.sendDelivery(pageId, delivery, () =>
-    canFlushBrowser(deps, intent, options, selected) ? delivery : null,
-  )
+  const sendResult = deps.hub.sendDelivery(pageId, delivery, () => {
+    if (!canFlushBrowser(deps, intent, options, selected)) return null
+    const body = displayBody(deps.config, intent)
+    return body === delivery.body ? delivery : { ...delivery, body }
+  })
   if (sendResult !== 'sent') {
     const reason =
       sendResult === 'missing'
@@ -465,12 +480,16 @@ async function deliverNative(
   options: NotifyOptions | undefined,
 ): Promise<NotifyOutcome> {
   const probe = await deps.native.ensureAvailable()
-  const resolved =
-    candidate.laneReason === 'desktop-actions'
-      ? resolve(deps, candidate.intent, options, probe, candidate.prepared)
-      : candidate
-  if (resolved.kind === 'done') return resolved.outcome
-  const shown = await showNative(deps, resolved, options, probe)
+  let delivery = candidate
+  if (candidate.laneReason === 'desktop-actions') {
+    const resolved = resolve(deps, candidate.intent, options, probe, candidate.prepared)
+    if (resolved.kind === 'done') return resolved.outcome
+    delivery = resolved
+  } else {
+    const refusal = recheckNative(deps, candidate.intent, options)
+    if (refusal) return refusal
+  }
+  const shown = await showNative(deps, delivery, probe)
   return shown.ok
     ? { lane: 'native', delivered: true }
     : { lane: 'native', delivered: false, reason: shown.reason }

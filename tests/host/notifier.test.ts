@@ -49,6 +49,14 @@ const intent: NotificationIntent = {
   body: '会话 的本轮回复已完成。',
 }
 
+const linkedStartup = {
+  kind: 'startup',
+  target: { kind: 'page', page: 'plugins' },
+  title: '启动简报',
+  body: '共有2个插件成功加载，1个mcp服务器已连接，0个插件运行异常，0个插件未启用',
+  unlinkedBody: '共有2个插件成功加载，0个插件运行异常，0个插件未启用',
+} as const
+
 function setup(
   runtime: Runtime = 'web',
   overrides: Partial<PluginConfig> = {},
@@ -209,6 +217,20 @@ describe('browser deliveries queued behind a slow stream', () => {
     }
   })
 
+  it('removes optional details when integration access changes before drain', async () => {
+    const test = blocked()
+    try {
+      await test.notifier.notify(linkedStartup)
+      test.settings.activeIntegrations = false
+      test.res.emit('drain')
+      expect(test.res.body).toContain(linkedStartup.unlinkedBody)
+      expect(test.res.body).not.toContain('mcp')
+      expect(test.res.body).not.toContain('unlinkedBody')
+    } finally {
+      test.stream.closeAll('shutdown')
+    }
+  })
+
   it('rechecks each pending source without losing permitted frames after a heartbeat', async () => {
     const test = blocked()
     try {
@@ -354,6 +376,48 @@ describe('createNotifier', () => {
     expect(test.ensureAvailable).not.toHaveBeenCalled()
     expect(issue).not.toHaveBeenCalled()
     expect(test.backend.show).not.toHaveBeenCalled()
+  })
+
+  it('drops linked details but keeps the base brief when integrations stop during a native probe', async () => {
+    const test = setup()
+    const sent = test.notifier.notify(linkedStartup)
+    test.settings.activeIntegrations = false
+    expect(await sent).toEqual({ lane: 'native', delivered: true })
+    expect(test.backend.show.mock.calls[0]?.[0]).toMatchObject({ body: linkedStartup.unlinkedBody })
+    expect(test.backend.show.mock.calls[0]?.[0]).not.toHaveProperty('unlinkedBody')
+  })
+
+  it('uses only the base brief on a page selected after the desktop probe loses actions', async () => {
+    const test = desktopWithActions()
+    const sent = test.notifier.notify(linkedStartup)
+    test.click.mockReturnValue('unsupported')
+    test.settings.activeIntegrations = false
+    expect(await sent).toEqual({ lane: 'browser', delivered: true })
+    expect(test.hub.send.mock.calls[0]?.[1]).toMatchObject({ body: linkedStartup.unlinkedBody })
+    expect(test.backend.show).not.toHaveBeenCalled()
+  })
+
+  it('silences a native-only notification if its desktop session gained focus during probing', async () => {
+    const test = setup('desktop', { browser: false })
+    const issue = vi.spyOn(test.token, 'issue')
+    const pending = test.notifier.notify(intent)
+    test.registry.attach(pageId, true)
+    test.registry.report(
+      pageId,
+      {
+        seq: 1,
+        focused: true,
+        visibility: 'visible',
+        sessionId: 'session-a',
+        path: '/',
+        runtime: 'desktop',
+      },
+      true,
+    )
+    expect(await pending).toEqual({ lane: 'silent', delivered: false, reason: 'watching-session' })
+    expect(issue).not.toHaveBeenCalled()
+    expect(test.backend.show).not.toHaveBeenCalled()
+    expect(test.hub.send).not.toHaveBeenCalled()
   })
 
   it('rechecks the boundary after waiting for the native backend probe', async () => {

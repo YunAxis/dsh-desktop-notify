@@ -257,6 +257,9 @@ describe('startup reporter', () => {
       expect(notify.mock.calls[0]?.[0].body).toBe(
         '共有2个插件成功加载，2个mcp服务器已连接，1个插件运行异常，2个插件未启用，3个插件可升级，1个中断会话可继续',
       )
+      expect(notify.mock.calls[0]?.[0].unlinkedBody).toBe(
+        '共有2个插件成功加载，1个插件运行异常，2个插件未启用',
+      )
       expect(closed).toHaveBeenCalledOnce()
       expect(decide).not.toHaveBeenCalled()
       expect(vi.getTimerCount()).toBe(0)
