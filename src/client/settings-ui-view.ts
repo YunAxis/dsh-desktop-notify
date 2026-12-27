@@ -32,6 +32,7 @@ import {
   KIND_LABELS,
   PERMISSION_STATUS,
   SETTINGS_COPY,
+  SILENCE_OPTIONS,
 } from './settings-ui-copy.ts'
 import type { FirefoxCompatibility, SettingsViewState } from './settings-ui-model.ts'
 import type { ReactLike } from './settings-ui-types.ts'
@@ -353,6 +354,7 @@ function renderKindRow(input: SettingsRenderInput, writable: boolean, row: KindS
         descriptionId,
         label: `${label}${typeof kindLabel === 'string' ? '的静默档' : resolveText({ zh: '的静默档', en: ' silence mode' })}`,
         value: silence,
+        options: SILENCE_OPTIONS,
         busyKey: `types:${kind}`,
         writable: writable && !isFixedNeverSilence(kind),
         busy: input.busy,
