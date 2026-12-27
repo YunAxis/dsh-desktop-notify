@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 苏拾柒 and 沐云Mvyvn
 
-import type { NativePipelineState } from '../shared/contract.ts'
+import type { NativePipelineState, PagePipelineDiagnostics } from '../shared/contract.ts'
 import type { BackendResult, NotificationBackend, NotificationItem } from './native/backend.ts'
 
 /** Failed probes retry on demand after cooldown; status never schedules a probe. */
@@ -47,6 +47,25 @@ async function probeBackend(backend: NotificationBackend): Promise<BackendResult
 /** A Windows probe exception is inconclusive: this intent may still try a show. */
 export function isInconclusiveProbe(backend: NotificationBackend, reason: string): boolean {
   return backend.kind === 'win32-toast' && reason === 'probe-failed'
+}
+
+/** Describe the best available gesture; a registered handler is not an OS click receipt. */
+export function desktopClick(
+  backend: NotificationBackend | null,
+): PagePipelineDiagnostics['desktopClick'] {
+  const click = backend?.clickStatus?.()
+  if (backend?.kind === 'linux-dbus') {
+    if (click === 'ready') return 'action'
+    if (click === 'unsupported') return 'display'
+  } else if (backend?.kind === 'win32-toast') {
+    // The first eligible action registers on demand. Describe the gesture
+    // conditionally without treating pending registration as a successful probe.
+    if (click === 'ready' || click === 'pending') return 'button'
+    if (click === 'failed' || click === 'unsupported') {
+      return backend.launchStatus?.() === 'available' ? 'window' : 'display'
+    }
+  }
+  return undefined
 }
 
 /** Share on-demand probes while tracking the backend's latest display evidence separately. */

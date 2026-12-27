@@ -10,10 +10,11 @@ const BROWSER_KEY = 'dsh-desktop-notify:browser-notifications:v1'
 
 afterEach(() => vi.unstubAllGlobals())
 
-function page(protocol: 'dsh-app:' | 'https:', command = false) {
+function page(protocol: 'dsh-app:' | 'https:', command = false, nativeOnly = false) {
   const openSession = vi.fn()
   const endpoints: string[] = []
-  const prefs = new Map([[BROWSER_KEY, 'false']])
+  let hostBrowserDisabled = nativeOnly
+  const prefs = new Map([[BROWSER_KEY, String(nativeOnly)]])
   const storage = {
     getItem: (key: string) => prefs.get(key) ?? null,
     setItem: (key: string, value: string) => prefs.set(key, value),
@@ -47,7 +48,10 @@ function page(protocol: 'dsh-app:' | 'https:', command = false) {
     }
     if (String(input) === '/dnotify/pages/report') {
       reports.push(JSON.parse(String(init?.body)) as PageReport)
-      return Response.json({ accepted: true })
+      return Response.json({
+        accepted: true,
+        ...(hostBrowserDisabled ? { hostBrowserDisabled } : {}),
+      })
     }
     return new Response(null, { status: 401 })
   }
@@ -78,6 +82,10 @@ function page(protocol: 'dsh-app:' | 'https:', command = false) {
     endpoints,
     notifications: notification,
     reports,
+    enableHostBrowser() {
+      hostBrowserDisabled = false
+      window.dispatchEvent(new Event('focus'))
+    },
     setBrowser(value: boolean) {
       prefs.set(BROWSER_KEY, String(value))
       window.dispatchEvent(
@@ -114,6 +122,23 @@ describe('the page client notification permission', () => {
     },
   )
 
+  it('skips Electron permission on a native-only host until a current report allows it', async () => {
+    const test = page('dsh-app:', false, true)
+    try {
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      expect(test.reports.length).toBeGreaterThan(0)
+      expect(test.notifications.requestPermission).not.toHaveBeenCalled()
+      test.setBrowser(false)
+      test.setBrowser(true)
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      expect(test.notifications.requestPermission).not.toHaveBeenCalled()
+      test.enableHostBrowser()
+      await vi.waitFor(() => expect(test.notifications.requestPermission).toHaveBeenCalledOnce())
+    } finally {
+      test.dispose()
+    }
+  })
+
   it('warms up Electron on first opt-in after starting opted out', async () => {
     const test = page('dsh-app:')
     try {
@@ -121,7 +146,7 @@ describe('the page client notification permission', () => {
       test.setBrowser(true)
       test.setBrowser(false)
       test.setBrowser(true)
-      expect(test.notifications.requestPermission).toHaveBeenCalledOnce()
+      await vi.waitFor(() => expect(test.notifications.requestPermission).toHaveBeenCalledOnce())
       test.grant()
       await vi.waitFor(() => expect(test.reports.at(-1)).toMatchObject({ permission: 'granted' }))
       expect(test.reports.at(-1)?.browserEnabled).toBeUndefined()

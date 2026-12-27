@@ -26,6 +26,7 @@ const REPORT_TIMEOUT_MS = 5_000
 export type ReportResult =
   | {
       readonly status: 'accepted'
+      readonly hostBrowserDisabled?: true
       /** The host has no stream for this page and asks for one. */
       readonly reconnect: boolean
       readonly diagnostics?: PagePipelineDiagnostics
@@ -42,9 +43,9 @@ export interface ReportOptions {
   readonly endpoint?: string
 }
 
-function diagnosticsOf(value: unknown): PagePipelineDiagnostics | undefined {
+function diagnosticsOf(value: unknown, desktop: boolean): PagePipelineDiagnostics | undefined {
   if (typeof value !== 'object' || value === null) return undefined
-  const { access, native, defaultFocusGateEnabled } = value as Partial<
+  const { access, native, desktopClick, defaultFocusGateEnabled } = value as Partial<
     Record<keyof PagePipelineDiagnostics, unknown>
   >
   if (
@@ -58,6 +59,16 @@ function diagnosticsOf(value: unknown): PagePipelineDiagnostics | undefined {
   return {
     access,
     native,
+    ...(desktop &&
+    access === 'local' &&
+    ((native === 'unchecked' && desktopClick === 'button') ||
+      (native === 'ready' &&
+        (desktopClick === 'action' ||
+          desktopClick === 'button' ||
+          desktopClick === 'window' ||
+          desktopClick === 'display')))
+      ? { desktopClick }
+      : {}),
     ...(typeof defaultFocusGateEnabled === 'boolean' ? { defaultFocusGateEnabled } : {}),
   }
 }
@@ -100,15 +111,19 @@ export async function postPageReport(
       accepted,
       reason,
       stream,
+      hostBrowserDisabled,
       diagnostics: rawDiagnostics,
     } = body as Record<string, unknown>
     const reconnect = stream === 'reconnect'
     if (accepted === false && reason === 'stale') return { status: 'stale', reconnect }
     if (accepted !== true) return UNCONFIRMED
-    const diagnostics = diagnosticsOf(rawDiagnostics)
+    const diagnostics = diagnosticsOf(rawDiagnostics, report.runtime === 'desktop')
     return {
       status: 'accepted',
       reconnect,
+      ...(report.runtime === 'desktop' && hostBrowserDisabled === true
+        ? { hostBrowserDisabled: true }
+        : {}),
       ...(diagnostics === undefined ? {} : { diagnostics }),
     }
   } catch {

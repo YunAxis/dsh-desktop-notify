@@ -282,6 +282,8 @@ export type NativePipelineState = 'ready' | 'unchecked' | 'unavailable' | 'block
 export interface PagePipelineDiagnostics {
   readonly access: 'local' | 'remote'
   readonly native: NativePipelineState
+  /** OS affordance, not confirmation that a click reached a session. */
+  readonly desktopClick?: 'action' | 'button' | 'window' | 'display'
   /** Live host default; older hosts omit it. */
   readonly defaultFocusGateEnabled?: boolean
 }
@@ -289,6 +291,8 @@ export interface PagePipelineDiagnostics {
 /** Body of a successful page report; 200 even when the update is refused as stale. */
 export interface PageReportResponse {
   readonly accepted: boolean
+  /** Desktop must not warm up page permissions on a native-only host. */
+  readonly hostBrowserDisabled?: true
   readonly reason?: 'stale' | 'capacity'
   /** Optional for compatibility with hosts that predate the indicator. */
   readonly diagnostics?: PagePipelineDiagnostics

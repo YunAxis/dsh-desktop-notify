@@ -43,7 +43,7 @@ import { Metrics } from './metrics.ts'
 import type { NotificationBackend } from './native/backend.ts'
 import { selectBackend } from './native/select.ts'
 import { createNativeActivation } from './native-activation.ts'
-import { createNativeReadiness } from './native-readiness.ts'
+import { createNativeReadiness, desktopClick } from './native-readiness.ts'
 import { createNotifier, type Notifier } from './notifier.ts'
 import { PageRegistry } from './page-registry.ts'
 import {
@@ -420,6 +420,9 @@ async function assemble(
       now,
       logger,
       nativeState,
+      hostBrowserEnabled: () => config.browser,
+      desktopClick: () =>
+        runtime() === 'desktop' && config.native ? desktopClick(backend) : undefined,
       onAttachedReport: () => {
         wake.changed()
         startupReporter.pageReported()

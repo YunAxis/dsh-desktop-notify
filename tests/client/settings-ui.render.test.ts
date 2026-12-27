@@ -63,6 +63,37 @@ describe('settings form rendering', () => {
     expect(switchFields(kinds)).not.toContain('focusGateEnabled')
   })
 
+  it('only shows a local navigation warning for the latest completed click', () => {
+    const test = setupPermissionSettings({ isSecureContext: true, permission: 'granted' })
+    const summary = () => statusTexts(test.rerender()).join(' ')
+    const first = test.pipeline.beginNavigation()
+    const second = test.pipeline.beginNavigation()
+    first(false)
+    expect(summary()).not.toContain('上次通知')
+    second(false)
+    expect(summary()).toContain('上次通知未能打开目标，请在 DSH 内手动选择')
+    test.pipeline.beginNavigation()(true)
+    expect(summary()).not.toContain('上次通知')
+  })
+
+  it('distinguishes a native default action from a button and display-only fallback', () => {
+    const test = setupPermissionSettings({ isSecureContext: true, permission: 'granted' })
+    const summary = () => statusTexts(test.rerender()).join(' ')
+    test.pipeline.receive(2, accepted({ access: 'local', native: 'ready', desktopClick: 'action' }))
+    expect(summary()).toContain('优先使用原生通知')
+    test.pipeline.receive(3, accepted({ access: 'local', native: 'ready', desktopClick: 'button' }))
+    expect(summary()).toContain('打开会话')
+    test.pipeline.receive(4, accepted({ access: 'local', native: 'ready', desktopClick: 'window' }))
+    expect(summary()).toContain('仅唤起窗口')
+    test.pipeline.receive(
+      5,
+      accepted({ access: 'local', native: 'ready', desktopClick: 'display' }),
+    )
+    expect(summary()).toContain('仅显示')
+    test.pipeline.close(5)
+    expect(summary()).not.toContain('仅显示')
+  })
+
   it('does not label a local page as remote when another page blocks native fallback', () => {
     const local = setupPermissionSettings({ isSecureContext: true, permission: 'default' })
     const remote = setupPermissionSettings({ isSecureContext: true, permission: 'default' })

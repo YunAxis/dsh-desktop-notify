@@ -402,6 +402,51 @@ describe('plugin load', () => {
     expect(dispose).toHaveBeenCalledOnce()
   })
 
+  it.each([
+    ['win32-toast', 'pending', 'button'],
+    ['win32-toast', 'ready', 'button'],
+    ['win32-toast', 'failed', 'window'],
+    ['linux-dbus', 'ready', 'action'],
+    ['linux-dbus', 'unsupported', 'display'],
+  ] as const)(
+    'only announces %s click evidence %s to the local renderer',
+    async (kind, click, expected) => {
+      const test = harness(await home(), { profileContext: { name: 'desktop' } })
+      const probe = vi.fn(async () => true)
+      vi.mocked(selectBackend).mockReturnValue({
+        kind,
+        probe,
+        clickStatus: () => click,
+        launchStatus: () => 'available',
+        show: async () => ({ ok: true }),
+        dispose: async () => undefined,
+      })
+      const app = await compose(test.ctx, parseConfig({ browser: false }))
+      try {
+        const report = await reportPage(test, { runtime: 'desktop' })
+        expect(report).toHaveProperty('hostBrowserDisabled', true)
+        const initial = report.diagnostics
+        if (expected === 'button')
+          expect(initial).toMatchObject({ native: 'unchecked', desktopClick: 'button' })
+        else expect(initial).not.toHaveProperty('desktopClick')
+        expect(probe).not.toHaveBeenCalled()
+        await app.notifier.notify(NATIVE_INTENT)
+        expect((await reportPage(test, { seq: 2, runtime: 'desktop' })).diagnostics).toHaveProperty(
+          'desktopClick',
+          expected,
+        )
+        expect((await reportPage(test, { seq: 3 })).diagnostics).not.toHaveProperty('desktopClick')
+        expect(
+          (await reportPage(test, { seq: 4, runtime: 'desktop' }, { forwarded: 'for=example' }))
+            .diagnostics,
+        ).not.toHaveProperty('desktopClick')
+        expect(probe).toHaveBeenCalledOnce()
+      } finally {
+        await app.dispose()
+      }
+    },
+  )
+
   it('routes a one-use Windows action through a local renderer that registers after wake', async () => {
     const test = harness(await home(), { profileContext: { name: 'desktop' } })
     const { show } = mockNativeBackend('win32-toast')

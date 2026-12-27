@@ -58,6 +58,25 @@ describe('postPageReport', () => {
     })
   })
 
+  it('accepts only local desktop gestures and limits unchecked hosts to a conditional button hint', async () => {
+    const read = async (desktopClick: string, access = 'local', native = 'ready') => {
+      const result = await postPageReport(
+        { ...report, runtime: 'desktop' },
+        {
+          fetchImpl: async () =>
+            response({ accepted: true, diagnostics: { access, native, desktopClick } }),
+        },
+      )
+      return result.status === 'accepted' ? result.diagnostics : null
+    }
+    expect(await read('button')).toHaveProperty('desktopClick', 'button')
+    expect(await read('button', 'local', 'unchecked')).toHaveProperty('desktopClick', 'button')
+    expect(await read('button', 'local', 'blocked')).not.toHaveProperty('desktopClick')
+    expect(await read('action', 'local', 'unchecked')).not.toHaveProperty('desktopClick')
+    expect(await read('other')).not.toHaveProperty('desktopClick')
+    expect(await read('action', 'remote')).not.toHaveProperty('desktopClick')
+  })
+
   it('distinguishes the normal stale response from an unsuccessful report', async () => {
     const fresh = async () => response({ accepted: true })
     const stale = async () =>

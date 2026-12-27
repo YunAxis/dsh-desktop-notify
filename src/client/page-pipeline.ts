@@ -13,6 +13,8 @@ export interface PagePipelineSnapshot {
   /** Online requires confirmation after hello and after a change in delivery eligibility. */
   readonly connection: 'checking' | 'online' | 'offline' | 'unconfirmed'
   readonly browserReady: boolean
+  /** Last local navigation outcome, without any target or notification data. */
+  readonly navigationFailed?: boolean
 }
 
 export interface PagePipelineSource {
@@ -21,13 +23,16 @@ export interface PagePipelineSource {
 }
 
 function withoutNative(host: HostObservation | null): HostObservation | null {
-  return host === null ? null : { ...host, native: null }
+  if (!host) return null
+  const { desktopClick: _, ...rest } = host
+  return { ...rest, native: null }
 }
 
 /** One snapshot per loaded page, shared by its transport and settings slot only. */
 export function createPagePipeline() {
   let value: PagePipelineSnapshot = { host: null, connection: 'checking', browserReady: true }
   let latestSeq = -1
+  let navigation = 0
   let lastSentEligible: boolean | undefined
   let greeted = false
   const listeners = new Set<() => void>()
@@ -35,8 +40,10 @@ export function createPagePipeline() {
     if (
       next.host?.access === value.host?.access &&
       next.host?.native === value.host?.native &&
+      next.host?.desktopClick === value.host?.desktopClick &&
       next.host?.defaultFocusGateEnabled === value.host?.defaultFocusGateEnabled &&
       next.connection === value.connection &&
+      Boolean(next.navigationFailed) === Boolean(value.navigationFailed) &&
       next.browserReady === value.browserReady
     )
       return
@@ -90,6 +97,14 @@ export function createPagePipeline() {
       const host = greeted ? withoutNative(value.host) : value.host
       greeted = false
       update({ ...value, connection: 'offline', host })
+    },
+    beginNavigation() {
+      // Dispatching a new target settles the previous waiter synchronously.
+      // Its cancellation is not a failed attempt to open the new target.
+      const current = ++navigation
+      return (ok: boolean) => {
+        if (current === navigation) update({ ...value, navigationFailed: !ok })
+      }
     },
     setBrowserReady(browserReady: boolean) {
       update({ ...value, browserReady })

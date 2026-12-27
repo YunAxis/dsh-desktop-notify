@@ -35,6 +35,8 @@ export interface PageReportDeps {
   readonly now: () => number
   readonly logger: LoggerLike
   readonly nativeState: (access: PagePipelineDiagnostics['access']) => NativePipelineState
+  readonly hostBrowserEnabled?: () => boolean
+  readonly desktopClick?: () => PagePipelineDiagnostics['desktopClick']
   readonly maxBodyBytes?: number
   readonly onAttachedReport?: () => void
 }
@@ -104,20 +106,38 @@ export function createPageReportHandler(deps: PageReportDeps): WebRouteLike['han
     if (result.inconsistent) deps.logger.warn({ pageId }, 'report.inconsistent')
     // Registered access includes any earlier remote stream for this page.
     const access = page?.access
+    const diagnostics =
+      access === undefined
+        ? undefined
+        : pipelineDiagnostics(deps, access, report.runtime === 'desktop')
     const response: PageReportResponse = {
       accepted: true,
       ...reconnect,
-      ...(access === undefined
-        ? {}
-        : {
-            diagnostics: {
-              access,
-              native: deps.nativeState(access),
-              defaultFocusGateEnabled: deps.registry.defaultFocusGateEnabled,
-            },
-          }),
+      ...(report.runtime === 'desktop' && deps.hostBrowserEnabled?.() === false
+        ? { hostBrowserDisabled: true }
+        : {}),
+      ...(diagnostics === undefined ? {} : { diagnostics }),
     }
     sendJson(res, 200, response)
     if (page?.attached === true) deps.onAttachedReport?.()
+  }
+}
+
+function pipelineDiagnostics(
+  deps: PageReportDeps,
+  access: PagePipelineDiagnostics['access'],
+  desktop: boolean,
+): PagePipelineDiagnostics {
+  const native = deps.nativeState(access)
+  const hint =
+    desktop && access === 'local' && (native === 'ready' || native === 'unchecked')
+      ? deps.desktopClick?.()
+      : undefined
+  const desktopClick = native === 'ready' || hint === 'button' ? hint : undefined
+  return {
+    access,
+    native,
+    defaultFocusGateEnabled: deps.registry.defaultFocusGateEnabled,
+    ...(desktopClick === undefined ? {} : { desktopClick }),
   }
 }

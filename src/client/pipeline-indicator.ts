@@ -49,6 +49,15 @@ const COPY = {
   bothOff: { zh: '双线开关关闭，无法接收通知', en: 'Both notification pipelines are off' },
   dual: { zh: '通知管线双线运行正常', en: 'Both notification pipelines are ready' },
   dualCanDisplay: { zh: '浏览器和原生通知均可用', en: 'Both pipelines can display notifications' },
+  browserFirst: {
+    zh: '优先使用页面通知。页面通知点正文',
+    en: 'Page notifications preferred. Click the body of a page notification',
+  },
+  nativeFirst: { zh: '优先使用原生通知', en: 'Native notifications preferred' },
+  hostBrowserOff: {
+    zh: '宿主浏览器通知总开关已关闭',
+    en: 'Browser notifications are off for all clients on this host',
+  },
   browserOnly: { zh: '仅浏览器通知', en: 'Browser notifications only' },
   browserReady: { zh: '浏览器通知管线运行正常', en: 'The browser notification pipeline is ready' },
   nativeOnly: { zh: '仅原生通知', en: 'Native notifications only' },
@@ -157,8 +166,57 @@ function localOrUnknownIndicator(limit: BrowserLimit | null, native: NativeLane)
   }
 }
 
+const DESKTOP = {
+  action: {
+    zh: '点击会话通知正文可请求打开对应会话',
+    en: 'Click the notification body to request its session',
+  },
+  button: {
+    zh: '原生通知如有「打开会话」按钮，请点按钮，正文不定位会话',
+    en: 'On native notifications, use “打开会话” (Open session) if shown. The body does not select a session',
+  },
+  window: { zh: '原生通知仅唤起窗口，不能定位会话', en: 'Native clicks can only raise the window' },
+  display: { zh: '原生通知仅显示，不支持点击跳转', en: 'Native notifications are display-only' },
+} satisfies Record<string, LocalizedText>
+
+function desktopIndicator(
+  limit: BrowserLimit | null,
+  gesture: keyof typeof DESKTOP,
+  checked: boolean,
+): Indicator {
+  const mode =
+    limit === null
+      ? gesture === 'action'
+        ? COPY.nativeFirst
+        : COPY.browserFirst
+      : join(
+          limit === 'host-off' ? COPY.hostBrowserOff : BROWSER_LIMITS[limit],
+          checked ? COPY.nativeOnly : COPY.nativeOnlyUnchecked,
+        )
+  const hint = DESKTOP[gesture]
+  return {
+    tone: limit === null ? 'ok' : 'warn',
+    label: { zh: `${mode.zh}。${hint.zh}。`, en: `${mode.en}. ${hint.en}.` },
+  }
+}
+
 /** Diagnose this page without treating another page's location or focus as its own. */
 export function pipelineIndicator(state: PipelineIndicatorInput): Indicator {
+  const status = deliveryIndicator(state)
+  if (!state.page.navigationFailed) return status
+  return {
+    tone: status.tone === 'ok' ? 'warn' : status.tone,
+    label: join(
+      {
+        zh: '上次通知未能打开目标，请在 DSH 内手动选择',
+        en: 'The last notification could not open its target. Select it manually in DSH',
+      },
+      status.label,
+    ),
+  }
+}
+
+function deliveryIndicator(state: PipelineIndicatorInput): Indicator {
   const { switches, page } = state
   if (switches === null) {
     // Configuration loading must not hide a confirmed, page-specific blocker.
@@ -170,6 +228,16 @@ export function pipelineIndicator(state: PipelineIndicatorInput): Indicator {
   if (!switches.browserOn && !switches.nativeOn) return { tone: 'error', label: COPY.bothOff }
 
   const limit = browserLimit(state, switches.browserOn)
+  const host = page.host
+  if (
+    switches.nativeOn &&
+    host?.access === 'local' &&
+    page.connection === 'online' &&
+    host.desktopClick &&
+    (host.native === 'ready' || (host.native === 'unchecked' && host.desktopClick === 'button'))
+  ) {
+    return desktopIndicator(limit, host.desktopClick, host.native === 'ready')
+  }
   const indicator =
     page.host?.access === 'remote'
       ? remoteIndicator(limit)

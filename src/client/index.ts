@@ -92,6 +92,13 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
   const pipeline = createPagePipeline()
   let pageLaneTimer: ReturnType<typeof setTimeout> | null = null
   let disposed = false
+  const dispatch: typeof navigation.dispatch = (target, onOutcome) => {
+    const finish = pipeline.beginNavigation()
+    navigation.dispatch(target, (outcome) => {
+      if (!disposed) finish(outcome.ok)
+      onOutcome?.(outcome)
+    })
+  }
   /** Connections this page has held; the first one is the load-time report. */
   let helloCount = 0
   const tracker = createSessionTracker({
@@ -126,6 +133,14 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
       void postPageReport(report, { keepalive }).then((result) => {
         if (disposed || keepalive) return
         if (pipeline.receive(report.seq, result)) requestReconnect()
+        // Only the latest accepted report can authorize the one-time Electron warm-up.
+        if (
+          result.status === 'accepted' &&
+          !result.reconnect &&
+          !result.hostBrowserDisabled &&
+          report.seq === presence.seq
+        )
+          prepareDesktopPermission()
       })
     },
   })
@@ -144,11 +159,7 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
     desktopPermissionRequested = true
     void requestNotificationPermission().then(presence.refresh, presence.refresh)
   }
-  const stopPreferenceReporting = browserPreferences.subscribe(() => {
-    presence.refresh()
-    prepareDesktopPermission()
-  })
-  prepareDesktopPermission()
+  const stopPreferenceReporting = browserPreferences.subscribe(presence.refresh)
 
   const retirePageLane = (reason: PageNotificationFailure): void => {
     // A surface that cannot construct a notification would swallow every
@@ -190,7 +201,7 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
       }, 120)
     },
     onActivate: (delivery, clickId) => {
-      navigation.dispatch(delivery.target, (outcome) => {
+      dispatch(delivery.target, (outcome) => {
         postAck({
           clickId,
           deliveryId: delivery.deliveryId,
@@ -228,7 +239,7 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
           origin: location.origin,
           onlineTarget: window,
           onNavigate: ({ message, target }) => {
-            navigation.dispatch(target, (outcome) => {
+            dispatch(target, (outcome) => {
               postAck({
                 clickId: message.clickId,
                 deliveryId: message.deliveryId,
@@ -287,7 +298,7 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
     },
     onNavigate: (command) => {
       // The host already raised the window. Do not launch a second helper.
-      if (runtime === 'desktop' && !disposed) navigation.dispatch(command.target)
+      if (runtime === 'desktop' && !disposed) dispatch(command.target)
     },
   })
   requestReconnect = () => {
@@ -304,7 +315,7 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
     } catch {
       // A sandboxed page may refuse history writes; navigating still works.
     }
-    if (initialTarget.kind !== 'url') navigation.dispatch(initialTarget)
+    if (initialTarget.kind !== 'url') dispatch(initialTarget)
   }
 
   stream.start()
