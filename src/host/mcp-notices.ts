@@ -19,16 +19,16 @@ interface McpNoticeOptions {
 function notifyFailures(ctx: HostContext, options: McpNoticeOptions, reported: Set<string>): void {
   const servers = mcpServers(ctx)
   if (servers === undefined) return
+  // Free every recovered slot before applying the cap in inventory order.
   for (const name of reported) {
-    if (!servers.has(name)) reported.delete(name)
+    const status = servers.get(name)
+    if (status === undefined || buildMcpFailureNotice(name, status) === null) reported.delete(name)
   }
   for (const [name, status] of servers) {
+    if (reported.size >= MAX_REPORTED) break
+    if (reported.has(name)) continue
     const notice = buildMcpFailureNotice(name, status)
-    if (notice === null) {
-      reported.delete(name)
-      continue
-    }
-    if (reported.has(name) || reported.size >= MAX_REPORTED) continue
+    if (notice === null) continue
     reported.add(name)
     void options.notifier.notify(notice).catch(() => {
       options.logger.error({ kind: notice.kind }, 'notification.failed')

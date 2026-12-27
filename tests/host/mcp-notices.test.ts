@@ -131,6 +131,23 @@ describe('MCP connection failures', () => {
     },
   )
 
+  it('frees recovered slots before admitting earlier failures from the same snapshot', async () => {
+    const ongoing = Array.from({ length: 255 }, (_, i) => server(`s${i}`, 'failed'))
+    const test = setup([server('docs', 'connected'), ...ongoing, server('last', 'failed')])
+    await vi.advanceTimersByTimeAsync(0)
+    expect(test.notify).toHaveBeenCalledTimes(256)
+    test.notify.mockClear()
+
+    const rows = [failure, server('extra', 'failed'), ...ongoing, server('last', 'connected')]
+    test.update(rows)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(test.notify.mock.calls.map(([intent]) => intent.body)).toEqual(['docs：已达重试上限'])
+    test.update(rows)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(test.notify).toHaveBeenCalledOnce()
+    test.dispose()
+  })
+
   it('coalesces a burst before reading the current snapshot and ignores a recovered failure', async () => {
     const test = setup([])
     await vi.advanceTimersByTimeAsync(0)
