@@ -4,10 +4,9 @@
 /**
  * Activation URL handling for the Windows toast backend.
  *
- * The host issues an authenticated `/activate` URL. The toast itself launches
- * the GET `/click` landing page instead, so a real click reaches the host
- * through the default browser. These helpers validate the issued URL before it
- * enters the toast XML or the protocol forwarder's port file.
+ * Web launches GET `/click` in the browser. A Desktop button uses a pinned
+ * loopback origin and an opaque ticket for POST `/activate`, independently
+ * of the body gesture that only raises the desktop shell.
  */
 
 import { join } from 'node:path'
@@ -18,13 +17,11 @@ import { hasInvalidXmlCharacter } from './win32-toast-xml.ts'
 /**
  * Turn the host-issued activation URL into the toast's launch value.
  *
- * Windows 11 does not deliver a custom scheme from an unpackaged toast to the
- * registered protocol handler: a real click is a no-op even though
- * `Start-Process dsh-notify:...` works. The toast therefore opens the host's
- * `/click` landing page in the default browser (loopback for the default local
- * HTTP case; the host-issued origin for TLS or non-loopback binds); the host
- * decides whether to deliver to an attached page or redirect to the
- * authenticated deep link. `/click` is GET, unlike the POST-only `/activate`.
+ * Windows 11 can ignore a custom scheme on the body of an unpackaged toast:
+ * a real click can be a no-op even though
+ * `Start-Process dsh-notify:...` works. Web toasts therefore open the host's
+ * `/click` landing page in the default browser. The host redirects that tab
+ * to the target without credentials. Desktop never uses this redirect.
  */
 export function toastLaunch(activationUrl: string, allowedOrigin?: string): string | null {
   if (activationUrl.length === 0 || activationUrl.length > ACTIVATION_URL_MAX) return null
@@ -104,4 +101,18 @@ export function windowsActivationPortFile(): string | null {
   const base = process.env.LOCALAPPDATA
   if (base === undefined || base === '') return null
   return join(base, 'dsh-desktop-notify', 'activate-port')
+}
+
+/** The optional Desktop action is distinct from both Web launch and shell focus. */
+export function desktopActionPort(uri: string, origin: string): number | null {
+  if (
+    !/^dsh-notify:http:\/\/127\.0\.0\.1:[1-9]\d{0,4}\/dnotify\/activate\?t=ddnw1\.[0-9a-f]{32}$/.test(
+      uri,
+    )
+  )
+    return null
+  const url = uri.slice('dsh-notify:'.length)
+  const port = activationPort(url)
+  if (port === null || port === 80 || origin !== `http://127.0.0.1:${port}`) return null
+  return port
 }

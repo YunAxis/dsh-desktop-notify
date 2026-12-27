@@ -4,13 +4,13 @@
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
-import { readFile } from 'node:fs/promises'
+import { readFile, rm } from 'node:fs/promises'
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it } from 'vitest'
 
 const POWERSHELL =
   process.env.SystemRoot === undefined
@@ -25,8 +25,23 @@ it('configures the compatibility forwarder for one HTTP hop and a 2xx response',
   expect(script).toContain("if ($status -lt 200 -or $status -ge 300) { Fail 'request-failed' }")
 })
 
-/** Isolate the forwarder from a usable profile in the test environment. */
-const FORWARDER_PROFILE = mkdtempSync(join(tmpdir(), 'ddn-forwarder-'))
+it('requires one canonical argument and a pinned port even with an environment override', async () => {
+  const script = await readFile(FORWARDER_SCRIPT, 'utf8')
+  expect(script).toContain('$args.Count -ne 1')
+  expect(script).not.toContain('$env:DSH_DDN_ACTIVATE_BASE')
+  expect(script).toContain('[string]::Equals($inner, $target, [StringComparison]::Ordinal)')
+})
+
+const profiles: string[] = []
+function temporaryProfile() {
+  const path = mkdtempSync(join(tmpdir(), 'ddn-forwarder-'))
+  profiles.push(path)
+  return path
+}
+
+afterEach(async () => {
+  for (const profile of profiles.splice(0)) await rm(profile, { recursive: true, force: true })
+})
 
 interface StubRequest {
   readonly method: string
@@ -74,7 +89,7 @@ interface ForwarderResult {
 }
 
 function profileWithPort(port: number): string {
-  const profile = mkdtempSync(join(tmpdir(), 'ddn-forwarder-'))
+  const profile = temporaryProfile()
   mkdirSync(join(profile, 'dsh-desktop-notify'))
   writeFileSync(join(profile, 'dsh-desktop-notify', 'activate-port'), `${port}\n`)
   return profile
@@ -101,7 +116,7 @@ function runForwarder(
         env: {
           ...process.env,
           DSH_DDN_ACTIVATE_BASE: '',
-          LOCALAPPDATA: FORWARDER_PROFILE,
+          LOCALAPPDATA: env.LOCALAPPDATA ?? temporaryProfile(),
           ...env,
         },
       },
@@ -123,7 +138,7 @@ describe.skipIf(process.platform !== 'win32')('notify-click.ps1', () => {
   it('forwards a dsh-notify URI as one loopback POST without printing the token', async () => {
     const stub = await startStub()
     try {
-      const token = 'ddn1.payload.signature'
+      const token = `ddnw1.${'c'.repeat(32)}`
       const uri = `dsh-notify:http://127.0.0.1:${stub.port}/dnotify/activate?t=${token}`
       const result = await runForwarder([uri], { LOCALAPPDATA: profileWithPort(stub.port) })
       expect(result.code).toBe(0)
@@ -143,7 +158,7 @@ describe.skipIf(process.platform !== 'win32')('notify-click.ps1', () => {
   it('accepts a token and URI above the old forwarder limits', async () => {
     const stub = await startStub()
     try {
-      const token = 'a'.repeat(5000)
+      const token = `ddn1.${'a'.repeat(5000)}.signature`
       const uri = `dsh-notify:http://127.0.0.1:${stub.port}/dnotify/activate?t=${token}`
       const result = await runForwarder([uri], { LOCALAPPDATA: profileWithPort(stub.port) })
       expect(result.code).toBe(0)
@@ -188,27 +203,51 @@ describe.skipIf(process.platform !== 'win32')('notify-click.ps1', () => {
     expect(result.stderr).not.toContain('ddn1!')
   }, 15_000)
 
-  it('posts to the environment-provided loopback origin when set', async () => {
+  it('never substitutes an environment-provided port for the recorded one', async () => {
     const origin = await startStub()
     const override = await startStub()
     try {
       const uri = `dsh-notify:http://127.0.0.1:${origin.port}/dnotify/activate?t=ddn1.a.b`
       const result = await runForwarder([uri], {
+        LOCALAPPDATA: profileWithPort(origin.port),
         DSH_DDN_ACTIVATE_BASE: `http://127.0.0.1:${override.port}`,
       })
       expect(result.code).toBe(0)
-      expect(origin.requests).toHaveLength(0)
-      expect(override.requests).toHaveLength(1)
-      expect(override.requests[0]?.url).toBe('/dnotify/activate?t=ddn1.a.b')
+      expect(origin.requests).toHaveLength(1)
+      expect(override.requests).toHaveLength(0)
     } finally {
       await closeStub(origin)
       await closeStub(override)
     }
   }, 15_000)
 
+  it('rejects ambiguous arguments and URI spellings without sending the ticket', async () => {
+    const stub = await startStub()
+    const token = `ddnw1.${'a'.repeat(32)}`
+    const uri = `dsh-notify:http://127.0.0.1:${stub.port}/dnotify/activate?t=${token}`
+    const LOCALAPPDATA = profileWithPort(stub.port)
+    try {
+      for (const args of [
+        [uri, 'extra'],
+        [`${uri}#fragment`],
+        [uri.replace('127.', 'user@127.')],
+        [uri.replace('dnotify', 'a/../dnotify')],
+        [`${uri}&t=x`],
+        [`${uri}0`],
+      ]) {
+        const result = await runForwarder(args, { LOCALAPPDATA })
+        expect(result.code).toBe(1)
+        expect(result.stderr).not.toContain(token)
+      }
+      expect(stub.requests).toHaveLength(0)
+    } finally {
+      await closeStub(stub)
+    }
+  }, 30_000)
+
   it('fails closed when the host has not recorded a receiving port', async () => {
     const stub = await startStub()
-    const profile = mkdtempSync(join(tmpdir(), 'ddn-forwarder-'))
+    const profile = temporaryProfile()
     try {
       const uri = `dsh-notify:http://127.0.0.1:${stub.port}/dnotify/activate?t=ddn1.a.b`
       const result = await runForwarder([uri], { LOCALAPPDATA: profile })
@@ -222,7 +261,7 @@ describe.skipIf(process.platform !== 'win32')('notify-click.ps1', () => {
 
   it('refuses a URI port that disagrees with the recorded one', async () => {
     const stub = await startStub()
-    const profile = mkdtempSync(join(tmpdir(), 'ddn-forwarder-'))
+    const profile = temporaryProfile()
     mkdirSync(join(profile, 'dsh-desktop-notify'))
     writeFileSync(join(profile, 'dsh-desktop-notify', 'activate-port'), '1\n')
     try {
@@ -238,7 +277,7 @@ describe.skipIf(process.platform !== 'win32')('notify-click.ps1', () => {
 
   it('accepts a URI port that matches the recorded one', async () => {
     const stub = await startStub()
-    const profile = mkdtempSync(join(tmpdir(), 'ddn-forwarder-'))
+    const profile = temporaryProfile()
     mkdirSync(join(profile, 'dsh-desktop-notify'))
     writeFileSync(join(profile, 'dsh-desktop-notify', 'activate-port'), `${stub.port}\n`)
     try {

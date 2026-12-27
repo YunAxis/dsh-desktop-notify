@@ -3,9 +3,10 @@
 
 import { once } from 'node:events'
 import { existsSync } from 'node:fs'
-import { mkdir, mkdtemp, readFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { describe, expect, it, vi } from 'vitest'
 import type { NotificationItem } from '../../src/host/native/backend.ts'
 import { windowsPowerShellPath } from '../../src/host/native/system-paths.ts'
@@ -33,6 +34,7 @@ const NOW = 1_767_225_600_000
 const AUMID_KEY = 'HKCU\\Software\\Classes\\AppUserModelId\\DSH'
 const SCHEME_KEY = 'HKCU\\Software\\Classes\\dsh-notify'
 const COMMAND_KEY = `${SCHEME_KEY}\\shell\\open\\command`
+const ACTION = `dsh-notify:http://127.0.0.1:3080/dnotify/activate?t=ddnw1.${'a'.repeat(32)}`
 const FAILED: ProcessOutcome = { kind: 'exit', code: 1, stdout: '' }
 
 function item(overrides: Partial<NotificationItem> = {}): NotificationItem {
@@ -49,32 +51,6 @@ function item(overrides: Partial<NotificationItem> = {}): NotificationItem {
   }
 }
 
-function readRegAdd(args: readonly string[]): { key: string; name: string; data: string } | null {
-  const key = args[1]
-  if (key === undefined) return null
-  let name = '(Default)'
-  let data = ''
-  for (let index = 2; index < args.length; index += 1) {
-    const token = args[index]
-    if (token === '/v') {
-      name = args[index + 1] ?? ''
-      index += 1
-    } else if (token === '/d') {
-      data = args[index + 1] ?? ''
-      index += 1
-    }
-  }
-  return { key, name, data }
-}
-
-function readRegQuery(args: readonly string[]): { key: string; name: string } | null {
-  const key = args[1]
-  if (key === undefined) return null
-  const slashValue = args.indexOf('/v')
-  const name = args.includes('/ve') ? '(Default)' : (args[slashValue + 1] ?? '(Default)')
-  return { key, name }
-}
-
 interface FakeOs {
   readonly runner: Win32ProcessRunner
   readonly requests: ProcessRequest[]
@@ -87,59 +63,66 @@ interface FakeOsOptions {
   readonly toastSetting?: string
   readonly failAdds?: boolean
   readonly failProtocolAdds?: boolean
-  /** Both the fast path and the provider fallback fail to establish an owner. */
+  /** The registry cannot attest protocol ownership. */
   readonly unverifiableOwner?: boolean
 }
 
 /**
- * A faked OS boundary: registry writes land in a Map and queries render the
- * same four-space table `reg.exe` prints. Toast calls return the configured
- * outcome, so no real toast is ever shown.
+ * Model the static PowerShell registry boundary; requests carry only a fixed
+ * operation and expected command, never notification contents.
  */
+function registration(
+  os: FakeOs['values'],
+  request: ProcessRequest,
+  options: FakeOsOptions,
+): ProcessOutcome {
+  const plan = JSON.parse(request.stdin ?? '{}') as { operation: string; command: string | null }
+  const verified = { kind: 'ok', code: 0, stdout: 'verified' } as const
+  if (plan.operation === 'identity') {
+    if (options.failAdds) return FAILED
+    const existing = os.get(AUMID_KEY)
+    if (existing && existing.get('DisplayName') !== 'DeepSeek Harness') return FAILED
+    os.set(AUMID_KEY, new Map([['DisplayName', 'DeepSeek Harness']]))
+    return verified
+  }
+  if (options.unverifiableOwner || !plan.command) return FAILED
+  const current = os.get(SCHEME_KEY)
+  if (current) {
+    if (
+      current.size !== 3 ||
+      current.get('Owner') !== 'yunaxis:dsh-desktop-notify' ||
+      current.get('URL Protocol') !== '' ||
+      current.get('(Default)') !== 'URL:dsh-notify Protocol' ||
+      os.get(COMMAND_KEY)?.get('(Default)') !== plan.command
+    )
+      return FAILED
+    if (plan.operation === 'unregister') {
+      os.delete(COMMAND_KEY)
+      os.delete(SCHEME_KEY)
+    }
+    return verified
+  }
+  if (options.failProtocolAdds || plan.operation !== 'register') return FAILED
+  os.set(
+    SCHEME_KEY,
+    new Map([
+      ['(Default)', 'URL:dsh-notify Protocol'],
+      ['URL Protocol', ''],
+      ['Owner', 'yunaxis:dsh-desktop-notify'],
+    ]),
+  )
+  os.set(COMMAND_KEY, new Map([['(Default)', plan.command]]))
+  return verified
+}
+
 function createFakeOs(options: FakeOsOptions = {}): FakeOs {
   const values = new Map<string, Map<string, string>>()
   const requests: ProcessRequest[] = []
   const runner: Win32ProcessRunner = {
     async run(request) {
       requests.push(request)
-      if (request.args[0] === 'add') {
-        if (options.failAdds === true) return FAILED
-        const key = request.args[1] ?? ''
-        if (options.failProtocolAdds === true && !key.includes('AppUserModelId')) return FAILED
-        const write = readRegAdd(request.args)
-        if (write === null) return FAILED
-        const bucket = values.get(write.key) ?? new Map<string, string>()
-        bucket.set(write.name, write.data)
-        values.set(write.key, bucket)
-        return { kind: 'ok', code: 0, stdout: '' }
-      }
-      if (request.args[0] === 'query') {
-        const query = readRegQuery(request.args)
-        if (options.unverifiableOwner === true && query?.name === 'Owner') return FAILED
-        const data = query === null ? undefined : values.get(query.key)?.get(query.name)
-        if (query === null || data === undefined) return FAILED
-        return {
-          kind: 'ok',
-          code: 0,
-          stdout: `\r\n${query.key}\r\n    ${query.name}    REG_SZ    ${data}\r\n\r\n`,
-        }
-      }
-      if (request.args.includes('-Command')) {
-        if (options.unverifiableOwner === true) return { kind: 'exit', code: 14, stdout: '' }
-        const scheme = values.get(SCHEME_KEY)
-        if (scheme === undefined) return { kind: 'exit', code: 10, stdout: '' }
-        const owner = scheme.get('Owner')
-        if (owner === undefined) return { kind: 'exit', code: 13, stdout: '' }
-        return {
-          kind: 'exit',
-          code: owner === 'yunaxis:dsh-desktop-notify' ? 12 : 13,
-          stdout: '',
-        }
-      }
-      if (request.args[0] === 'delete') {
-        values.delete(request.args[1] ?? '')
-        return { kind: 'ok', code: 0, stdout: '' }
-      }
+      if (request.args.includes('-Command')) return registration(values, request, options)
+      if (request.args[0] === 'query') return FAILED
       if (request.args.includes('-Probe')) {
         return options.probe ?? { kind: 'ok', code: 0, stdout: options.toastSetting ?? 'Enabled' }
       }
@@ -156,7 +139,7 @@ function toastRequests(requests: readonly ProcessRequest[]): ProcessRequest[] {
     (request) =>
       request.args[0] !== 'add' &&
       request.args[0] !== 'query' &&
-      !request.args.some((arg) => arg.includes('Test-Path')),
+      !request.args.includes('-Command'),
   )
 }
 
@@ -405,18 +388,39 @@ describe('win32 toast backend', () => {
     await backend.dispose()
   })
 
-  it('registers AUMID and protocol once and answers a repeat probe without a process', async () => {
+  it('does not reserve a desktop protocol or write a port for probes and web toasts', async () => {
     const os = createFakeOs()
     const backend = createWin32ToastBackend({ platform: 'win32', processes: os.runner })
-    await expect(backend.probe()).resolves.toBe(true)
-    const afterFirstProbe = os.requests.length
-    expect(os.values.get(AUMID_KEY)?.get('DisplayName')).toBe('DeepSeek Harness')
-    expect(os.values.get(SCHEME_KEY)?.get('(Default)')).toBe('URL:dsh-notify Protocol')
-    expect(os.values.get(SCHEME_KEY)?.get('URL Protocol')).toBe('')
-    expect(os.values.get(COMMAND_KEY)?.get('(Default)')).toContain('notify-click.ps1')
-    expect(os.values.get(COMMAND_KEY)?.get('(Default)')).toContain('-ExecutionPolicy Bypass')
-    await expect(backend.probe()).resolves.toBe(true)
-    expect(os.requests).toHaveLength(afterFirstProbe)
+    try {
+      await expect(backend.probe()).resolves.toBe(true)
+      const afterFirstProbe = os.requests.length
+      expect(os.values.get(AUMID_KEY)?.get('DisplayName')).toBe('DeepSeek Harness')
+      await expect(backend.probe()).resolves.toBe(true)
+      expect(os.requests).toHaveLength(afterFirstProbe)
+      await backend.show(item())
+      expect(os.values.has(SCHEME_KEY)).toBe(false)
+      expect(os.requests).toHaveLength(4)
+    } finally {
+      await backend.dispose()
+    }
+  })
+
+  it('never overwrites another application display name', async () => {
+    const os = createFakeOs()
+    os.values.set(AUMID_KEY, new Map([['DisplayName', 'Other']]))
+    const backend = createWin32ToastBackend({ platform: 'win32', processes: os.runner })
+    await expect(backend.probe()).resolves.toBe(false)
+    expect(os.values.get(AUMID_KEY)?.get('DisplayName')).toBe('Other')
+    await backend.dispose()
+  })
+
+  it('refuses a stale owner marker when the command was replaced', async () => {
+    const os = createFakeOs()
+    os.values.set(SCHEME_KEY, new Map([['Owner', 'yunaxis:dsh-desktop-notify']]))
+    os.values.set(COMMAND_KEY, new Map([['(Default)', 'foreign']]))
+    const backend = createWin32ToastBackend({ platform: 'win32', processes: os.runner })
+    await expect(backend.unregister?.()).resolves.toBe(false)
+    expect(os.values.get(COMMAND_KEY)?.get('(Default)')).toBe('foreign')
     await backend.dispose()
   })
 
@@ -479,10 +483,16 @@ describe('win32 toast backend', () => {
 
   it('keeps showing when the click registration fails and reports the click path', async () => {
     const os = createFakeOs({ failProtocolAdds: true })
-    const backend = createWin32ToastBackend({ platform: 'win32', processes: os.runner })
+    const backend = createWin32ToastBackend({
+      platform: 'win32',
+      processes: os.runner,
+      portFile: 'unused',
+      activationOrigin: () => 'http://127.0.0.1:3080',
+    })
     await expect(backend.probe()).resolves.toBe(true)
+    await expect(backend.show(item({ activationUrl: ACTION }))).resolves.toEqual({ ok: true })
     expect(backend.clickStatus?.()).toBe('failed')
-    await expect(backend.show(item())).resolves.toEqual({ ok: true })
+    expect(toastRequests(os.requests).at(-1)?.stdin).not.toContain('<action')
     await backend.dispose()
   })
 
@@ -581,38 +591,41 @@ describe('win32 toast backend', () => {
     await backend.dispose()
   })
 
-  it('does not retry a failed click registration on every show', async () => {
+  it('coalesces a failed registration and retries it only after the cooldown', async () => {
     const os = createFakeOs({ failProtocolAdds: true })
-    let clock = NOW
+    let clock = 0
     const backend = createWin32ToastBackend({
       platform: 'win32',
       processes: os.runner,
       now: () => clock,
+      portFile: 'unused',
+      activationOrigin: () => 'http://127.0.0.1:3080',
     })
-    await expect(backend.probe()).resolves.toBe(true)
+    const show = () => backend.show(item({ activationUrl: ACTION }))
+    const attempts = () => os.requests.filter((r) => r.stdin?.includes('"register"')).length
+    await Promise.all([show(), show()])
     expect(backend.clickStatus?.()).toBe('failed')
-    const adds = (): number => os.requests.filter((request) => request.args[0] === 'add').length
-    expect(adds()).toBe(2)
-    await expect(backend.show(item())).resolves.toEqual({ ok: true })
-    await new Promise((resolve) => setTimeout(resolve, 20))
-    expect(adds()).toBe(2)
-    // After the window, one show may try again (and fail again), in the
-    // background, while the toast is still shown.
-    clock += 31_000
-    await expect(backend.show(item())).resolves.toEqual({ ok: true })
-    const deadline = Date.now() + 1_000
-    while (adds() === 2 && Date.now() < deadline) {
-      await new Promise((resolve) => setTimeout(resolve, 10))
-    }
-    expect(adds()).toBe(3)
+    expect(attempts()).toBe(1)
+    clock += 29_999
+    await show()
+    expect(attempts()).toBe(1)
+    clock += 1
+    await show()
+    expect(attempts()).toBe(2)
     await backend.dispose()
   })
 
   it('does not overwrite a protocol key owned by another program', async () => {
     const os = createFakeOs()
     os.values.set(SCHEME_KEY, new Map([['Owner', 'another-app']]))
-    const backend = createWin32ToastBackend({ platform: 'win32', processes: os.runner })
+    const backend = createWin32ToastBackend({
+      platform: 'win32',
+      processes: os.runner,
+      portFile: 'unused',
+      activationOrigin: () => 'http://127.0.0.1:3080',
+    })
     await expect(backend.probe()).resolves.toBe(true)
+    await backend.show(item({ activationUrl: ACTION }))
     expect(backend.clickStatus?.()).toBe('failed')
     expect(os.values.get(SCHEME_KEY)?.get('Owner')).toBe('another-app')
     await backend.dispose()
@@ -627,19 +640,30 @@ describe('win32 toast backend', () => {
     await foreign.dispose()
 
     const own = createFakeOs()
+    const script = fileURLToPath(new URL('../../assets/notify-click.ps1', import.meta.url))
+    for (const write of registryWrites(script) ?? []) {
+      const key = own.values.get(write.key) ?? new Map<string, string>()
+      key.set(write.value ?? '(Default)', write.data)
+      own.values.set(write.key, key)
+    }
     const backend = createWin32ToastBackend({ platform: 'win32', processes: own.runner })
-    await expect(backend.probe()).resolves.toBe(true)
     await expect(backend.unregister?.()).resolves.toBe(true)
     expect(own.values.has(SCHEME_KEY)).toBe(false)
+    expect(own.values.has(AUMID_KEY)).toBe(true)
     await backend.dispose()
   })
 
   it('leaves the protocol key alone when ownership cannot be verified', async () => {
     const os = createFakeOs({ unverifiableOwner: true })
     os.values.set(SCHEME_KEY, new Map([['Owner', 'another-app']]))
-    const backend = createWin32ToastBackend({ platform: 'win32', processes: os.runner })
+    const backend = createWin32ToastBackend({
+      platform: 'win32',
+      processes: os.runner,
+      portFile: 'unused',
+      activationOrigin: () => 'http://127.0.0.1:3080',
+    })
     await expect(backend.probe()).resolves.toBe(true)
-    await new Promise((resolve) => setTimeout(resolve, 20))
+    await backend.show(item({ activationUrl: ACTION }))
     expect(backend.clickStatus?.()).toBe('failed')
     expect(os.values.get(SCHEME_KEY)?.get('Owner')).toBe('another-app')
     await backend.dispose()
@@ -716,6 +740,11 @@ describe('win32 toast backend', () => {
     expect(clear).toBeDefined()
     expect(clear?.args).toContain('-Aumid')
     expect(clear?.stdin).toBeUndefined()
+    const path = clear && argumentAfter(clear, '-File')
+    const script = await readFile(path ?? '', 'utf8')
+    expect(script).not.toContain('History.Clear(')
+    expect(script).toContain('History.RemoveGroup(')
+    expect(script).toContain('$toast.Group')
     // The call is terminal: a late show is refused instead of landing after it.
     await expect(backend.show(item())).resolves.toMatchObject({ ok: false, reason: 'disposed' })
     await backend.dispose()
@@ -830,7 +859,7 @@ describe('win32 toast backend', () => {
     }
   })
 
-  it('records the loopback port for the protocol forwarder', async () => {
+  it('emits a separate protocol action only after registration and pinning the host port', async () => {
     const os = createFakeOs()
     const directory = await mkdtemp(join(tmpdir(), 'ddn-port-'))
     const portFile = join(directory, 'activate-port')
@@ -838,14 +867,29 @@ describe('win32 toast backend', () => {
       platform: 'win32',
       processes: os.runner,
       portFile,
+      activationOrigin: () => 'http://127.0.0.1:3080',
     })
     try {
-      await expect(backend.show(item())).resolves.toEqual({ ok: true })
-      await vi.waitFor(async () => {
-        expect(await readFile(portFile, 'utf8')).toBe('3080\n')
-      })
+      await expect(backend.show(item({ activationUrl: ACTION }))).resolves.toEqual({ ok: true })
+      const xml = toastRequests(os.requests)[0]?.stdin
+      expect(xml).toContain('launch="dsh://open"')
+      expect(xml).toContain(`content="打开会话" arguments="${ACTION}"`)
+      expect(xml).not.toContain('/dnotify/click')
+      expect(backend.clickStatus?.()).toBe('ready')
+      expect(os.values.get(COMMAND_KEY)?.get('(Default)')).toContain('notify-click.ps1')
+      expect(await readFile(portFile, 'utf8')).toBe('3080\n')
+      expect(os.requests.some((r) => r.args.join(' ').includes('ddnw1'))).toBe(false)
+      await expect(backend.unregister?.()).resolves.toBe(true)
+      const calls = os.requests.length
+      await expect(backend.unregister?.()).resolves.toBe(false)
+      expect(os.requests).toHaveLength(calls)
+      expect(backend.clickStatus?.()).toBe('unsupported')
+      await backend.show(item({ activationUrl: ACTION }))
+      expect(os.values.has(SCHEME_KEY)).toBe(false)
+      expect(toastRequests(os.requests)[1]?.stdin).not.toContain('<action')
     } finally {
       await backend.dispose()
+      await rm(directory, { recursive: true, force: true })
     }
   })
 })

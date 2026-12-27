@@ -5,9 +5,8 @@
  * Registry values and `reg.exe` argument shaping for the Windows toast
  * backend.
  *
- * The backend applies and reads back these plain values; the protocol owner
- * and script command are decided here so registration and unregistration use
- * the same identity.
+ * These formatting exports describe the legacy registry layout. Runtime
+ * changes go through the guarded operations in win32-registration.ts.
  */
 
 import { protocolCommand } from './win32-toast-command.ts'
@@ -38,7 +37,7 @@ export function clickWrites(scriptPath: string): readonly RegistryWrite[] | null
   ]
 }
 
-/** Everything `probe()` must ensure before a toast can be shown and clicked. */
+/** Expected layout when both display identity and the optional action exist. */
 export function registryWrites(scriptPath: string): readonly RegistryWrite[] | null {
   const click = clickWrites(scriptPath)
   if (click === null) return null

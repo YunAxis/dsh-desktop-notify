@@ -9,23 +9,6 @@
  * travels on the helper process's stdin instead.
  */
 
-import { CLICK_SCHEME, REGISTRY_OWNER } from './win32-toast-config.ts'
-
-/**
- * `reg.exe` reports both "key not found" and "query failed" as a non-zero exit
- * with localized stderr, so ownership is confirmed through the registry
- * provider instead. Exit codes: 10 absent, 12 ours, 13 another owner, 14 unknown.
- */
-export const OWNER_QUERY_SCRIPT = [
-  "$ErrorActionPreference = 'Stop'",
-  `$key = 'HKCU:\\Software\\Classes\\${CLICK_SCHEME}'`,
-  'if (-not (Test-Path -LiteralPath $key)) { exit 10 }',
-  'try { $owner = (Get-Item -LiteralPath $key).GetValue("Owner") } catch { exit 14 }',
-  'if ($null -eq $owner) { exit 13 }',
-  `if ($owner -eq '${REGISTRY_OWNER}') { exit 12 }`,
-  'exit 13',
-].join('; ')
-
 /** The static click forwarder that ships with the plugin. */
 export const CLICK_SCRIPT_URL = new URL('../../../assets/notify-click.ps1', import.meta.url)
 
@@ -37,6 +20,7 @@ export const CLICK_SCRIPT_URL = new URL('../../../assets/notify-click.ps1', impo
 export const TOAST_HELPER_SCRIPT = `param(
   [string]$Aumid = 'DSH',
   [string]$Tag = '',
+  [string]$Group = '',
   [switch]$Probe,
   [switch]$Clear
 )
@@ -47,7 +31,7 @@ try {
   [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null
   $notifier = [Windows.UI.Notifications.ToastNotificationManager]::GetDefault().CreateToastNotifier($Aumid)
   if ($Clear) {
-    [Windows.UI.Notifications.ToastNotificationManager]::History.Clear($Aumid)
+    [Windows.UI.Notifications.ToastNotificationManager]::History.RemoveGroup($Group, $Aumid)
     [Console]::Out.WriteLine('cleared')
     exit 0
   }
@@ -64,6 +48,7 @@ try {
   $xml.LoadXml($xmlText)
   $toast = New-Object Windows.UI.Notifications.ToastNotification $xml
   if ($Tag.Length -gt 0) { $toast.Tag = $Tag }
+  $toast.Group = $Group
   $notifier.Show($toast)
   [Console]::Out.WriteLine('shown')
   exit 0
