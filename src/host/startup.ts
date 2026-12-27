@@ -208,15 +208,13 @@ export function createStartupReporter(options: StartupReporterOptions): StartupR
   let disposed = false
   let summary: StartupSummary | null = null
   let updatable: number | null = null
-  let reported = false
+  let marketPending = true
   let startedAt = 0
   let pageSeenAt = 0
   let timer: NodeJS.Timeout | null = null
 
-  const mayUseMarket = (): boolean => integrationsEnabled() && summary?.marketEnabled !== false
-
   const wantsMarketReport = (): boolean =>
-    started && !disposed && !finished && !reported && mayUseMarket()
+    started && !disposed && !finished && marketPending && integrationsEnabled()
 
   const clearTimer = (): void => {
     if (timer !== null) clearTimeout(timer)
@@ -302,8 +300,7 @@ export function createStartupReporter(options: StartupReporterOptions): StartupR
       }
     })
 
-  // Loader settlement, first attempts and the final resume snapshot run in sequence,
-  // so there is only one outstanding wait to cancel, even for a stalled optional service.
+  // Startup reads run in sequence, so only one deadline needs cancellation.
   const optionalRead = async <T>(
     ms: number,
     read: (ctx: HostContext, signal: AbortSignal) => Promise<T>,
@@ -344,10 +341,13 @@ export function createStartupReporter(options: StartupReporterOptions): StartupR
       const manager = options.ctx.get('pluginManager')
       if (!isRecord(manager) || typeof manager.listPlugins !== 'function') return null
       if (typeof manager.listBundles !== 'function') return null
-      const [plugins, bundles] = await Promise.all([
+      const inventory = Promise.all([
         (manager.listPlugins as () => Promise<unknown[]>)(),
         (manager.listBundles as () => Promise<unknown[]>)(),
       ])
+      const result = await Promise.race([inventory, wait(2_000)])
+      if (result === undefined) return null
+      const [plugins, bundles] = result
       return summarizeUserPlugins(arrayOf(plugins), arrayOf(bundles))
     } catch (error: unknown) {
       options.logger.warn(
@@ -355,6 +355,8 @@ export function createStartupReporter(options: StartupReporterOptions): StartupR
         'startup.inventory-failed',
       )
       return null
+    } finally {
+      cancelWait?.()
     }
   }
 
@@ -381,6 +383,8 @@ export function createStartupReporter(options: StartupReporterOptions): StartupR
           return
         }
         startedAt = Date.now()
+        // A page can attach during the MCP wait, before the brief is ready to send.
+        if (!inventory.marketEnabled) marketPending = false
         if (integrationsEnabled()) await optionalRead(1_500, waitForFirstAttempts)
         if (disposed) return
         summary = inventory
@@ -397,7 +401,7 @@ export function createStartupReporter(options: StartupReporterOptions): StartupR
     pageReported: maybeSend,
     reportUpdatable(value) {
       if (wantsMarketReport()) {
-        reported = true
+        marketPending = false
         updatable =
           typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null
       }

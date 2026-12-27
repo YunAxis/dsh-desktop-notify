@@ -186,6 +186,29 @@ describe('startup reporter', () => {
     })
     const candidate = { sessionId: 's1', status: 'awaiting-decision' }
 
+    it.each(['timeout', 'dispose'])('abandons a stalled plugin inventory on %s', async (action) => {
+      const pending = Promise.withResolvers<typeof plugins>()
+      const { reporter, notify, get } = setup({
+        pluginManager: { listPlugins: () => pending.promise, listBundles: async () => bundles },
+      })
+      reporter.start()
+      await vi.advanceTimersByTimeAsync(1)
+      expect(get).toHaveBeenCalledWith('pluginManager')
+      expect(reporter.wantsMarketReport()).toBe(true)
+      if (action === 'dispose') reporter.dispose()
+      else await vi.advanceTimersByTimeAsync(2_000)
+      expect(reporter.wantsMarketReport()).toBe(false)
+      expect(vi.getTimerCount()).toBe(0)
+
+      pending.resolve(plugins)
+      reporter.reportUpdatable(3)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(get).not.toHaveBeenCalledWith('mcpManager')
+      expect(get).not.toHaveBeenCalledWith('sessionAutoResume')
+      expect(notify).not.toHaveBeenCalled()
+      expect(vi.getTimerCount()).toBe(0)
+    })
+
     it('includes live connections and distinct actionable sessions in the requested order', async () => {
       const closed = vi.fn()
       const decide = vi.fn()
@@ -236,6 +259,22 @@ describe('startup reporter', () => {
       )
       expect(closed).toHaveBeenCalledOnce()
       expect(decide).not.toHaveBeenCalled()
+      expect(vi.getTimerCount()).toBe(0)
+    })
+
+    it('does not request a known absent market while MCP is settling', async () => {
+      const firstAttempt = Promise.withResolvers<void>()
+      const { reporter, notify } = setup({
+        mcpManager: { whenSettled: () => firstAttempt.promise },
+      })
+      reporter.start()
+      await vi.advanceTimersByTimeAsync(1)
+      reporter.pageAttached()
+      expect(reporter.wantsMarketReport()).toBe(false)
+      expect(notify).not.toHaveBeenCalled()
+      firstAttempt.resolve()
+      await vi.advanceTimersByTimeAsync(1)
+      expect(notify).toHaveBeenCalledOnce()
       expect(vi.getTimerCount()).toBe(0)
     })
 
