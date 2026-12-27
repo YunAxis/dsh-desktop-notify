@@ -64,7 +64,11 @@ SSE 页按本地或远程运输范围、当前浏览器配置与站点的随机�
 
 `plugins.bundle.config` 配置区从状态指示开始，依次显示宿主配置、当前浏览器配置、逐项通知配置。插件是否加载由插件页顶部的原生开关控制。宿主配置字段为 volatile，`parseConfig` 返回 getter，编排每次投递读取最新值；`browser=false` 只移除浏览器候选，不能越过本地边界，`native=false` 禁用原生。调试、对外 API、主动联动均为宿主开关。逐项配置保存在授权用户的 DSH profile，沿用 `types: [{ kind, enabled, silence }]` 和 v2 兼容归一；同一所有者档案内共享，而非按自然人识别。启动简报固定 `never`、不可选择；持久终端为独立类型。当前浏览器通知开关与聚焦总门控独立保存在站点的浏览器配置中。同源标签监听 `storage` 重读已提交值；写入失败时只在当前页生效并提示，不改宿主账号配置或浏览器权限。
 
-插件页的样式由 `src/client/styles.ts` 注入一张 `[data-ddn-ui]` 作用域的样式表，只使用 DSH 主题 token（带 fallback），不依赖 `dsh-claude-style`。开关用 transform 移动圆钮，按钮与下拉菜单有 hover/active/focus-visible/disabled 状态，`prefers-reduced-motion` 关闭位移；静默档是自定义 listbox，支持方向键、Home/End、Enter/Escape 和外部点击关闭。
+插件页的样式由 `src/client/styles.ts` 注入一张 `[data-ddn-ui]` 作用域的样式表，只使用 DSH 主题 token（带 fallback），不依赖 `dsh-claude-style`。开关用 transform 移动圆钮，按钮与下拉菜单有 hover/active/focus-visible/disabled 状态，`prefers-reduced-motion` 关闭位移；静默档和浏览器通知声音共用 listbox，支持方向键、Home/End、Enter/Escape 和外部点击关闭。
+
+声音只影响浏览器通知的呈现，不改变聚焦静默或选路。声音选择保存在本站点的浏览器存储中，不随在线状态上报。页面和 Service Worker 后备通知在调用显示接口时读取选择：「跟随系统」传 `silent: false`，「静音」和三个预设传 `silent: true`。
+
+只有预设需要确认静音。页面在 `show` 事件中检查该通知的 `silent === true`。工作线程后备在 `showNotification()` 成功后异步调用一次 `getNotifications({ tag })`，仅接受 1.5 秒内返回、标签及点击编号都匹配且明确静音的单条通知。查询不阻塞投递；无法确认、通知被替换或浏览器拒绝播放时，跳过预设，不重发通知。预设和试听共用接收页的 Web Audio 播放器；每页只保留一个播放任务，切换时先断开旧输出。修改声音、关闭浏览器通知、离开页面或停用插件时取消播放。
 
 通知正文沿用 v2 的 `workspace/session:detail`：`sessionTitle` 来自 DSH 的 `sessionTitle` 服务，workspace 取会话 `header.cwd` 的 basename；两者都取不到时正文只保留 detail，不使用字面量“会话”。子代理（`header.origin === 'subagent'`）沿 `header.parentSession` 回溯到顶层会话作为点击目标；分叉会话保留自身标题、工作区与点击目标，不按母会话上报。启动简报的点击目标是 `page:plugins`，持久终端沿用开启它的会话。启动简报只统计 profile 安装的 bundle 行。开启「主动联动」（`activeIntegrations`）且市场启用时，可以追加可升级数；市场提供“一直不提醒”快照时扣除对应插件，快照不可用则使用公开摘要的计数。`activeIntegrations` 是宿主级通用总开关，控制所有由桌面通知接入的可选跨插件联动，包括主动查询和联动信号产生的提醒。可选联动在发起查询和投递前读取当前值；它不控制 DSH 自身事件或对外通知服务的准入。
 
@@ -72,7 +76,7 @@ Ralph 循环和时间线使用各自的逐项开关和静默档，不受 `active
 
 跨插件联动通知不新增逐项配置。ChatGPT 重登提醒只在对应凭据记录或引用变动后，通过一个已认证、支持核验的通知连接询问账号插件的现有状态。同步时序允许一次延时复查；没有连接、回执过期或状态无法确认时不补发，不常驻轮询。只有账号插件明确报告登录失效或绑定的登录资料已丢失才提醒。同一次失效在宿主进程内只报一次，不做聚焦静默；手动解绑、尚未登录和暂时性故障不提醒。`chatgpt-check` 不进入背压队列；`POST /dnotify/chatgpt-relogin-report` 要求已认证所有者、同源请求与客户端头，只接受同一存活连接持有的限时一次性编号。回执只包含校验编号、页面、失效代码及同步时间，不读取或转发凭据。重登提醒在客户端通过 `pluginNavigation.openBundle('dsh-chatgpt-sub')` 打开该插件详情，缺少详情接口或调用报错时回退到插件列表。此固定目标不对外开放；Windows Desktop 的原生通知若有「打开页面」按钮，由该按钮请求跳转。
 
-原生通知统一渲染 DeepSeek 官方蓝的大肥鱼图标（`assets/deepseek-whale.png`；Windows 用 `appLogoOverride`，Linux 用 `app_icon`）并请求系统提示音（Windows `Notification.Default`，Linux `sound-name`，浏览器通知不再静默）。DSH 正常关闭时，若本进程显示过 Toast，宿主调用 `ToastNotificationManager.History.RemoveGroup` 只移除本实例随机组的 Toast，不清空共享 AUMID 下的其他通知（3 秒上限，失败只记调试日志），并通过 `bye: shutdown` 让页面关闭页面级与 Service Worker 通知；异常终止与 Linux 通知历史由平台决定，插件不处理。被引用到正文的模型输出会先去掉 Markdown 标记，再取首段。
+原生通知统一渲染 DeepSeek 官方蓝的大肥鱼图标（`assets/deepseek-whale.png`；Windows 用 `appLogoOverride`，Linux 用 `app_icon`）并请求系统提示音（Windows `Notification.Default`，Linux `sound-name`）。DSH 正常关闭时，若本进程显示过 Toast，宿主调用 `ToastNotificationManager.History.RemoveGroup` 只移除本实例随机组的 Toast，不清空共享 AUMID 下的其他通知（3 秒上限，失败只记调试日志），并通过 `bye: shutdown` 让页面关闭页面级与 Service Worker 通知；异常终止与 Linux 通知历史由平台决定，插件不处理。被引用到正文的模型输出会先去掉 Markdown 标记，再取首段。
 
 插件页将「当前浏览器配置」的权限与「宿主配置」分开。每个页面共享一个事件驱动的权限观察器；`PermissionStatus.change`、返回页面与获得焦点时重读浏览器实际权限。用户手势才可申请授权；同时申请只启动一次。同一页面最多一个提示弹窗，权限变化原位更新；同一来源和浏览器配置的关闭提示选择在 24 小时内共享并随 live 状态变化失效，不作为授权证据。局域网 HTTP 上报为 `insecure`，不申请权限、不注册工作线程。
 

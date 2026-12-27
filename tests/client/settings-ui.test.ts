@@ -126,6 +126,7 @@ describe('settings page registration', () => {
       registerSettingsUi(test.ctx, {
         react: fakeReact(),
         browserPreferences,
+        previewSound: vi.fn(),
         pipeline: createPagePipeline(),
       }),
     ).toBe(true)
@@ -144,6 +145,7 @@ describe('settings page registration', () => {
       registerSettingsUi(test.ctx, {
         react: fakeReact(),
         browserPreferences,
+        previewSound: vi.fn(),
         pipeline: createPagePipeline(),
       }),
     ).toBe(false)

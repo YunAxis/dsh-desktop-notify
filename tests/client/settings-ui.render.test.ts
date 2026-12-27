@@ -57,10 +57,93 @@ describe('settings form rendering', () => {
       '通知权限追踪',
       '当前浏览器通知开关',
       '当前浏览器总聚焦门控开关',
+      '浏览器通知声音',
     ])
     expect(switchFields(browser)).toEqual(['browserEnabled', 'focusGateEnabled'])
     expect(switchFields(kinds)[0]).toBe('types.startup.enabled')
     expect(switchFields(kinds)).not.toContain('focusGateEnabled')
+  })
+
+  it('selects and previews a local sound without requiring host writes or permission', async () => {
+    const test = setupPermissionSettings({
+      isSecureContext: true,
+      permission: 'default',
+      snapshot: { status: 'unavailable', writable: false },
+    })
+    const press = (action: unknown) => {
+      expect(action).toBeTypeOf('function')
+      if (typeof action === 'function') action()
+    }
+    const trigger = () => setting(test.rerender(), 'sound')
+    const options = () => collect(test.rerender(), (node) => node.props.role === 'option')
+    const preview = () => collect(test.rerender(), (node) => childText(node) === '试听')[0]
+    expect(trigger()?.props['aria-label']).toBe('浏览器通知声音')
+    expect(preview()).toBeUndefined()
+    press(trigger()?.props.onClick)
+    expect(
+      collect(test.rerender(), (node) => node.props.className === 'ddn-menu__label').map(childText),
+    ).toEqual(['静音', '跟随系统', '清铃', '水滴', '轻敲'])
+    expect(options()[1]?.props['aria-selected']).toBe('true')
+    const keyDown = collect(test.rerender(), (node) => node.props.role === 'listbox')[0]?.props
+      .onKeyDown
+    if (typeof keyDown === 'function') keyDown({ key: 'End', preventDefault: vi.fn() })
+    expect(options().at(-1)?.props.tabIndex).toBe(0)
+    test.preferences.setSaveResult('page-only')
+    press(options()[2]?.props.onClick)
+    expect(test.preferences.store.get().sound).toBe('bell')
+    expect(
+      collect(test.rerender(), (node) => node.props.role === 'alert').map(childText),
+    ).toContain('未保存，仅本页生效')
+    test.preferences.setSaveResult('saved')
+    press(trigger()?.props.onClick)
+    press(options()[2]?.props.onClick)
+    expect(test.preferences.store.getPageOnly().sound).toBe(false)
+    expect(test.previewSound).not.toHaveBeenCalled()
+    press(preview()?.props.onClick)
+    await Promise.resolve()
+    expect(test.previewSound).toHaveBeenCalledExactlyOnceWith('bell')
+    expect(
+      collect(test.rerender(), (node) => node.props.role === 'alert').map(childText),
+    ).toContain('试听失败，请检查站点声音权限')
+    press(trigger()?.props.onClick)
+    press(options()[0]?.props.onClick)
+    expect(test.preferences.store.get().sound).toBe('silent')
+    expect(preview()).toBeUndefined()
+    expect(collect(test.rerender(), (node) => node.props.role === 'alert')).toHaveLength(0)
+    expect(test.set).not.toHaveBeenCalled()
+    expect(test.notification.requestPermission).not.toHaveBeenCalled()
+  })
+
+  it('resolves sound choices through the current locale', () => {
+    const test = setupPermissionSettings({
+      isSecureContext: true,
+      permission: 'granted',
+      language: 'en',
+    })
+    const trigger = setting(test.tree, 'sound')
+    expect(trigger?.props['aria-label']).toBe('Browser notification sound')
+    const description = collect(test.tree, (node) => node.props.id === 'ddn-sound-description')
+    expect(description.map(childText).join('')).toContain('Preview only plays the preset')
+    const click = trigger?.props.onClick
+    if (typeof click === 'function') click()
+    expect(
+      collect(test.rerender(), (node) => node.props.className === 'ddn-menu__label').map(childText),
+    ).toEqual(['Silent', 'System default', 'Chime', 'Droplet', 'Soft knock'])
+  })
+
+  it('places preview next in keyboard order and describes browser sound limitations', () => {
+    const test = setupPermissionSettings({ isSecureContext: true, permission: 'granted' })
+    test.preferences.store.set('sound', 'drop')
+    const tree = test.rerender()
+    const buttons = collect(tree, (node) => node.type === 'button')
+    const index = buttons.findIndex((node) => node.props['data-ddn-setting'] === 'sound')
+    expect(buttons[index + 1]?.props['aria-label']).toBe('试听 水滴')
+    expect(buttons[index + 1]?.props['aria-describedby']).toBe('ddn-sound-description')
+    expect(buttons[index + 1]?.props.title).toContain('试听只播放预设音')
+    const description = collect(tree, (node) => node.props.id === 'ddn-sound-description')
+    expect(description.map(childText).join('')).toContain('自动播放')
+    expect(description.map(childText).join('')).toContain('确认系统提示音已静音')
+    expect(buttons[index]?.props['aria-describedby']).toContain('ddn-sound-description')
   })
 
   it('only shows a local navigation warning for the latest completed click', () => {
@@ -835,11 +918,12 @@ describe('settings form rendering', () => {
     )
     const tree = test.rerender()
     expect(buttonLabels(tree)).not.toContain('设置并重启')
-    expect(rowLabels(tree).slice(-4)).toEqual([
+    expect(rowLabels(tree).slice(-5)).toEqual([
       '通知权限追踪',
       'Windows Firefox 兼容性',
       '当前浏览器通知开关',
       '当前浏览器总聚焦门控开关',
+      '浏览器通知声音',
     ])
     expect(statusTexts(tree)).toContain('浏览器和原生通知均可用，Firefox 点击跳转尚未验证')
     expect(collect(tree, (element) => element.type === 'p')).toHaveLength(1)

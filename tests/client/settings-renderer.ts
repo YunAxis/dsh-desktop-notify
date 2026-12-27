@@ -374,7 +374,7 @@ export function renderRegistered(
   browserPreferences: BrowserPreferencesStore,
   pipeline: PagePipelineSource = readyPipeline(),
   getForm?: () => PageFormLike,
-): { tree: unknown; rerender: (view?: string) => unknown } {
+) {
   let component: ((props: Record<string, unknown>) => unknown) | undefined
   const ctx: ClientContext = {
     ...base,
@@ -386,9 +386,10 @@ export function renderRegistered(
       },
     },
   }
-  expect(registerSettingsUi(ctx, { react, browserPreferences, pipeline })).toBe(true)
+  const previewSound = vi.fn(async () => false)
+  expect(registerSettingsUi(ctx, { react, browserPreferences, pipeline, previewSound })).toBe(true)
   if (component === undefined) throw new Error('settings component not registered')
   const registered = component
   const render = (view = 'page'): unknown => react.render(registered, { view, form: getForm?.() })
-  return { tree: render(), rerender: render }
+  return { tree: render(), rerender: render, previewSound }
 }

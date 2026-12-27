@@ -234,7 +234,12 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
   // and the startup report are not web-only. Only the browser permission
   // prompt is: Electron grants page notifications without asking the page.
   if (ui !== undefined) {
-    registerSettingsUi(ctx, { react: ui.react as ReactLike, browserPreferences, pipeline })
+    registerSettingsUi(ctx, {
+      react: ui.react as ReactLike,
+      browserPreferences,
+      previewSound: sounds.preview,
+      pipeline,
+    })
   }
   if (runtime === 'web') {
     installPermissionPrompt(ctx, { browserPreferences })
