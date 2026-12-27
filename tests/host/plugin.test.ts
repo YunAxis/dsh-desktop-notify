@@ -319,6 +319,120 @@ describe('plugin load', () => {
     test.disposeAll()
   })
 
+  it('continues route rollback if one disposer throws and preserves the original error', async () => {
+    const test = harness(await home())
+    const register = test.ctx.webServer.register
+    vi.spyOn(test.ctx.webServer, 'register').mockImplementation((route) => {
+      if (test.routes.length === 3) throw new Error('cannot mount')
+      const release = register(route)
+      const broken = test.routes.length === 2
+      return () => {
+        release()
+        if (broken) throw new Error('cannot unmount')
+      }
+    })
+    await expect(apply(test.ctx, {})).rejects.toThrow('cannot mount')
+    expect(test.routes).toHaveLength(0)
+    test.disposeAll()
+  })
+
+  it('rolls back partial observers, routes and native resources on startup failure', async () => {
+    const test = harness(await home())
+    const dispose = vi.fn(async () => undefined)
+    vi.mocked(selectBackend).mockReturnValue({
+      kind: 'linux-dbus',
+      probe: async () => true,
+      show: async () => ({ ok: true }),
+      dispose,
+    })
+    const register = test.ctx.on
+    vi.spyOn(test.ctx, 'on').mockImplementation((event, listener, options) => {
+      if (String(event) === 'workflow/agent-end') throw new Error('observer failed')
+      return register(event, listener, options)
+    })
+    await expect(apply(test.ctx, {})).rejects.toThrow('observer failed')
+    expect(test.events).toEqual([])
+    expect(test.routes).toEqual([])
+    expect(test.provided.size).toBe(0)
+    expect(test.logs).not.toContain('plugin.started')
+    expect(dispose).toHaveBeenCalledOnce()
+    test.disposeAll()
+    expect(dispose).toHaveBeenCalledOnce()
+  })
+
+  it('does not publish services or routes after unload during asynchronous startup', async () => {
+    const test = harness(await home())
+    const starting = apply(test.ctx, {})
+    test.disposeAll()
+    await starting.catch(() => undefined)
+    expect(test.provided.size).toBe(0)
+    expect(test.logs).not.toContain('plugin.started')
+    expect(test.routes).toEqual([])
+    expect(test.events).toEqual([])
+  })
+
+  it('closes admission synchronously and shares one ordered cleanup even when a hook fails', async () => {
+    const test = harness(await home())
+    const clearing = Promise.withResolvers<boolean>()
+    const clearHistory = vi.fn(() => clearing.promise)
+    const dispose = vi.fn(async () => undefined)
+    vi.mocked(selectBackend).mockReturnValue({
+      kind: 'win32-toast',
+      probe: async () => true,
+      show: async () => ({ ok: true }),
+      clearHistory,
+      dispose,
+    })
+    const app = await compose(test.ctx, parseConfig({}))
+    const first = app.dispose()
+    const second = app.dispose()
+    expect(test.events).toEqual([])
+    expect(test.routes).toEqual([])
+    expect(second).toBe(first)
+    expect(app.notifier.enqueue(NATIVE_INTENT).reason).toBe('unloaded')
+    expect(dispose).not.toHaveBeenCalled()
+    clearing.reject(new Error('clear failed'))
+    await second
+    expect(clearHistory).toHaveBeenCalledOnce()
+    expect(dispose).toHaveBeenCalledOnce()
+    test.disposeAll()
+    expect(dispose).toHaveBeenCalledOnce()
+  })
+
+  it('revokes in-flight writes and retained handlers as soon as the mount stops', async () => {
+    const test = harness(await home())
+    const unregister = vi.fn(async () => true)
+    vi.mocked(selectBackend).mockReturnValue({
+      kind: 'win32-toast',
+      probe: async () => true,
+      show: async () => ({ ok: true }),
+      dispose: async () => undefined,
+      unregister,
+    })
+    const app = await compose(test.ctx, parseConfig({}))
+    const handler = test.routes.find(({ path }) => path === '/dnotify/uninstall-windows')?.handler
+    if (!handler) throw new Error('missing uninstall route')
+    const submit = async () => {
+      const response = new FakeResponse()
+      await handler(
+        fakeRequest({
+          url: '/dnotify/uninstall-windows',
+          method: 'POST',
+          body: '{"confirm":true}',
+          headers: { host: 'localhost', 'x-ddn-client': '1', 'content-type': 'application/json' },
+        }),
+        response.asResponse(),
+        { id: 'owner', principal: { kind: 'owner' } },
+      )
+      return response.statusCode
+    }
+    const pending = submit()
+    await app.dispose()
+    expect(await pending).toBe(403)
+    expect(await submit()).toBe(403)
+    expect(unregister).not.toHaveBeenCalled()
+  })
+
   it('wires a verifiable token service and disposes the composition', async () => {
     const dir = await home()
     const test = harness(dir)

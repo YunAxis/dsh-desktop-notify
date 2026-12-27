@@ -35,9 +35,14 @@ function guard(
   handler: WebRouteLike['handler'],
   logger: LoggerLike,
   origin: (() => string) | undefined,
+  mount: AbortSignal,
 ): WebRouteLike['handler'] {
   const method = methodOf(spec)
   return async (req: IncomingMessage, res: ServerResponse, peer?: PeerScope) => {
+    if (mount.aborted) {
+      sendProblem(res, 'forbidden', '通知插件已停用。', spec.path)
+      return
+    }
     if (method !== null && req.method !== method) {
       sendMethodNotAllowed(res, method)
       return
@@ -62,7 +67,17 @@ function guard(
       return
     }
     try {
-      await handler(req, res, peer)
+      // Owner POSTs recheck this signal after reading the body. Existing event
+      // streams use their own orderly shutdown so the final bye can still flush.
+      const scope =
+        method === 'POST' && peer !== undefined
+          ? {
+              id: peer.id,
+              principal: peer.principal,
+              signal: peer.signal ? AbortSignal.any([mount, peer.signal]) : mount,
+            }
+          : peer
+      await handler(req, res, scope)
     } catch (error) {
       logger.error(
         { route: spec.id, error: error instanceof Error ? error.name : 'unknown' },
@@ -85,7 +100,18 @@ function guard(
  */
 export function registerRoutes(ctx: HostContext, deps: RegisterRoutesDeps): void {
   ctx.effect(() => {
+    const mount = new AbortController()
     const disposers: (() => void)[] = []
+    const release = () => {
+      mount.abort()
+      for (const dispose of disposers.splice(0).reverse()) {
+        try {
+          dispose()
+        } catch {
+          deps.logger.warn({}, 'route.release-failed')
+        }
+      }
+    }
     try {
       for (const spec of ROUTES) {
         if (spec.kind === 'prefix') continue
@@ -96,7 +122,7 @@ export function registerRoutes(ctx: HostContext, deps: RegisterRoutesDeps): void
             kind: spec.kind,
             path: spec.path,
             auth: spec.auth,
-            handler: guard(spec, handler, deps.logger, deps.origin),
+            handler: guard(spec, handler, deps.logger, deps.origin, mount.signal),
           }),
         )
       }
@@ -114,11 +140,9 @@ export function registerRoutes(ctx: HostContext, deps: RegisterRoutesDeps): void
         }),
       )
     } catch (error) {
-      for (const dispose of disposers) dispose()
+      release()
       throw error
     }
-    return () => {
-      for (const dispose of disposers) dispose()
-    }
+    return release
   }, 'dsh-desktop-notify: routes')
 }
