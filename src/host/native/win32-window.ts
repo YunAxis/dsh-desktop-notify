@@ -14,13 +14,12 @@
 
 import { type ChildProcess, spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
+import type { LaunchResult } from '../launcher.ts'
 import { windowsPowerShellPath } from './system-paths.ts'
 
 /** Result of one window raise. */
-export interface WindowRaiseResult {
-  readonly ok: boolean
-  readonly reason?: 'exit' | 'spawn-failed' | 'timeout' | 'helper-missing'
-}
+export type WindowRaiseResult =
+  LaunchResult | { readonly ok: false; readonly reason: 'helper-missing' }
 
 /** Spawn shape used by tests. */
 export type WindowSpawnLike = (
@@ -75,18 +74,26 @@ export function createWin32WindowRaiser(
     }
     return new Promise<WindowRaiseResult>((resolve) => {
       let settled = false
+      let spawned = false
       const finish = (result: WindowRaiseResult): void => {
         if (settled) return
         settled = true
         clearTimeout(timer)
         resolve(result)
       }
+      child.once('spawn', () => {
+        spawned = true
+      })
       const timer = setTimeout(() => {
-        child.kill()
         finish({ ok: false, reason: 'timeout' })
+        try {
+          child.kill()
+        } catch {
+          // Cleanup must not make an uncertain launch eligible for retry.
+        }
       }, timeoutMs)
       child.once('error', () => {
-        finish({ ok: false, reason: 'spawn-failed' })
+        finish({ ok: false, reason: spawned ? 'launch-error' : 'spawn-failed' })
       })
       child.once('exit', (code) => {
         finish(code === 0 ? { ok: true } : { ok: false, reason: 'exit' })

@@ -5,6 +5,7 @@
 
 import { FIREFOX_NOTIFICATION_PREF } from '../shared/contract.ts'
 import type { NotificationKind, SilenceMode } from '../shared/kinds.ts'
+import type { BrowserSound } from './browser-preferences.ts'
 import type { LocalizedText } from './dsh-ctx.ts'
 import type { PermissionState } from './permission-state.ts'
 
@@ -32,8 +33,26 @@ export const SETTINGS_COPY = {
   browserEnabled: { zh: '当前浏览器通知开关', en: 'Notifications in this browser' },
   kindTitle: { zh: '逐项通知配置', en: 'Per-notification settings' },
   focusGateEnabled: { zh: '当前浏览器总聚焦门控开关', en: 'Focus-based silencing in this browser' },
+  sound: { zh: '浏览器通知声音', en: 'Browser notification sound' },
+  soundHint: {
+    zh: '试听只播放预设音。收到通知时，浏览器确认系统提示音已静音后才播放预设音。无法确认或自动播放受限时，可能只有系统音或无声。',
+    en: 'Preview only plays the preset. For notifications, it plays only if the browser confirms the system chime is muted. Otherwise, or if autoplay is blocked, you may hear the system chime or no sound.',
+  },
+  preview: { zh: '试听', en: 'Preview' },
+  previewFailed: {
+    zh: '试听失败，请检查站点声音权限',
+    en: 'Preview failed. Check site audio permissions.',
+  },
   pageOnly: { zh: '未保存，仅本页生效', en: 'Not saved, applies to this page only' },
 } satisfies Record<string, LocalizedText>
+
+export const SOUND_LABELS: Record<BrowserSound, LocalizedText> = {
+  silent: { zh: '静音', en: 'Silent' },
+  system: { zh: '跟随系统', en: 'System default' },
+  bell: { zh: '清铃', en: 'Chime' },
+  drop: { zh: '水滴', en: 'Droplet' },
+  knock: { zh: '轻敲', en: 'Soft knock' },
+}
 
 type KindText = string | LocalizedText
 

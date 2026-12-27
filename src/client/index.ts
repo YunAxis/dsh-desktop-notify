@@ -9,14 +9,7 @@
  * can use the plugin's dedicated service worker.
  */
 
-import {
-  type AckReport,
-  type AckResult,
-  CLIENT_HEADER,
-  CLIENT_HEADER_VALUE,
-  type Delivery,
-  type Runtime,
-} from '../shared/contract.ts'
+import type { AckResult, Delivery, Runtime } from '../shared/contract.ts'
 import { makePageId } from '../shared/ids.ts'
 import { createBrowserPreferences } from './browser-preferences.ts'
 import { confirmChatGptRelogin } from './chatgpt-relogin.ts'
@@ -26,6 +19,7 @@ import { createEventStream } from './event-stream.ts'
 import { isFirefoxOnWindows } from './firefox-pref.ts'
 import type { NavigateOutcome } from './navigate.ts'
 import { createNavigationQueue } from './navigation-queue.ts'
+import { createNotificationSounds } from './notification-sound.ts'
 import {
   createPageNotifier,
   type PageNotificationFailure,
@@ -42,31 +36,15 @@ import {
 import { createPresence, type Presence } from './presence.ts'
 import { raiseDesktopWindow } from './raise.ts'
 import { createReceiver } from './receiver.ts'
-import { postPageReport } from './report.ts'
+import { postAck, postPageReport } from './report.ts'
 import { detectRuntime } from './runtime.ts'
 import { createSessionTracker } from './session-tracker.ts'
 import { type ReactLike, registerSettingsUi } from './settings-ui.ts'
 import { reportStartup } from './startup.ts'
 import { createNotificationWorker, type NotificationWorker } from './sw-client.ts'
 
-const ACK_ENDPOINT = '/dnotify/ack'
 /** How long the desktop page lane steps aside after a failed show. */
 const PAGE_LANE_RETRY_MS = 60_000
-const ACK_TIMEOUT_MS = 1_500
-
-function postAck(report: AckReport): void {
-  void fetch(ACK_ENDPOINT, {
-    method: 'POST',
-    headers: {
-      'content-type': 'application/json',
-      [CLIENT_HEADER]: CLIENT_HEADER_VALUE,
-    },
-    credentials: 'same-origin',
-    cache: 'no-store',
-    body: JSON.stringify(report),
-    signal: AbortSignal.timeout(ACK_TIMEOUT_MS),
-  }).catch(() => undefined)
-}
 
 function resultOf(outcome: NavigateOutcome): AckResult {
   if (outcome.ok) return 'navigated'
@@ -89,9 +67,17 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
   let refreshPresence: () => void = () => undefined
   const receiver = createReceiver(window, () => refreshPresence())
   const browserPreferences = createBrowserPreferences(window)
+  const sounds = createNotificationSounds(browserPreferences.get)
   const pipeline = createPagePipeline()
   let pageLaneTimer: ReturnType<typeof setTimeout> | null = null
   let disposed = false
+  const dispatch: typeof navigation.dispatch = (target, onOutcome) => {
+    const finish = pipeline.beginNavigation()
+    navigation.dispatch(target, (outcome) => {
+      if (!disposed) finish(outcome.ok)
+      onOutcome?.(outcome)
+    })
+  }
   /** Connections this page has held; the first one is the load-time report. */
   let helloCount = 0
   const tracker = createSessionTracker({
@@ -126,6 +112,16 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
       void postPageReport(report, { keepalive }).then((result) => {
         if (disposed || keepalive) return
         if (pipeline.receive(report.seq, result)) requestReconnect()
+        // Hello re-announces presence. A pre-handshake or disconnected report
+        // cannot authorize an Electron prompt for an unusable stream.
+        if (
+          result.status === 'accepted' &&
+          !result.reconnect &&
+          !result.hostBrowserDisabled &&
+          report.seq === presence.seq &&
+          pipeline.get().connection === 'online'
+        )
+          prepareDesktopPermission()
       })
     },
   })
@@ -144,11 +140,14 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
     desktopPermissionRequested = true
     void requestNotificationPermission().then(presence.refresh, presence.refresh)
   }
-  const stopPreferenceReporting = browserPreferences.subscribe(() => {
-    presence.refresh()
-    prepareDesktopPermission()
+  let previous = browserPreferences.get()
+  const stopPreferenceReporting = browserPreferences.subscribe((next) => {
+    const enabledChanged = next.browserEnabled !== previous.browserEnabled
+    const gateChanged = next.focusGateEnabled !== previous.focusGateEnabled
+    if (enabledChanged || next.sound !== previous.sound) sounds.reset()
+    previous = next
+    if (enabledChanged || gateChanged) presence.refresh()
   })
-  prepareDesktopPermission()
 
   const retirePageLane = (reason: PageNotificationFailure): void => {
     // A surface that cannot construct a notification would swallow every
@@ -168,6 +167,7 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
   }
 
   const pageNotifier: PageNotifier = createPageNotifier({
+    sound: sounds.notification,
     ...(runtime === 'web'
       ? {
           permission: () => {
@@ -190,8 +190,8 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
       }, 120)
     },
     onActivate: (delivery, clickId) => {
-      navigation.dispatch(delivery.target, (outcome) => {
-        postAck({
+      dispatch(delivery.target, (outcome) => {
+        void postAck({
           clickId,
           deliveryId: delivery.deliveryId,
           entry: 'browser-page',
@@ -204,6 +204,7 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
   })
 
   const closePageNotifications = (): void => {
+    sounds.reset()
     pageNotifier.closeAll()
   }
   window.addEventListener('pagehide', closePageNotifications)
@@ -212,7 +213,12 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
   // and the startup report are not web-only. Only the browser permission
   // prompt is: Electron grants page notifications without asking the page.
   if (ui !== undefined) {
-    registerSettingsUi(ctx, { react: ui.react as ReactLike, browserPreferences, pipeline })
+    registerSettingsUi(ctx, {
+      react: ui.react as ReactLike,
+      browserPreferences,
+      previewSound: sounds.preview,
+      pipeline,
+    })
   }
   if (runtime === 'web') {
     installPermissionPrompt(ctx, { browserPreferences })
@@ -224,12 +230,13 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
   const worker =
     runtime === 'web' && window.isSecureContext !== false && 'serviceWorker' in navigator
       ? createNotificationWorker({
+          sound: sounds.notification,
           container: navigator.serviceWorker,
           origin: location.origin,
           onlineTarget: window,
           onNavigate: ({ message, target }) => {
-            navigation.dispatch(target, (outcome) => {
-              postAck({
+            dispatch(target, (outcome) => {
+              void postAck({
                 clickId: message.clickId,
                 deliveryId: message.deliveryId,
                 entry: 'browser-sw',
@@ -272,7 +279,7 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
       if (reason !== 'shutdown') return
       // The host is unloading the plugin: dismiss what this page still shows
       // and what the worker posted, so nothing stale survives the restart.
-      pageNotifier.closeAll()
+      closePageNotifications()
       void worker?.closeNotifications()
     },
     onDelivery: (delivery: Delivery) => {
@@ -286,8 +293,8 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
       )
     },
     onNavigate: (command) => {
-      raiseDesktopWindow()
-      navigation.dispatch(command.target)
+      // The host already raised the window. Do not launch a second helper.
+      if (runtime === 'desktop' && !disposed) dispatch(command.target)
     },
   })
   requestReconnect = () => {
@@ -304,7 +311,7 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
     } catch {
       // A sandboxed page may refuse history writes; navigating still works.
     }
-    if (initialTarget.kind !== 'url') navigation.dispatch(initialTarget)
+    if (initialTarget.kind !== 'url') dispatch(initialTarget)
   }
 
   stream.start()
@@ -317,6 +324,7 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
       presence.dispose()
       receiver.dispose()
       stopPreferenceReporting()
+      sounds.dispose()
       browserPreferences.dispose()
       stream.dispose()
       tracker.dispose()
@@ -340,9 +348,8 @@ export async function presentDelivery(
 ): Promise<void> {
   // A newer local opt-out wins even if the host queued the delivery earlier.
   if (!enabled()) return
-  // The page path keeps the click handler in the page. On desktop this is the
-  // only path that can avoid opening a browser: Electron still shows the
-  // Notification, but the click stays in the page and can switch the session.
+  // Electron keeps page clicks in the renderer. Only Web can fall back to a
+  // service worker; native desktop actions arrive separately as navigation.
   const pageResult = pageNotifier.show(delivery)
   if (pageResult.shown) return
   const result =

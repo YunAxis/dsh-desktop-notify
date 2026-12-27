@@ -18,6 +18,11 @@ describe('raiseDesktopWindow', () => {
     expect(init.method).toBe('POST')
     expect((init.headers as Record<string, string>)['x-ddn-client']).toBe('1')
     expect(init.credentials).toBe('same-origin')
+    expect(init).toMatchObject({
+      mode: 'same-origin',
+      redirect: 'error',
+      referrerPolicy: 'origin',
+    })
     await Promise.resolve()
   })
 

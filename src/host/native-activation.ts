@@ -9,7 +9,6 @@
  * capability token, then run the same activator the HTTP routes use.
  */
 
-import type { AckResult } from '../shared/contract.ts'
 import type { ActivationOutcome, Activator } from './activator.ts'
 import type { LoggerLike } from './dsh.ts'
 import type { ClickRecord } from './ledger.ts'
@@ -26,7 +25,7 @@ export interface NativeActivationDeps {
   readonly now?: () => number
 }
 
-function resultOf(outcome: ActivationOutcome): AckResult {
+function resultOf(outcome: ActivationOutcome): ClickRecord['result'] {
   switch (outcome.kind) {
     case 'failed':
       return outcome.reason === 'not-ready' ? 'not-ready' : 'open-failed'
@@ -35,6 +34,7 @@ function resultOf(outcome: ActivationOutcome): AckResult {
     case 'focused':
       return 'focused'
     case 'delivered':
+      return 'dispatched'
     case 'opened':
       return 'navigated'
   }

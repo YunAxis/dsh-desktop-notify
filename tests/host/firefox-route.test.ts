@@ -226,6 +226,35 @@ describe('Firefox preference route', () => {
     expect(oversized.statusCode).toBe(400)
   })
 
+  it.each(['status', 'set', 'revert'])(
+    'does not access Firefox after the owner is revoked during a %s request',
+    async (action) => {
+      const { root } = await fixture()
+      const manager = createFirefoxPrefManager({ root, platform: 'win32' })
+      const status = vi.spyOn(manager, 'status')
+      const apply = vi.spyOn(manager, 'apply')
+      const handle = createFirefoxPrefHandler({ manager, origin: () => origin })
+      const lifetime = new AbortController()
+      const response = new FakeResponse()
+      const pending = handle(
+        fakeRequest({
+          url: '/dnotify/firefox-pref',
+          method: 'POST',
+          headers: { host: 'localhost', 'content-type': 'application/json' },
+          body: JSON.stringify({ action, restart: true }),
+        }),
+        response.asResponse(),
+        { ...owner(), signal: lifetime.signal },
+      )
+      lifetime.abort()
+      await pending
+      expect(response.statusCode).toBe(403)
+      expect(status).not.toHaveBeenCalled()
+      expect(apply).not.toHaveBeenCalled()
+      expect(restartFirefox).not.toHaveBeenCalled()
+    },
+  )
+
   it('rate-limits repeated requests', async () => {
     const { root } = await fixture()
     const handler = createFirefoxPrefHandler({

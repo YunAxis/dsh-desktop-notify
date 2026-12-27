@@ -11,6 +11,7 @@
  * clearing the toast history stays part of normal disposal.
  */
 
+import { z } from 'zod'
 import type { PeerScope, WebRouteLike } from '../dsh.ts'
 import {
   isDirectHostRequest,
@@ -23,6 +24,7 @@ import {
 
 /** Smallest body that can carry the confirmation. */
 const BODY_MAX_BYTES = 256
+const ConfirmationSchema = z.strictObject({ confirm: z.literal(true) })
 
 /** Dependencies of the uninstall route. */
 export interface UninstallWindowsDeps {
@@ -64,6 +66,10 @@ export function createUninstallWindowsHandler(deps: UninstallWindowsDeps): WebRo
       return
     }
     const body = await readBoundedBody(req, BODY_MAX_BYTES)
+    if (peer.signal?.aborted === true) {
+      sendProblem(res, 'forbidden', '当前所有者会话已失效。', '/dnotify/uninstall-windows')
+      return
+    }
     if (!body.ok) {
       sendProblem(res, 'body-invalid', '请求体无法读取。', '/dnotify/uninstall-windows')
       return
@@ -73,7 +79,10 @@ export function createUninstallWindowsHandler(deps: UninstallWindowsDeps): WebRo
       sendProblem(res, 'body-invalid', '请求体不是合法 JSON。', '/dnotify/uninstall-windows')
       return
     }
-    if ((json.value as { confirm?: unknown }).confirm !== true) {
+    if (
+      !Object.hasOwn(json.value, 'confirm') ||
+      !ConfirmationSchema.safeParse(json.value).success
+    ) {
       sendProblem(res, 'body-invalid', '需要显式 confirm:true。', '/dnotify/uninstall-windows')
       return
     }

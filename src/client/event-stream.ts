@@ -24,11 +24,12 @@ import {
   isValidUrlTarget,
   SESSION_ID_PATTERN,
 } from '../shared/target.ts'
+import { SAME_ORIGIN } from './request-policy.ts'
 import { createSseParser, type SseMessage } from './sse-parser.ts'
 
 export { createSseParser, type SseMessage } from './sse-parser.ts'
 
-/** The host sends `hello` immediately; cover both response headers and first bytes. */
+/** The host sends `hello` immediately; headers and comments alone cannot confirm a page. */
 export const STREAM_START_TIMEOUT_MS = 1_500
 /** The host's keepalive is every 25 seconds; a socket may go silent after sleep. */
 export const STREAM_IDLE_TIMEOUT_MS = 60_000
@@ -196,13 +197,15 @@ function connectionParser(run: Connection, options: EventStreamOptions, onTraffi
   const parser = createSseParser(
     (message) => {
       if (ended || signal.aborted) return
+      if (!run.greeted && message.event !== 'hello') return
       switch (message.event) {
         case 'hello': {
           if (run.greeted) return
           const hello = parseHello(eventPayload(message), options.pageId)
           if (hello === null) return
           run.greeted = true
-          options.onHello?.(hello)
+          options.onState?.('open')
+          if (!signal.aborted) options.onHello?.(hello)
           return
         }
         case 'bye': {
@@ -221,7 +224,7 @@ function connectionParser(run: Connection, options: EventStreamOptions, onTraffi
           return
         }
         case 'chatgpt-check': {
-          if (!run.greeted || options.onChatGptCheck === undefined) return
+          if (options.onChatGptCheck === undefined) return
           const value = eventPayload(message)
           if (
             !isRecord(value) ||
@@ -244,7 +247,7 @@ function connectionParser(run: Connection, options: EventStreamOptions, onTraffi
       }
     },
     () => {
-      if (!ended && !signal.aborted) options.onPing?.()
+      if (run.greeted && !ended && !signal.aborted) options.onPing?.()
     },
   )
   return {
@@ -264,13 +267,16 @@ async function readConnection(run: Connection, options: EventStreamOptions, onTr
     const chunk = await reader.read()
     if (chunk.done || run.controller.signal.aborted) break
     if (chunk.value.length === 0) continue
-    resetTimeout(run, STREAM_IDLE_TIMEOUT_MS)
     frames.parser.push(chunk.value)
+    if (run.greeted && !frames.ended && !run.controller.signal.aborted) {
+      resetTimeout(run, STREAM_IDLE_TIMEOUT_MS)
+    }
   }
 }
 
 function isEventResponse(response: Response): boolean {
   return (
+    !response.redirected &&
     response.status === 200 &&
     response.headers.get('content-type')?.split(';', 1)[0]?.trim().toLowerCase() === SSE_MEDIA_TYPE
   )
@@ -287,7 +293,6 @@ export function createEventStream(options: EventStreamOptions): EventStream {
   let started = false
   let disposed = false
   let stopped = false
-  let open = false
   let connectSeq = 0
   let failures = 0
 
@@ -341,17 +346,13 @@ export function createEventStream(options: EventStreamOptions): EventStream {
       const response = await fetchImpl(url, {
         method: 'GET',
         headers: { [CLIENT_HEADER]: CLIENT_HEADER_VALUE, accept: SSE_MEDIA_TYPE },
-        credentials: 'same-origin',
-        cache: 'no-store',
-        redirect: 'error',
+        ...SAME_ORIGIN,
         signal: run.controller.signal,
       })
       run.body = response.body
       if (run.controller.signal.aborted) return
       if (response.status === 401 || response.status === 403) stopped = true
       if (!isEventResponse(response) || run.body === null) return
-      open = true
-      options.onState?.('open')
       await readConnection(run, readOptions, onTraffic)
     } catch {
       // Timeouts, network failures and invalid framing all retry with backoff.
@@ -359,7 +360,6 @@ export function createEventStream(options: EventStreamOptions): EventStream {
       stopConnection(run)
       run.reader?.releaseLock()
       active = null
-      open = false
       if (!disposed) options.onState?.('closed')
       if (run.rebuild) void connect()
       else scheduleRetry()
@@ -403,7 +403,7 @@ export function createEventStream(options: EventStreamOptions): EventStream {
       }
     },
     get connected() {
-      return open
+      return active?.greeted === true && !active.controller.signal.aborted
     },
   }
 }

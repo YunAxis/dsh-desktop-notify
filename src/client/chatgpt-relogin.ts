@@ -9,18 +9,11 @@ import {
   CLIENT_HEADER,
   CLIENT_HEADER_VALUE,
 } from '../shared/contract.ts'
+import { SAME_ORIGIN } from './request-policy.ts'
 
 const STATUS_PATH = '/_dsh/dsh-chatgpt-sub/getCodexBridgeStatus'
 const REQUEST_TIMEOUT_MS = 1_500
 const RETRY_DELAY_MS = 1_250
-
-const SAME_ORIGIN = {
-  mode: 'same-origin',
-  credentials: 'same-origin',
-  redirect: 'error',
-  cache: 'no-store',
-  referrerPolicy: 'origin',
-} as const satisfies RequestInit
 
 type Status = Pick<ChatGptReloginReport, 'code' | 'lastSyncAt'> | 'retry' | null
 

@@ -62,6 +62,32 @@ describe('startup report', () => {
     await reportStartup({ startupMarket: true })
     const report = fetchMock.mock.calls.find(([url]) => url === '/dnotify/startup-report')
     expect(report?.[1]).toEqual(expect.objectContaining({ body: JSON.stringify({ updatable: 2 }) }))
+    expect(fetchMock).toHaveBeenCalledTimes(3)
+    for (const [, init] of fetchMock.mock.calls) {
+      expect(init).toMatchObject({
+        mode: 'same-origin',
+        redirect: 'error',
+        referrerPolicy: 'origin',
+      })
+    }
+  })
+
+  it('does not parse a redirected market response, even when the status is successful', async () => {
+    const json = vi.fn()
+    const redirected = { ok: true, redirected: true, json }
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(redirected)
+      .mockResolvedValueOnce(Response.json({ updatable: 1, packages: [{ name: 'a' }] }))
+      .mockResolvedValueOnce(redirected)
+      .mockResolvedValueOnce(Response.json({ ok: true }))
+    vi.stubGlobal('fetch', fetchMock)
+    await reportStartup({ startupMarket: true })
+    expect(json).not.toHaveBeenCalled()
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      '/dnotify/startup-report',
+      expect.objectContaining({ body: JSON.stringify({ updatable: 1 }) }),
+    )
   })
 
   it('keeps the public count when the never-remind snapshot is unavailable', async () => {

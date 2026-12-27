@@ -15,7 +15,14 @@ import {
   type NotificationKind,
   type SilenceMode,
 } from '../shared/kinds.ts'
-import type { BrowserPreferences, PageOnlyPreferences } from './browser-preferences.ts'
+import {
+  BROWSER_SOUNDS,
+  type BrowserPreferences,
+  type BrowserPreferencesStore,
+  type BrowserSound,
+  type BrowserSwitch,
+  type PageOnlyPreferences,
+} from './browser-preferences.ts'
 import type { LocalizedText } from './dsh-ctx.ts'
 import type { PagePipelineSnapshot } from './page-pipeline.ts'
 import type { PermissionState } from './permission-state.ts'
@@ -32,6 +39,8 @@ import {
   KIND_LABELS,
   PERMISSION_STATUS,
   SETTINGS_COPY,
+  SILENCE_OPTIONS,
+  SOUND_LABELS,
 } from './settings-ui-copy.ts'
 import type { FirefoxCompatibility, SettingsViewState } from './settings-ui-model.ts'
 import type { ReactLike } from './settings-ui-types.ts'
@@ -55,7 +64,9 @@ export interface SettingsRenderInput {
   readonly firefoxBusy: boolean
   readonly firefoxStatus: { readonly label: string; readonly tone: 'ok' | 'warn' | 'error' }
   readonly onRequestPermission: () => void
-  readonly onBrowserPreference: (field: keyof BrowserPreferences, next: boolean) => void
+  readonly onBrowserPreference: BrowserPreferencesStore['set']
+  readonly previewFailed: boolean
+  readonly onPreview: () => void
   readonly onResetFocusGate: () => void
   readonly onSwitch: (field: string, next: boolean) => void
   readonly onKind: (kind: NotificationKind, patch: Partial<Omit<KindSetting, 'kind'>>) => void
@@ -225,10 +236,7 @@ function renderRestoreDefault(input: SettingsRenderInput): unknown {
   )
 }
 
-function renderBrowserPreference(
-  input: SettingsRenderInput,
-  field: keyof BrowserPreferences,
-): unknown {
+function renderBrowserPreference(input: SettingsRenderInput, field: BrowserSwitch): unknown {
   const { react, resolveText } = input
   const unsaved = input.pageOnly[field]
   const focusGate = field === 'focusGateEnabled'
@@ -259,6 +267,61 @@ function renderBrowserPreference(
   })
 }
 
+function renderSoundRow(input: SettingsRenderInput): unknown {
+  const {
+    react,
+    resolveText,
+    browserPreferences: { sound },
+  } = input
+  const label = resolveText(SETTINGS_COPY.sound)
+  const hint = resolveText(SETTINGS_COPY.soundHint)
+  const descriptionId = 'ddn-sound-description'
+  const preset = sound !== 'silent' && sound !== 'system'
+  const warning = (message: LocalizedText) =>
+    react.createElement('span', { className: 'ddn-warning', role: 'alert' }, resolveText(message))
+  return react.createElement(Row, {
+    react,
+    label,
+    disabled: false,
+    control: react.createElement(
+      'div',
+      { className: 'ddn-pref-actions' },
+      react.createElement('span', { className: 'ddn-sr-only', id: descriptionId }, hint),
+      input.pageOnly.sound ? warning(SETTINGS_COPY.pageOnly) : null,
+      preset && input.previewFailed ? warning(SETTINGS_COPY.previewFailed) : null,
+      react.createElement(SelectMenu, {
+        react,
+        field: 'sound',
+        label,
+        descriptionId,
+        value: sound,
+        writable: true,
+        busy: null,
+        options: BROWSER_SOUNDS.map((value) => ({
+          value,
+          label: resolveText(SOUND_LABELS[value]),
+        })),
+        retry: input.pageOnly.sound,
+        onChange: (next: BrowserSound) => input.onBrowserPreference('sound', next),
+      }),
+      preset
+        ? react.createElement(
+            'button',
+            {
+              type: 'button',
+              title: hint,
+              className: 'ddn-btn ddn-btn--sm',
+              onClick: input.onPreview,
+              'aria-describedby': descriptionId,
+              'aria-label': `${resolveText(SETTINGS_COPY.preview)} ${resolveText(SOUND_LABELS[sound])}`,
+            },
+            resolveText(SETTINGS_COPY.preview),
+          )
+        : null,
+    ),
+  })
+}
+
 function renderBrowserCard(input: SettingsRenderInput): unknown {
   const { react, resolveText } = input
   return react.createElement(
@@ -270,6 +333,7 @@ function renderBrowserCard(input: SettingsRenderInput): unknown {
     renderError(react, input.firefoxError),
     renderBrowserPreference(input, 'browserEnabled'),
     renderBrowserPreference(input, 'focusGateEnabled'),
+    renderSoundRow(input),
   )
 }
 
@@ -353,6 +417,7 @@ function renderKindRow(input: SettingsRenderInput, writable: boolean, row: KindS
         descriptionId,
         label: `${label}${typeof kindLabel === 'string' ? '的静默档' : resolveText({ zh: '的静默档', en: ' silence mode' })}`,
         value: silence,
+        options: SILENCE_OPTIONS,
         busyKey: `types:${kind}`,
         writable: writable && !isFixedNeverSilence(kind),
         busy: input.busy,

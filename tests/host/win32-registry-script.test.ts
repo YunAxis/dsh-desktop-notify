@@ -4,14 +4,33 @@
 import { spawn } from 'node:child_process'
 import { describe, expect, it } from 'vitest'
 import { windowsPowerShellPath } from '../../src/host/native/system-paths.ts'
+import { registrationRequest } from '../../src/host/native/win32-registration.ts'
 import { POWERSHELL_FLAGS, REGISTRY_TIMEOUT_MS } from '../../src/host/native/win32-toast-config.ts'
-import {
-  OWNER_QUERY_SCRIPT,
-  REMOVE_PROTOCOL_SCRIPT,
-  VERIFY_PROTOCOL_SCRIPT,
-} from '../../src/host/native/win32-toast-scripts.ts'
 
-// Shadow registry commands in this process; none of the scripts sees a real HKCU drive.
+function fixtureScript(): string {
+  const source = registrationRequest('identity')?.args.at(-1)
+  if (!source) throw new Error('missing registry script')
+  const script = source
+    .replaceAll('[Microsoft.Win32.Registry]::CurrentUser', '$fixtureUser')
+    .replaceAll('[Microsoft.Win32.Registry]::ClassesRoot', '$fixtureRoot')
+    .replace('yunaxis.dsh-desktop-notify.registration', 'ddn-test.registry')
+  const unsafe =
+    /\[Microsoft\.Win32\.Registry\]|HKCU|HKCR|yunaxis\.dsh-desktop-notify\.registration/i
+  if (unsafe.test(script)) {
+    throw new Error('fixture must not access the system registry or the production mutex')
+  }
+  return script
+}
+
+it('isolates the production registration script from the real registry in fixtures', () => {
+  const script = fixtureScript()
+  expect(script).toContain('$fixtureUser.OpenSubKey')
+  expect(script).toContain('$merged = $fixtureRoot')
+  expect(script).toContain('DoNotExpandEnvironmentNames')
+  expect(script).not.toContain('DeleteSubKeyTree')
+})
+
+// The fixture replaces both .NET roots before PowerShell sees the script.
 const REGISTRY_SCRIPT_FIXTURE = String.raw`
 $ErrorActionPreference = 'Stop'
 Remove-PSDrive -Name HKCU
@@ -20,8 +39,36 @@ class FixtureRegistryKey {
   [hashtable] $Values = @{}
   [hashtable] $Kinds = @{}
   [hashtable] $Children = @{}
+  [int] $ValueCount
+  [int] $SubKeyCount
 
   [FixtureRegistryKey] OpenSubKey([string] $name) { return $this.Children[$name] }
+  [FixtureRegistryKey] OpenSubKey([string] $name, [bool] $writable) { return $this.Children[$name] }
+  [FixtureRegistryKey] CreateSubKey([string] $path) {
+    $current = $this
+    foreach ($part in $path.Split('\')) {
+      if (-not $current.Children.ContainsKey($part)) {
+        $current.Children[$part] = [FixtureRegistryKey]::new()
+        $current.SubKeyCount = $current.Children.Count
+      }
+      $current = $current.Children[$part]
+    }
+    return $current
+  }
+  [void] SetValue([string] $name, [string] $value) {
+    $this.Values[$name] = $value
+    $this.ValueCount = $this.Values.Count
+  }
+  [void] DeleteSubKey([string] $path) {
+    $parts = $path.Split('\')
+    $current = $this
+    for ($i = 0; $i -lt $parts.Length - 1; $i++) { $current = $current.Children[$parts[$i]] }
+    $key = $current.Children[$parts[-1]]
+    if ($null -eq $key -or $key.SubKeyCount -ne 0) { throw 'unexpected removal' }
+    $current.Children.Remove($parts[-1])
+    $current.SubKeyCount = $current.Children.Count
+    if ($path -ceq 'dsh-notify') { [Console]::Out.WriteLine('removed fixture') }
+  }
   [string[]] GetSubKeyNames() { return @($this.Children.Keys) }
   [void] Dispose() {}
 
@@ -39,15 +86,15 @@ class FixtureRegistryKey {
   }
 }
 
+$fixtureUser = [FixtureRegistryKey]::new()
 $fixtureRoot = [FixtureRegistryKey]::new()
-$fixtureScheme = [FixtureRegistryKey]::new()
-$fixtureCommand = [FixtureRegistryKey]::new()
-$fixtureRoot.Children['dsh-notify'] = $fixtureScheme
-$fixtureScheme.Children['shell\open\command'] = $fixtureCommand
-$fixtureScheme.Values[''] = 'URL:dsh-notify Protocol'
-$fixtureScheme.Values['URL Protocol'] = ''
-$fixtureScheme.Values['Owner'] = 'yunaxis:dsh-desktop-notify'
-$fixtureCommand.Values[''] = $env:DDN_TEST_REGISTRY_COMMAND
+$fixtureUser.Children['Software\Classes'] = $fixtureRoot
+$fixtureScheme = $fixtureRoot.CreateSubKey('dsh-notify')
+$fixtureCommand = $fixtureScheme.CreateSubKey('shell\open\command')
+$fixtureScheme.SetValue('', 'URL:dsh-notify Protocol')
+$fixtureScheme.SetValue('URL Protocol', '')
+$fixtureScheme.SetValue('Owner', 'yunaxis:dsh-desktop-notify')
+$fixtureCommand.SetValue('', $env:DDN_TEST_REGISTRY_COMMAND)
 
 switch ($env:DDN_TEST_REGISTRY_MODE) {
   'absent' { $fixtureRoot.Children.Remove('dsh-notify') }
@@ -59,31 +106,20 @@ switch ($env:DDN_TEST_REGISTRY_MODE) {
   'command-case' { $fixtureCommand.Values[''] = $env:DDN_TEST_REGISTRY_COMMAND.Replace('notify-click', 'Notify-click') }
   'command-normalization' { $fixtureCommand.Values[''] = $env:DDN_TEST_REGISTRY_COMMAND.Normalize([System.Text.NormalizationForm]::FormD) }
   'command-kind' { $fixtureCommand.Kinds[''] = [Microsoft.Win32.RegistryValueKind]::ExpandString }
-}
-
-function Get-Item([string] $LiteralPath) {
-  if ($LiteralPath -cne 'HKCU:\Software\Classes') { throw 'Unexpected fixture root' }
-  return $fixtureRoot
-}
-
-function Remove-Item([string] $LiteralPath, [switch] $Recurse, [switch] $Force) {
-  if ($LiteralPath -cne 'HKCU:\Software\Classes\dsh-notify' -or -not $Recurse -or -not $Force) {
-    throw 'Unexpected fixture removal'
-  }
-  $fixtureRoot.Children.Remove('dsh-notify')
-  [Console]::Out.WriteLine('removed fixture')
+  'extra-subkey' { $fixtureScheme.CreateSubKey('foreign') | Out-Null }
+  'extra-value' { $fixtureCommand.SetValue('foreign', 'value') }
 }
 `
 
 function runRegistryScript(
-  script: string,
+  operation: 'register' | 'unregister',
   mode: string,
   command: string,
 ): Promise<{ code: number | null; stdout: string; stderr: string }> {
   return new Promise((resolveRun, rejectRun) => {
     const child = spawn(
       windowsPowerShellPath(),
-      [...POWERSHELL_FLAGS, '-Command', REGISTRY_SCRIPT_FIXTURE + script],
+      [...POWERSHELL_FLAGS, '-Command', REGISTRY_SCRIPT_FIXTURE + fixtureScript()],
       {
         windowsHide: true,
         timeout: REGISTRY_TIMEOUT_MS,
@@ -101,43 +137,38 @@ function runRegistryScript(
     child.on('error', rejectRun)
     child.on('close', (code) => resolveRun({ code, stdout, stderr }))
     child.stdin.on('error', () => undefined)
-    child.stdin.end(script === OWNER_QUERY_SCRIPT ? '' : command, 'utf8')
+    child.stdin.end(JSON.stringify({ operation, command }), 'utf8')
   })
 }
 
 describe.skipIf(process.platform !== 'win32')(
-  'fixed registry scripts against an in-memory fixture',
+  'fixed registry operations against an in-memory fixture',
   () => {
     it.each([
-      ['identifies its exact owner', OWNER_QUERY_SCRIPT, 'exact', 12],
-      ['confirms a missing key', OWNER_QUERY_SCRIPT, 'absent', 10],
-      ['does not report an unreadable key as absent', OWNER_QUERY_SCRIPT, 'unreadable', 14],
-      ['does not accept an owner with different case', OWNER_QUERY_SCRIPT, 'owner-case', 13],
-      ['does not accept an owner with a different type', OWNER_QUERY_SCRIPT, 'owner-kind', 13],
-      ['verifies the four exact values', VERIFY_PROTOCOL_SCRIPT, 'exact', 0],
-      ['rejects a changed description', VERIFY_PROTOCOL_SCRIPT, 'description-case', 13],
-      ['rejects a missing empty marker', VERIFY_PROTOCOL_SCRIPT, 'marker-missing', 13],
-      ['rejects a mistyped owner', VERIFY_PROTOCOL_SCRIPT, 'owner-kind', 13],
-      ['rejects a changed command', VERIFY_PROTOCOL_SCRIPT, 'command-case', 13],
-      ['removes only after the exact checks', REMOVE_PROTOCOL_SCRIPT, 'exact', 12],
-      ['leaves a changed command alone', REMOVE_PROTOCOL_SCRIPT, 'command-case', 13],
-      [
-        'leaves differently normalized text alone',
-        REMOVE_PROTOCOL_SCRIPT,
-        'command-normalization',
-        13,
-      ],
-      ['leaves a mistyped command alone', REMOVE_PROTOCOL_SCRIPT, 'command-kind', 13],
+      ['verifies the four exact values', 'register', 'exact', 0],
+      ['creates a missing key', 'register', 'absent', 0],
+      ['does not report an unreadable key as absent', 'register', 'unreadable', 1],
+      ['does not accept an owner with different case', 'register', 'owner-case', 1],
+      ['does not accept an owner with a different type', 'register', 'owner-kind', 1],
+      ['rejects a changed description', 'register', 'description-case', 1],
+      ['rejects a missing empty marker', 'register', 'marker-missing', 1],
+      ['rejects a changed command', 'register', 'command-case', 1],
+      ['removes only after the exact checks', 'unregister', 'exact', 0],
+      ['refuses to remove an absent key', 'unregister', 'absent', 1],
+      ['leaves a changed command alone', 'unregister', 'command-case', 1],
+      ['leaves differently normalized text alone', 'unregister', 'command-normalization', 1],
+      ['leaves a mistyped command alone', 'unregister', 'command-kind', 1],
+      ['leaves an unknown subtree alone', 'unregister', 'extra-subkey', 1],
+      ['leaves extra command values alone', 'unregister', 'extra-value', 1],
     ] as const)(
       '%s',
-      async (_label, script, mode, code) => {
+      async (_label, operation, mode, code) => {
         const command = `"C:\\通知\\O'Brien\\caf\u00e9\\notify-click.ps1" "%1"`
-        const outcome = await runRegistryScript(script, mode, command)
+        const outcome = await runRegistryScript(operation, mode, command)
         expect(outcome.stderr).toBe('')
         expect(outcome.code).toBe(code)
-        expect(outcome.stdout.trim()).toBe(
-          script === REMOVE_PROTOCOL_SCRIPT && code === 12 ? 'removed fixture' : '',
-        )
+        const output = operation === 'unregister' ? ['removed fixture', 'verified'] : ['verified']
+        expect(outcome.stdout.trim().split(/\r?\n/)).toEqual(code === 0 ? output : [''])
       },
       10_000,
     )

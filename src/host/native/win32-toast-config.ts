@@ -21,14 +21,14 @@ export const APP_DISPLAY_NAME = 'DeepSeek Harness'
 export const DEFAULT_SOUND = 'ms-winsoundevent:Notification.Default'
 
 /**
- * Upper bound for clearing the app's toast history at shutdown.
+ * Upper bound for removing this instance's toast group at shutdown.
  *
  * The host allows five seconds for the whole disposal and the helper normally
  * answers in under one.
  */
 export const CLEAR_TIMEOUT_MS = 3_000
 
-/** Protocol the toast launch uses; the handler is a fixed PowerShell command. */
+/** Protocol the optional action button uses; the handler is a fixed PowerShell command. */
 export const CLICK_SCHEME = 'dsh-notify'
 
 /**
@@ -58,7 +58,7 @@ export const TOAST_QUEUE_DEPTH = 8
 /** A show that could not start within this window is stale and is dropped. */
 export const TOAST_QUEUE_WAIT_MS = 5_000
 
-/** A failed registration is not retried on every show; it costs four `reg.exe` runs. */
+/** A failed registration must not start another PowerShell on every show. */
 export const REGISTRATION_RETRY_MS = 30_000
 
 /** Registry reads and writes are local and cheap; still bounded. */

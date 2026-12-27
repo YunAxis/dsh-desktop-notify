@@ -13,7 +13,7 @@
 import type { LoggerLike } from './dsh.ts'
 
 const SENSITIVE_KEY = /token|authorization|cookie|secret|password|deeplink|url|body|title/i
-const SENSITIVE_TEXT = /(?:\bddn1\.[\w.-]+|\bhttps?:\/\/[^\s<>"']+|\bdsh-auth-[\w-]+=[^\s;]+)/gi
+const SENSITIVE_TEXT = /(?:\bddnw?1\.[\w.-]+|\bhttps?:\/\/[^\s<>"']+|\bdsh-auth-[\w-]+=[^\s;]+)/gi
 const MAX_DEPTH = 3
 
 function redactString(value: string): string {

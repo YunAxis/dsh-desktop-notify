@@ -3,7 +3,7 @@
 
 /** Construction seams shared by the settings form and its modules. */
 
-import type { BrowserPreferencesStore } from './browser-preferences.ts'
+import type { BrowserPreferencesStore, BrowserSound } from './browser-preferences.ts'
 import type { ConfigFormSnapshotLike, MutateConfig } from './dsh-ctx.ts'
 import type { PagePipelineSource } from './page-pipeline.ts'
 
@@ -29,5 +29,6 @@ export interface PageFormLike {
 export interface SettingsUiOptions {
   readonly react: ReactLike
   readonly browserPreferences: BrowserPreferencesStore
+  readonly previewSound: (sound: BrowserSound) => Promise<boolean>
   readonly pipeline: PagePipelineSource
 }

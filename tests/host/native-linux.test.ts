@@ -1,33 +1,30 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 苏拾柒 and 沐云Mvyvn
 
-import * as fc from 'fast-check'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { NotificationItem } from '../../src/host/native/backend.ts'
-import {
-  type DbusMessage,
-  type DbusMessageKind,
-  encodeMessage,
-  type OutgoingMessage,
-  parseSessionBusAddress,
-  readFrame,
-  type UnixBusAddress,
-  type WireValue,
-} from '../../src/host/native/dbus-wire.ts'
+import type { UnixBusAddress, WireValue } from '../../src/host/native/dbus-wire.ts'
 import {
   createLinuxDbusBackend,
   type DbusConnector,
   type DbusTransport,
-  resolveSessionBusAddress,
 } from '../../src/host/native/linux-notify.ts'
-
-const BUS_ADDRESS = 'unix:path=/run/user/1000/bus'
-const BUS_NAME = 'org.freedesktop.DBus'
-const BUS_PATH = '/org/freedesktop/DBus'
-const NOTIFICATIONS_INTERFACE = 'org.freedesktop.Notifications'
-const NOTIFICATIONS_PATH = '/org/freedesktop/Notifications'
-const NOTIFICATION_OWNER = ':1.51'
-const NEXT_NOTIFICATION_OWNER = ':1.52'
+import {
+  BUS_ADDRESS,
+  BUS_NAME,
+  BUS_PATH,
+  createHarness,
+  FakeTransport,
+  fakeAt,
+  finishProbe,
+  NEXT_NOTIFICATION_OWNER,
+  NOTIFICATION_OWNER,
+  NOTIFICATIONS_INTERFACE,
+  NOTIFICATIONS_PATH,
+  openReady,
+  pumpHandshake,
+  pumpMatches,
+} from './dbus-transport.ts'
 
 const ITEM: NotificationItem = {
   deliveryId: 'd_0123456789abcdef',
@@ -42,652 +39,9 @@ const ITEM: NotificationItem = {
 
 const HINTS = new Map<string, WireValue>([['sound-name', 'message-new-instant']])
 
-function decodeFrame(buffer: Buffer): { message: DbusMessage; bytes: number } {
-  const result = readFrame(buffer)
-  if (result.kind !== 'message') {
-    throw new Error(`expected one message, got ${result.kind}`)
-  }
-  return { message: result.message, bytes: result.bytes }
-}
-
-function encodeAndDecode(message: OutgoingMessage): DbusMessage {
-  return decodeFrame(encodeMessage(message)).message
-}
-
-class FakeTransport implements DbusTransport {
-  readonly writes: Buffer[] = []
-  readonly frames: DbusMessage[] = []
-  closed = false
-  invalidReason: string | null = null
-
-  #dataListeners: Array<(chunk: Buffer) => void> = []
-  #closeListeners: Array<(reason: string) => void> = []
-  #writeWaiters: Array<() => void> = []
-  #frameWaiters: Array<() => void> = []
-  #frameBuffer = Buffer.alloc(0)
-  #beginSeen = false
-  #replySerial = 1000
-
-  write(chunk: Buffer): void {
-    if (this.closed) throw new Error('transport closed')
-    this.writes.push(Buffer.from(chunk))
-    if (!this.#beginSeen) {
-      if (chunk.toString('latin1').includes('BEGIN\r\n')) this.#beginSeen = true
-      this.#notifyWrites()
-      return
-    }
-    this.#frameBuffer = Buffer.concat([this.#frameBuffer, chunk])
-    this.#drainFrames()
-    this.#notifyWrites()
-  }
-
-  close(): void {
-    if (this.closed) return
-    this.closed = true
-    for (const listener of this.#closeListeners) listener('closed')
-    this.#closeListeners = []
-  }
-
-  onData(listener: (chunk: Buffer) => void): void {
-    if (this.closed) return
-    this.#dataListeners.push(listener)
-  }
-
-  onClose(listener: (reason: string) => void): void {
-    if (this.closed) {
-      listener('closed')
-      return
-    }
-    this.#closeListeners.push(listener)
-  }
-
-  emitData(chunk: Buffer): void {
-    for (const listener of this.#dataListeners) listener(chunk)
-  }
-
-  emitClose(): void {
-    this.close()
-  }
-
-  reply(
-    call: DbusMessage,
-    signature: string,
-    body: readonly WireValue[],
-    sender = call.destination ?? NOTIFICATION_OWNER,
-  ): void {
-    this.emitData(
-      encodeMessage({
-        kind: 'method-return',
-        serial: this.#nextReplySerial(),
-        replySerial: call.serial,
-        sender,
-        signature,
-        body,
-      }),
-    )
-  }
-
-  replyError(
-    call: DbusMessage,
-    errorName: string,
-    text: string,
-    sender = call.destination ?? NOTIFICATION_OWNER,
-  ): void {
-    this.emitData(
-      encodeMessage({
-        kind: 'error',
-        serial: this.#nextReplySerial(),
-        replySerial: call.serial,
-        sender,
-        errorName,
-        signature: 's',
-        body: [text],
-      }),
-    )
-  }
-
-  signal(
-    interfaceName: string,
-    member: string,
-    signature: string,
-    body: readonly WireValue[],
-    headers: { readonly sender?: string; readonly path?: string } = {},
-  ): void {
-    this.emitData(
-      encodeMessage({
-        kind: 'signal',
-        serial: this.#nextReplySerial(),
-        path: headers.path ?? NOTIFICATIONS_PATH,
-        sender: headers.sender ?? NOTIFICATION_OWNER,
-        interface: interfaceName,
-        member,
-        signature,
-        body,
-      }),
-    )
-  }
-
-  ownerChanged(previous: string, next: string): void {
-    this.signal(BUS_NAME, 'NameOwnerChanged', 'sss', [NOTIFICATIONS_INTERFACE, previous, next], {
-      sender: BUS_NAME,
-      path: BUS_PATH,
-    })
-  }
-
-  async waitForWrite(index: number): Promise<Buffer> {
-    while (this.writes.length <= index) {
-      await new Promise<void>((resolve) => this.#writeWaiters.push(resolve))
-    }
-    const write = this.writes[index]
-    if (write === undefined) throw new Error('missing write')
-    return write
-  }
-
-  async nextFrame(): Promise<DbusMessage> {
-    while (this.frames.length === 0) {
-      await new Promise<void>((resolve) => this.#frameWaiters.push(resolve))
-    }
-    const frame = this.frames.shift()
-    if (frame === undefined) throw new Error('missing frame')
-    return frame
-  }
-
-  #nextReplySerial(): number {
-    this.#replySerial += 1
-    return this.#replySerial
-  }
-
-  #drainFrames(): void {
-    for (;;) {
-      const result = readFrame(this.#frameBuffer)
-      if (result.kind === 'incomplete') return
-      if (result.kind === 'invalid') {
-        this.invalidReason = result.reason
-        return
-      }
-      this.#frameBuffer = this.#frameBuffer.subarray(result.bytes)
-      this.frames.push(result.message)
-      this.#notifyFrames()
-    }
-  }
-
-  #notifyWrites(): void {
-    const waiters = this.#writeWaiters
-    this.#writeWaiters = []
-    for (const waiter of waiters) waiter()
-  }
-
-  #notifyFrames(): void {
-    const waiters = this.#frameWaiters
-    this.#frameWaiters = []
-    for (const waiter of waiters) waiter()
-  }
-}
-
-interface Harness {
-  readonly backend: ReturnType<typeof createLinuxDbusBackend>
-  readonly fakes: FakeTransport[]
-  readonly activations: string[]
-  readonly addresses: UnixBusAddress[]
-  readonly waiters: Array<() => void>
-}
-
-function createHarness(): Harness {
-  const fakes: FakeTransport[] = []
-  const activations: string[] = []
-  const addresses: UnixBusAddress[] = []
-  const waiters: Array<() => void> = []
-  const connector: DbusConnector = (address) => {
-    addresses.push(address)
-    const fake = new FakeTransport()
-    fakes.push(fake)
-    for (const waiter of waiters.splice(0)) waiter()
-    return fake
-  }
-  const backend = createLinuxDbusBackend({
-    address: BUS_ADDRESS,
-    connect: connector,
-    onActivate: (url) => {
-      activations.push(url)
-    },
-  })
-  return { backend, fakes, activations, addresses, waiters }
-}
-
-async function fakeAt(h: Harness, index: number): Promise<FakeTransport> {
-  while (h.fakes.length <= index) {
-    await new Promise<void>((resolve) => h.waiters.push(resolve))
-  }
-  const fake = h.fakes[index]
-  if (fake === undefined) throw new Error('missing transport')
-  return fake
-}
-
-/** Answer SASL, Hello, and the match rules before the initial owner snapshot. */
-async function pumpMatches(fake: FakeTransport): Promise<void> {
-  const auth = await fake.waitForWrite(0)
-  expect(auth[0]).toBe(0)
-  expect(auth.subarray(1).toString('ascii')).toMatch(/^AUTH EXTERNAL [0-9a-f]+\r\n$/)
-  fake.emitData(Buffer.from('OK 0123456789abcdef\r\n'))
-
-  const hello = await fake.nextFrame()
-  expect(hello).toMatchObject({
-    kind: 'method-call',
-    destination: 'org.freedesktop.DBus',
-    path: '/org/freedesktop/DBus',
-    interface: 'org.freedesktop.DBus',
-    member: 'Hello',
-    signature: '',
-    body: [],
-  })
-  fake.reply(hello, 's', [':1.42'])
-
-  const ownerMatch = await fake.nextFrame()
-  expect(ownerMatch).toMatchObject({
-    kind: 'method-call',
-    destination: BUS_NAME,
-    member: 'AddMatch',
-  })
-  expect(ownerMatch.body[0]).toContain("member='NameOwnerChanged'")
-  expect(ownerMatch.body[0]).toContain(`arg0='${NOTIFICATIONS_INTERFACE}'`)
-  fake.reply(ownerMatch, '', [])
-
-  const actionMatch = await fake.nextFrame()
-  expect(actionMatch).toMatchObject({
-    kind: 'method-call',
-    destination: BUS_NAME,
-    member: 'AddMatch',
-  })
-  expect(actionMatch.body[0]).toContain("member='ActionInvoked'")
-  expect(actionMatch.body[0]).toContain(`path='${NOTIFICATIONS_PATH}'`)
-  fake.reply(actionMatch, '', [])
-}
-
-async function pumpHandshake(fake: FakeTransport): Promise<void> {
-  await pumpMatches(fake)
-  const owner = await fake.nextFrame()
-  expect(owner).toMatchObject({ destination: BUS_NAME, member: 'GetNameOwner', signature: 's' })
-  expect(owner.body).toEqual([NOTIFICATIONS_INTERFACE])
-  fake.reply(owner, 's', [NOTIFICATION_OWNER])
-}
-
-/** Complete a probe that is already in flight and return its result. */
-async function finishProbe(
-  fake: FakeTransport,
-  probe: Promise<boolean>,
-  capabilities: readonly WireValue[] = [],
-): Promise<boolean> {
-  await pumpHandshake(fake)
-  const call = await fake.nextFrame()
-  expect(call.member).toBe('GetCapabilities')
-  fake.reply(call, 'as', [capabilities])
-  return probe
-}
-
-async function openReady(h: Harness): Promise<FakeTransport> {
-  const probe = h.backend.probe()
-  const fake = await fakeAt(h, 0)
-  await expect(finishProbe(fake, probe)).resolves.toBe(true)
-  return fake
-}
-
 afterEach(() => {
   vi.useRealTimers()
   vi.unstubAllEnvs()
-})
-
-describe('D-Bus session bus address', () => {
-  it('parses unix:path, unix:abstract, and escaped values', () => {
-    expect(parseSessionBusAddress('unix:path=/run/user/1000/bus')).toEqual({
-      kind: 'path',
-      name: '/run/user/1000/bus',
-    })
-    expect(parseSessionBusAddress('unix:abstract=/tmp/dbus-abc,guid=ff00')).toEqual({
-      kind: 'abstract',
-      name: '/tmp/dbus-abc',
-    })
-    expect(parseSessionBusAddress('unix:path=%2Frun%2Fuser%2F1000%2Fbus')).toEqual({
-      kind: 'path',
-      name: '/run/user/1000/bus',
-    })
-  })
-
-  it('falls back to XDG_RUNTIME_DIR and then /run/user/<uid>', () => {
-    expect(resolveSessionBusAddress({}, null)).toBeUndefined()
-    expect(
-      parseSessionBusAddress(resolveSessionBusAddress({ XDG_RUNTIME_DIR: '/run/user/7' }, 7)),
-    ).toEqual({ kind: 'path', name: '/run/user/7/bus' })
-    expect(parseSessionBusAddress(resolveSessionBusAddress({}, 1000))).toEqual({
-      kind: 'path',
-      name: '/run/user/1000/bus',
-    })
-    expect(
-      resolveSessionBusAddress({ DBUS_SESSION_BUS_ADDRESS: 'unix:path=/tmp/explicit' }, 1000),
-    ).toBe('unix:path=/tmp/explicit')
-  })
-
-  it('uses the first supported entry and skips other transports', () => {
-    expect(parseSessionBusAddress('tcp:host=127.0.0.1,port=1234;unix:path=/tmp/bus')).toEqual({
-      kind: 'path',
-      name: '/tmp/bus',
-    })
-    expect(parseSessionBusAddress('unix:path=/tmp/a;unix:path=/tmp/b')).toEqual({
-      kind: 'path',
-      name: '/tmp/a',
-    })
-  })
-
-  it('returns null for missing, empty, malformed, or unsupported addresses', () => {
-    for (const raw of [
-      undefined,
-      '',
-      'tcp:host=127.0.0.1,port=1234',
-      'unix:abstract=',
-      'unix:path=%',
-      'unix:abstract=%00',
-      'autolaunch:',
-    ]) {
-      expect(parseSessionBusAddress(raw), String(raw)).toBeNull()
-    }
-  })
-})
-
-describe('D-Bus wire codec', () => {
-  // Hand-assembled from the D-Bus specification: a method return carrying the
-  // string "ok", reply_serial 5, and the header field array at offset 16.
-  const GOLDEN_RETURN = Buffer.from(
-    '6c02000107000000010000000f000000' + '05017500050000000801670001730000' + '020000006f6b00',
-    'hex',
-  )
-
-  // Same header, body signature "as" and one element "body".
-  const GOLDEN_STRING_ARRAY_RETURN = Buffer.from(
-    '6c0200010d0000000100000010000000' +
-      '05017500050000000801670002617300' +
-      '0900000004000000626f647900',
-    'hex',
-  )
-
-  it('decodes a hand-assembled method return', () => {
-    const { message, bytes } = decodeFrame(GOLDEN_RETURN)
-    expect(bytes).toBe(GOLDEN_RETURN.length)
-    expect(message).toMatchObject({
-      kind: 'method-return',
-      serial: 1,
-      replySerial: 5,
-      signature: 's',
-      body: ['ok'],
-    })
-  })
-
-  // A method call to /x with an extension header field (code 200) whose value
-  // is the string "abc". Unknown fields must be skipped, not rejected.
-  const GOLDEN_UNKNOWN_HEADER = Buffer.from(
-    '6c01000100000000010000001c000000' +
-      '01016f00020000002f7800' +
-      '0000000000' +
-      'c80173000300000061626300' +
-      '00000000',
-    'hex',
-  )
-
-  it('ignores an unknown header field with a valid value', () => {
-    const { message } = decodeFrame(GOLDEN_UNKNOWN_HEADER)
-    expect(message).toMatchObject({ kind: 'method-call', serial: 1, path: '/x' })
-  })
-
-  it('decodes a hand-assembled uint32-length string array', () => {
-    const { message } = decodeFrame(GOLDEN_STRING_ARRAY_RETURN)
-    expect(message.signature).toBe('as')
-    expect(message.body).toEqual([['body']])
-  })
-
-  it('round-trips every message kind the backend exchanges', () => {
-    const messages: OutgoingMessage[] = [
-      {
-        kind: 'method-call',
-        serial: 1,
-        destination: 'org.freedesktop.DBus',
-        path: '/org/freedesktop/DBus',
-        interface: 'org.freedesktop.DBus',
-        member: 'Hello',
-        signature: '',
-        body: [],
-      },
-      {
-        kind: 'method-call',
-        serial: 2,
-        destination: 'org.freedesktop.DBus',
-        path: '/org/freedesktop/DBus',
-        interface: 'org.freedesktop.DBus',
-        member: 'AddMatch',
-        signature: 's',
-        body: ["type='signal'"],
-      },
-      {
-        kind: 'method-return',
-        serial: 3,
-        replySerial: 2,
-        signature: 'u',
-        body: [42],
-      },
-      {
-        kind: 'error',
-        serial: 4,
-        replySerial: 2,
-        errorName: 'org.freedesktop.DBus.Error.ServiceUnknown',
-        signature: 's',
-        body: ['no such service'],
-      },
-      {
-        kind: 'signal',
-        serial: 5,
-        path: NOTIFICATIONS_PATH,
-        interface: NOTIFICATIONS_INTERFACE,
-        member: 'ActionInvoked',
-        signature: 'us',
-        body: [42, 'default'],
-      },
-    ]
-
-    const kinds: DbusMessageKind[] = messages.map((message) => message.kind)
-    messages.forEach((message, index) => {
-      const decoded = encodeAndDecode(message)
-      expect(decoded, kinds[index]).toMatchObject({
-        kind: message.kind,
-        serial: message.serial,
-        signature: message.signature ?? '',
-        body: message.body ?? [],
-      })
-    })
-  })
-
-  it('round-trips a Notify body with an empty hint dictionary as a map', () => {
-    const frame = encodeMessage({
-      kind: 'method-call',
-      serial: 6,
-      destination: NOTIFICATIONS_INTERFACE,
-      path: NOTIFICATIONS_PATH,
-      interface: NOTIFICATIONS_INTERFACE,
-      member: 'Notify',
-      signature: 'susssasa{sv}i',
-      body: ['DSH', 0, '', 'title', 'body', ['default', '打开'], [], -1],
-    })
-    const { message } = decodeFrame(frame)
-    expect(message.signature).toBe('susssasa{sv}i')
-    expect(message.body).toEqual([
-      'DSH',
-      0,
-      '',
-      'title',
-      'body',
-      ['default', '打开'],
-      new Map(),
-      -1,
-    ])
-  })
-
-  it('splits one stream at every byte boundary into incomplete then one message', () => {
-    const frame = encodeMessage({
-      kind: 'method-call',
-      serial: 2,
-      destination: 'org.freedesktop.DBus',
-      path: '/org/freedesktop/DBus',
-      interface: 'org.freedesktop.DBus',
-      member: 'AddMatch',
-      signature: 's',
-      body: ["type='signal'"],
-    })
-    for (let cut = 0; cut < frame.length; cut += 1) {
-      expect(readFrame(frame.subarray(0, cut)), `cut=${cut}`).toEqual({ kind: 'incomplete' })
-    }
-    expect(decodeFrame(frame).message.serial).toBe(2)
-  })
-
-  it('consumes exactly one message from a concatenated stream', () => {
-    const first = encodeMessage({
-      kind: 'method-return',
-      serial: 1,
-      replySerial: 1,
-      signature: 's',
-      body: ['first'],
-    })
-    const second = encodeMessage({
-      kind: 'signal',
-      serial: 2,
-      path: NOTIFICATIONS_PATH,
-      interface: NOTIFICATIONS_INTERFACE,
-      member: 'ActionInvoked',
-      signature: 'us',
-      body: [7, 'default'],
-    })
-    const stream = Buffer.concat([first, second])
-    const one = readFrame(stream)
-    expect(one.kind).toBe('message')
-    if (one.kind !== 'message') throw new Error('unreachable')
-    expect(one.bytes).toBe(first.length)
-    expect(one.message.body).toEqual(['first'])
-    const two = readFrame(stream.subarray(one.bytes))
-    expect(two.kind).toBe('message')
-    if (two.kind !== 'message') throw new Error('unreachable')
-    expect(two.message.kind).toBe('signal')
-    expect(two.message.body).toEqual([7, 'default'])
-  })
-
-  it('rejects big-endian and unknown-protocol frames', () => {
-    const frame = encodeMessage({ kind: 'method-return', serial: 1, replySerial: 1 })
-    const bigEndian = Buffer.from(frame)
-    bigEndian[0] = 0x42
-    expect(readFrame(bigEndian)).toEqual({ kind: 'invalid', reason: 'endianness' })
-    const nextVersion = Buffer.from(frame)
-    nextVersion[3] = 2
-    expect(readFrame(nextVersion)).toEqual({ kind: 'invalid', reason: 'protocol-version' })
-  })
-
-  it('rejects declared header and body lengths above the caps before buffering', () => {
-    const frame = Buffer.alloc(16)
-    frame[0] = 0x6c
-    frame[1] = 2
-    frame[3] = 1
-    frame.writeUInt32LE(1, 8)
-    frame.writeUInt32LE(0xffffffff, 12)
-    expect(readFrame(frame)).toEqual({ kind: 'invalid', reason: 'header-too-large' })
-
-    frame.writeUInt32LE(0, 12)
-    frame.writeUInt32LE(0x7fffffff, 4)
-    expect(readFrame(frame)).toEqual({ kind: 'invalid', reason: 'body-too-large' })
-  })
-
-  it('rejects a string that runs past the message end', () => {
-    const frame = encodeMessage({
-      kind: 'method-return',
-      serial: 1,
-      replySerial: 1,
-      signature: 's',
-      body: ['x'],
-    })
-    const headerLength = frame.readUInt32LE(12)
-    const bodyStart = 16 + headerLength + ((8 - ((16 + headerLength) % 8)) % 8)
-    frame.writeUInt32LE(100, bodyStart)
-    expect(readFrame(frame)).toEqual({ kind: 'invalid', reason: 'read past message end' })
-  })
-
-  it('rejects an array length above the cap', () => {
-    const frame = encodeMessage({
-      kind: 'method-return',
-      serial: 1,
-      replySerial: 1,
-      signature: 'as',
-      body: [['body']],
-    })
-    const headerLength = frame.readUInt32LE(12)
-    const bodyStart = 16 + headerLength + ((8 - ((16 + headerLength) % 8)) % 8)
-    frame.writeUInt32LE(0xfffff, bodyStart)
-    expect(readFrame(frame)).toEqual({ kind: 'invalid', reason: 'array-too-large' })
-  })
-
-  it('rejects invalid UTF-8 and embedded NUL in a decoded string', () => {
-    const invalidUtf8 = encodeMessage({
-      kind: 'method-return',
-      serial: 1,
-      replySerial: 1,
-      signature: 's',
-      body: ['x'],
-    })
-    const headerLength = invalidUtf8.readUInt32LE(12)
-    const bodyStart = 16 + headerLength + ((8 - ((16 + headerLength) % 8)) % 8)
-    invalidUtf8[bodyStart + 4] = 0xff
-    expect(readFrame(invalidUtf8)).toEqual({ kind: 'invalid', reason: 'string-utf8' })
-
-    const embeddedNul = encodeMessage({
-      kind: 'method-return',
-      serial: 1,
-      replySerial: 1,
-      signature: 's',
-      body: ['x'],
-    })
-    embeddedNul[bodyStart + 4] = 0
-    expect(readFrame(embeddedNul)).toEqual({ kind: 'invalid', reason: 'string-nul' })
-  })
-
-  it('never throws on arbitrary bytes', () => {
-    fc.assert(
-      fc.property(fc.uint8Array({ maxLength: 700 }), (bytes) => {
-        const result = readFrame(Buffer.from(bytes))
-        expect(['incomplete', 'invalid', 'message']).toContain(result.kind)
-      }),
-    )
-  })
-
-  it('encodes a non-empty hint dictionary as string variants', () => {
-    const encoded = encodeMessage({
-      kind: 'method-call',
-      serial: 1,
-      destination: NOTIFICATIONS_INTERFACE,
-      path: NOTIFICATIONS_PATH,
-      interface: NOTIFICATIONS_INTERFACE,
-      member: 'Notify',
-      signature: 'susssasa{sv}i',
-      body: ['DSH', 0, '', 't', 'b', ['default', '打开'], new Map([['x', 'y']]), -1],
-    })
-    const decoded = decodeFrame(encoded)
-    expect(decoded.message.body[6]).toEqual(new Map([['x', 'y']]))
-  })
-
-  it('rejects a variant value the codec cannot type', () => {
-    expect(() =>
-      encodeMessage({
-        kind: 'method-call',
-        serial: 1,
-        destination: NOTIFICATIONS_INTERFACE,
-        path: NOTIFICATIONS_PATH,
-        interface: NOTIFICATIONS_INTERFACE,
-        member: 'Notify',
-        signature: 'susssasa{sv}i',
-        body: ['DSH', 0, '', 't', 'b', ['default', '打开'], new Map([['x', [1]]]), -1],
-      }),
-    ).toThrow(RangeError)
-  })
 })
 
 describe('Linux D-Bus backend', () => {
@@ -773,10 +127,115 @@ describe('Linux D-Bus backend', () => {
     await expect(backend.probe()).resolves.toBe(false)
   })
 
-  it('probes true when the notification service answers GetCapabilities', async () => {
+  it('shares one capabilities call across cold probes and shows, then only sends Notify', async () => {
+    vi.useFakeTimers()
     const h = createHarness()
-    await openReady(h)
+    const probes = [h.backend.probe(), h.backend.probe()]
+    const first = h.backend.show(ITEM)
+    const fake = await fakeAt(h, 0)
+    await pumpHandshake(fake)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(fake.frames.map((call) => call.member)).toEqual(['GetCapabilities'])
+    expect(h.backend.clickStatus?.()).toBe('pending')
+    await fake.capabilities()
+    await expect(Promise.all(probes)).resolves.toEqual([true, true])
+    expect(h.backend.clickStatus?.()).toBe('ready')
+    await fake.notify(1)
+    await expect(first).resolves.toEqual({ ok: true })
+    const warm = Promise.all([h.backend.probe(), h.backend.show(ITEM)])
+    await vi.advanceTimersByTimeAsync(0)
+    expect(fake.frames.map((call) => call.member)).toEqual(['Notify'])
+    await fake.notify(2)
+    await expect(warm).resolves.toEqual([true, { ok: true }])
     expect(h.addresses).toEqual([{ kind: 'path', name: '/run/user/1000/bus' }])
+  })
+
+  it.each([false, true])('displays text without actions (body-markup: %s)', async (markup) => {
+    const caps = markup ? ['body-markup'] : []
+    const h = createHarness()
+    expect(h.backend.clickStatus?.()).toBe('pending')
+    const probe = h.backend.probe()
+    const fake = await fakeAt(h, 0)
+    await expect(finishProbe(fake, probe, caps)).resolves.toBe(true)
+    expect(h.backend.clickStatus?.()).toBe('unsupported')
+    const text = '<a href="x">&amp;</a>'
+    const show = h.backend.show({ ...ITEM, title: text, body: `${text}\u0000` })
+    const notify = await fake.notify(42)
+    expect(notify.body[3]).toBe(text)
+    expect(notify.body[4]).toBe(markup ? '&lt;a href="x"&gt;&amp;amp;&lt;/a&gt;' : text)
+    expect(notify.body[5]).toEqual([])
+    await expect(show).resolves.toEqual({ ok: true })
+    fake.action(42)
+    expect(h.activations).toEqual([])
+  })
+
+  it('shows a standalone notification without advertising an absent callback', async () => {
+    const fake = new FakeTransport()
+    const backend = createLinuxDbusBackend({ address: BUS_ADDRESS, connect: () => fake })
+    const show = backend.show(ITEM)
+    await pumpHandshake(fake)
+    await fake.capabilities()
+    expect((await fake.notify(42)).body[5]).toEqual([])
+    await expect(show).resolves.toEqual({ ok: true })
+    expect(backend.clickStatus?.()).toBe('unsupported')
+  })
+
+  it('displays conservatively on a malformed capabilities reply and retries on demand', async () => {
+    const h = createHarness()
+    const first = h.backend.show({ ...ITEM, body: '<b>' })
+    const fake = await fakeAt(h, 0)
+    await pumpHandshake(fake)
+    const query = await fake.nextFrame()
+    expect(query.member).toBe('GetCapabilities')
+    fake.reply(query, 's', ['actions'])
+    expect((await fake.notify(42)).body.slice(4, 6)).toEqual(['&lt;b&gt;', []])
+    await expect(first).resolves.toEqual({ ok: true })
+    fake.action(42)
+    expect(h.activations).toEqual([])
+    expect(h.backend.clickStatus?.()).toBe('pending')
+    const retry = h.backend.show(ITEM)
+    await fake.capabilities()
+    await fake.notify(43)
+    await expect(retry).resolves.toEqual({ ok: true })
+    expect(h.backend.clickStatus?.()).toBe('ready')
+  })
+
+  it('ignores a late capabilities reply after a handoff without sending to either owner', async () => {
+    const h = createHarness()
+    const probe = h.backend.probe()
+    const show = h.backend.show(ITEM)
+    const fake = await fakeAt(h, 0)
+    await pumpHandshake(fake)
+    const old = await fake.nextFrame()
+    expect(old.member).toBe('GetCapabilities')
+    fake.ownerChanged(NOTIFICATION_OWNER, NEXT_NOTIFICATION_OWNER)
+    await expect(probe).resolves.toBe(false)
+    await expect(show).resolves.toEqual({ ok: false, reason: 'stale-session' })
+    const next = h.backend.show(ITEM)
+    await fake.capabilities([], NEXT_NOTIFICATION_OWNER)
+    await fake.notify(42, NEXT_NOTIFICATION_OWNER)
+    await expect(next).resolves.toEqual({ ok: true })
+    fake.reply(old, 'as', [['actions']])
+    expect(h.backend.clickStatus?.()).toBe('unsupported')
+    expect(fake.frames).toEqual([])
+  })
+
+  it('discards a timed-out query even if it answers during the next delivery', async () => {
+    vi.useFakeTimers()
+    const h = createHarness()
+    const probe = h.backend.probe()
+    const fake = await fakeAt(h, 0)
+    await pumpHandshake(fake)
+    const late = await fake.nextFrame()
+    await vi.advanceTimersByTimeAsync(2000)
+    await expect(probe).resolves.toBe(false)
+    const show = h.backend.show(ITEM)
+    fake.reply(late, 'as', [['actions']])
+    await fake.capabilities([])
+    expect((await fake.notify(42)).body[5]).toEqual([])
+    await expect(show).resolves.toEqual({ ok: true })
+    expect(h.backend.clickStatus?.()).toBe('unsupported')
+    expect(vi.getTimerCount()).toBe(0)
   })
 
   it('probes false when the notification service is unknown', async () => {
@@ -815,9 +274,8 @@ describe('Linux D-Bus backend', () => {
         expect(snapshot).toMatchObject({ destination: BUS_NAME, member: 'GetNameOwner' })
         fake.reply(snapshot, 's', [NOTIFICATION_OWNER])
       }
-      const notify = await fake.nextFrame()
-      expect(notify).toMatchObject({ destination: NOTIFICATION_OWNER, member: 'Notify' })
-      fake.reply(notify, 'u', [1])
+      await fake.capabilities()
+      await fake.notify(1)
       await expect(show).resolves.toEqual({ ok: true })
     },
   )
@@ -882,14 +340,17 @@ describe('Linux D-Bus backend', () => {
     await expect(show).resolves.toEqual({ ok: true })
   })
 
-  it('omits the action for an item with no click target', async () => {
+  it('omits the action and clears a reused id for an item with no click target', async () => {
     const h = createHarness()
     const fake = await openReady(h)
+    const first = h.backend.show(ITEM)
+    await fake.notify(43)
+    await expect(first).resolves.toEqual({ ok: true })
     const show = h.backend.show({ ...ITEM, activationUrl: null })
-    const notify = await fake.nextFrame()
-    expect(notify.body[5]).toEqual([])
-    fake.reply(notify, 'u', [43])
+    expect((await fake.notify(43)).body[5]).toEqual([])
     await expect(show).resolves.toEqual({ ok: true })
+    fake.action(43)
+    expect(h.activations).toEqual([])
   })
 
   it('invokes the activation callback once for the default action', async () => {
@@ -900,14 +361,31 @@ describe('Linux D-Bus backend', () => {
     fake.reply(notify, 'u', [42])
     await expect(show).resolves.toEqual({ ok: true })
 
-    fake.signal(NOTIFICATIONS_INTERFACE, 'ActionInvoked', 'us', [99, 'default'])
-    fake.signal(NOTIFICATIONS_INTERFACE, 'ActionInvoked', 'us', [42, 'other'])
+    fake.action(99)
+    fake.action(42, 'other')
+    fake.action(42, '打开')
     expect(h.activations).toEqual([])
 
     fake.signal(NOTIFICATIONS_INTERFACE, 'ActionInvoked', 'us', [42, 'default'])
     expect(h.activations).toEqual([ITEM.activationUrl])
 
     fake.signal(NOTIFICATIONS_INTERFACE, 'ActionInvoked', 'us', [42, 'default'])
+    expect(h.activations).toEqual([ITEM.activationUrl])
+  })
+
+  it('processes close and click signals in wire order even immediately after a Notify reply', async () => {
+    const h = createHarness()
+    const fake = await openReady(h)
+    const closed = h.backend.show(ITEM)
+    fake.reply(await fake.nextFrame(), 'u', [42])
+    fake.signal(NOTIFICATIONS_INTERFACE, 'NotificationClosed', 'uu', [42, 1])
+    await expect(closed).resolves.toEqual({ ok: true })
+    fake.action(42)
+    expect(h.activations).toEqual([])
+    const clicked = h.backend.show(ITEM)
+    fake.reply(await fake.nextFrame(), 'u', [42])
+    fake.action(42)
+    await expect(clicked).resolves.toEqual({ ok: true })
     expect(h.activations).toEqual([ITEM.activationUrl])
   })
 
@@ -923,11 +401,7 @@ describe('Linux D-Bus backend', () => {
         return retryable
       },
     })
-    const probe = backend.probe()
-    await pumpHandshake(fake)
-    const capabilities = await fake.nextFrame()
-    fake.reply(capabilities, 'as', [[]])
-    await expect(probe).resolves.toBe(true)
+    await expect(finishProbe(fake, backend.probe())).resolves.toBe(true)
 
     const show = backend.show(ITEM)
     const notify = await fake.nextFrame()
@@ -959,11 +433,7 @@ describe('Linux D-Bus backend', () => {
       },
       onError: (reason) => errors.push(reason),
     })
-    const probe = backend.probe()
-    await pumpHandshake(fake)
-    const capabilities = await fake.nextFrame()
-    fake.reply(capabilities, 'as', [[]])
-    await expect(probe).resolves.toBe(true)
+    await expect(finishProbe(fake, backend.probe())).resolves.toBe(true)
 
     const show = backend.show(ITEM)
     const notify = await fake.nextFrame()
@@ -988,7 +458,10 @@ describe('Linux D-Bus backend', () => {
     await expect(show).resolves.toEqual({ ok: true })
 
     fake.signal('org.example.Other', 'ActionInvoked', 'us', [7, 'default'])
-    fake.signal(NOTIFICATIONS_INTERFACE, 'NotificationClosed', 'uu', [7, 2])
+    fake.signal(NOTIFICATIONS_INTERFACE, 'NotificationClosed', 'u', [7])
+    fake.signal(NOTIFICATIONS_INTERFACE, 'NotificationClosed', 'uu', [7, 2], {
+      sender: NEXT_NOTIFICATION_OWNER,
+    })
     fake.signal(NOTIFICATIONS_INTERFACE, 'ActionInvoked', 's', ['default'])
     fake.signal(NOTIFICATIONS_INTERFACE, 'ActionInvoked', 'us', [7, 'default'], {
       path: '/org/example/Other',
@@ -1041,68 +514,64 @@ describe('Linux D-Bus backend', () => {
     }
     expect(h.activations).toEqual([])
 
-    const replacement = h.backend.show(ITEM)
-    const notify = await fake.nextFrame()
-    expect(notify.destination).toBe(NEXT_NOTIFICATION_OWNER)
-    fake.reply(notify, 'u', [41])
+    expect(h.backend.clickStatus?.()).toBe('pending')
+    const replacement = h.backend.show({ ...ITEM, body: '<test>' })
+    await fake.capabilities(['actions', 'body-markup'], NEXT_NOTIFICATION_OWNER)
+    const notify = await fake.notify(41, NEXT_NOTIFICATION_OWNER)
+    expect(notify.body[4]).toBe('&lt;test&gt;')
     await expect(replacement).resolves.toEqual({ ok: true })
+    expect(h.backend.clickStatus?.()).toBe('ready')
     fake.signal(NOTIFICATIONS_INTERFACE, 'ActionInvoked', 'us', [41, 'default'], {
       sender: NEXT_NOTIFICATION_OWNER,
     })
     expect(h.activations).toEqual([ITEM.activationUrl])
   })
 
-  it('keeps a pending click for the new owner when the old callback finishes', async () => {
-    vi.useFakeTimers()
-    const fake = new FakeTransport()
-    const completion: Array<(retryable: boolean) => void> = []
-    const backend = createLinuxDbusBackend({
-      address: BUS_ADDRESS,
-      connect: () => fake,
-      onActivate: () => new Promise<boolean>((resolve) => completion.push(resolve)),
-    })
-    const probe = backend.probe()
-    await expect(finishProbe(fake, probe)).resolves.toBe(true)
-
-    const first = backend.show(ITEM)
-    fake.reply(await fake.nextFrame(), 'u', [42])
-    await expect(first).resolves.toEqual({ ok: true })
-    fake.signal(NOTIFICATIONS_INTERFACE, 'ActionInvoked', 'us', [42, 'default'])
-    expect(completion).toHaveLength(1)
-
-    fake.ownerChanged(NOTIFICATION_OWNER, NEXT_NOTIFICATION_OWNER)
-    const second = backend.show(ITEM)
-    fake.reply(await fake.nextFrame(), 'u', [42])
-    await expect(second).resolves.toEqual({ ok: true })
-    const clickAgain = (): void => {
-      fake.signal(NOTIFICATIONS_INTERFACE, 'ActionInvoked', 'us', [42, 'default'], {
-        sender: NEXT_NOTIFICATION_OWNER,
+  it.each([NOTIFICATION_OWNER, NEXT_NOTIFICATION_OWNER])(
+    'isolates pending clicks when %s reuses an id',
+    async (owner) => {
+      vi.useFakeTimers()
+      const fake = new FakeTransport()
+      const completion: Array<(retryable: boolean) => void> = []
+      const backend = createLinuxDbusBackend({
+        address: BUS_ADDRESS,
+        connect: () => fake,
+        onActivate: () => new Promise<boolean>((resolve) => completion.push(resolve)),
       })
-    }
-    clickAgain()
-    expect(completion).toHaveLength(2)
-    completion[0]?.(false)
-    await vi.advanceTimersByTimeAsync(0)
-    clickAgain()
-    expect(completion).toHaveLength(2)
-    completion[1]?.(true)
-    await vi.advanceTimersByTimeAsync(0)
-    clickAgain()
-    expect(completion).toHaveLength(3)
-    completion[2]?.(false)
-    await backend.dispose()
-  })
+      const probe = backend.probe()
+      await expect(finishProbe(fake, probe)).resolves.toBe(true)
+
+      const first = backend.show(ITEM)
+      fake.reply(await fake.nextFrame(), 'u', [42])
+      await expect(first).resolves.toEqual({ ok: true })
+      fake.signal(NOTIFICATIONS_INTERFACE, 'ActionInvoked', 'us', [42, 'default'])
+      expect(completion).toHaveLength(1)
+
+      if (owner !== NOTIFICATION_OWNER) fake.ownerChanged(NOTIFICATION_OWNER, owner)
+      const second = backend.show(ITEM)
+      if (owner !== NOTIFICATION_OWNER) await fake.capabilities(['actions'], owner)
+      await fake.notify(42, owner)
+      await expect(second).resolves.toEqual({ ok: true })
+      const clickAgain = (): void => fake.action(42, 'default', owner)
+      clickAgain()
+      expect(completion).toHaveLength(2)
+      completion[0]?.(false)
+      await vi.advanceTimersByTimeAsync(0)
+      clickAgain()
+      expect(completion).toHaveLength(2)
+      completion[1]?.(true)
+      await vi.advanceTimersByTimeAsync(0)
+      clickAgain()
+      expect(completion).toHaveLength(3)
+      completion[2]?.(false)
+      await backend.dispose()
+    },
+  )
 
   it('times out a Notify call and reports a safe failure reason', async () => {
     vi.useFakeTimers()
     const h = createHarness()
-    const probe = h.backend.probe()
-    const fake = await fakeAt(h, 0)
-    await pumpHandshake(fake)
-    const capabilities = await fake.nextFrame()
-    fake.reply(capabilities, 'as', [[]])
-    await expect(probe).resolves.toBe(true)
-
+    const fake = await openReady(h)
     const show = h.backend.show(ITEM)
     const notify = await fake.nextFrame()
     expect(notify.member).toBe('Notify')
@@ -1166,12 +635,9 @@ describe('Linux D-Bus backend', () => {
     const second = h.backend.show({ ...ITEM, deliveryId: 'd_0000000000000002' })
     const fake = await fakeAt(h, 0)
     await pumpHandshake(fake)
-    const one = await fake.nextFrame()
-    const two = await fake.nextFrame()
-    expect(one.member).toBe('Notify')
-    expect(two.member).toBe('Notify')
-    fake.reply(one, 'u', [1])
-    fake.reply(two, 'u', [2])
+    await fake.capabilities()
+    await fake.notify(1)
+    await fake.notify(2)
     await expect(first).resolves.toEqual({ ok: true })
     await expect(second).resolves.toEqual({ ok: true })
     expect(h.addresses).toHaveLength(1)
@@ -1287,14 +753,17 @@ describe('Linux D-Bus backend', () => {
     const h = createHarness()
     const fake = await openReady(h)
     fake.emitClose()
+    expect(h.backend.clickStatus?.()).toBe('pending')
 
     const show = h.backend.show(ITEM)
     const retry = await fakeAt(h, 1)
     await pumpHandshake(retry)
-    const notify = await retry.nextFrame()
-    expect(notify.member).toBe('Notify')
-    retry.reply(notify, 'u', [42])
+    await retry.capabilities([])
+    expect((await retry.notify(42)).body[5]).toEqual([])
     await expect(show).resolves.toEqual({ ok: true })
+    expect(h.backend.clickStatus?.()).toBe('unsupported')
+    retry.action(42)
+    expect(h.activations).toEqual([])
     expect(h.addresses).toHaveLength(2)
   })
 
@@ -1314,8 +783,8 @@ describe('Linux D-Bus backend', () => {
     })
     const retry = await fakeAt(h, 1)
     await pumpHandshake(retry)
-    const secondNotify = await retry.nextFrame()
-    retry.reply(secondNotify, 'u', [43])
+    await retry.capabilities()
+    await retry.notify(43)
     await expect(second).resolves.toEqual({ ok: true })
 
     // The old id is not reused by this session; a stale signal for it must
@@ -1340,8 +809,8 @@ describe('Linux D-Bus backend', () => {
     const show = h.backend.show(ITEM)
     const retry = await fakeAt(h, 1)
     await pumpHandshake(retry)
-    const notify = await retry.nextFrame()
-    retry.reply(notify, 'u', [42])
+    await retry.capabilities()
+    await retry.notify(42)
     await expect(show).resolves.toEqual({ ok: true })
     expect(fake.closed).toBe(true)
     expect(h.addresses).toHaveLength(2)

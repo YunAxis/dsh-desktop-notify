@@ -124,6 +124,30 @@ describe('createWin32WindowRaiser', () => {
 })
 
 describe('createWindowRaiser', () => {
+  it('preserves the launcher result when the shell may already have opened', async () => {
+    const raiser = createWindowRaiser({
+      platform: 'linux',
+      launcher: { open: async () => ({ ok: false, reason: 'timeout' }) },
+      scriptPath: SCRIPT,
+    })
+    await expect(raiser.raise()).resolves.toMatchObject({ ok: false, reason: 'timeout' })
+  })
+
+  it('preserves a Windows helper failure after spawn when the fallback never starts', async () => {
+    const fake = child()
+    const raiser = createWindowRaiser({
+      platform: 'win32',
+      launcher: { open: async () => ({ ok: false, reason: 'spawn-failed' }) },
+      scriptPath: SCRIPT,
+      scriptExists: () => true,
+      spawn: () => fake,
+    })
+    const result = raiser.raise()
+    fake.emit('spawn')
+    fake.emit('error', new Error('interrupted'))
+    await expect(result).resolves.toMatchObject({ ok: false, reason: 'launch-error' })
+  })
+
   it('uses the shell entrance on a non-Windows host', async () => {
     const launcher = {
       open: vi.fn(async () => ({ ok: true as const })),
@@ -156,7 +180,8 @@ describe('createWindowRaiser', () => {
       scriptPath: '',
       spawn,
     })
-    await expect(raiser.raise()).resolves.toEqual({ ok: false, reason: 'helper-missing' })
+    // The missing helper did not run, but the shell fallback did start.
+    await expect(raiser.raise()).resolves.toEqual({ ok: false, reason: 'exit' })
     expect(spawn).not.toHaveBeenCalled()
   })
 })

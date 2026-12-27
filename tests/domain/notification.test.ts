@@ -3,6 +3,7 @@
 
 import { describe, expect, it } from 'vitest'
 import {
+  buildMcpFailureNotice,
   buildNotification,
   locationPrefix,
   NOTIFICATION_KINDS,
@@ -18,6 +19,26 @@ const base: NotificationEvent = {
   sessionTitle: '重构通知链',
   detail: null,
 }
+
+describe('MCP failure copy', () => {
+  it.each([
+    ['failed', 'load', '加载失败'],
+    ['failed', 'cleanup', '连接清理失败'],
+    ['failed', 'unclosed-generation', '上次连接未关闭'],
+    ['failed', 'gave-up', '已达重试上限'],
+    ['failed', 'reconnect-disabled', '连接失败，未开启自动重连'],
+    ['failed', 'https://secret.invalid', '连接失败'],
+    ['waiting-credentials', '', '缺少凭据'],
+    ['waiting-authorization', 'expired', '授权已过期'],
+    ['waiting-authorization', 'binding', '授权与服务器不匹配'],
+    ['waiting-authorization', 'scope', '授权范围不足'],
+    ['waiting-authorization', 'rejected', '授权被拒绝'],
+  ])('maps %s/%s to a fixed label', (state, reason, expected) => {
+    expect(buildMcpFailureNotice('my_server-1', { state, reason })?.body).toBe(
+      `my_server-1：${expected}`,
+    )
+  })
+})
 
 describe('buildNotification', () => {
   it('produces bounded text for every kind', () => {

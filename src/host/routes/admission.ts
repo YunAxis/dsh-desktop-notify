@@ -5,7 +5,8 @@
  * Shared admission steps for the two OS-facing entrances.
  *
  * Both `/click` and `/activate` are anonymous at the framework layer, so the
- * handler applies a per-address limit before verifying and reserving a capability. The token is never echoed in a problem body or a log field.
+ * handler limits invalid requests by address and verified requests by token
+ * before reservation. The token is never echoed in a problem body or log field.
  */
 
 import type { IncomingMessage, ServerResponse } from 'node:http'
@@ -15,7 +16,9 @@ import { requestUrl, sendProblem } from './http.ts'
 
 /** Read `?t=` from the request target. */
 export function readToken(req: IncomingMessage): string | null {
-  const value = requestUrl(req).searchParams.get('t')
+  const params = requestUrl(req).searchParams
+  if (params.size !== 1) return null
+  const value = params.get('t')
   return value === null || value.length === 0 ? null : value
 }
 
@@ -30,7 +33,12 @@ export function rejectToken(
     return
   }
   if (verification.reason === 'token-reused') {
-    sendProblem(res, 'token-reused', '该通知已经打开过，令牌只能使用一次。', instance)
+    sendProblem(
+      res,
+      'token-reused',
+      '本次通知的点击凭据已使用。若目标没有打开，请在 DSH 内手动选择。',
+      instance,
+    )
     return
   }
   if (verification.reason === 'token-store-failed') {

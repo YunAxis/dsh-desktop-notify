@@ -11,14 +11,14 @@
 
 import { lstat, mkdir, rename, writeFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
-import type { AckResult, ClickEntry, RecentClick } from '../shared/contract.ts'
+import type { ClickEntry, RecentClick } from '../shared/contract.ts'
 import type { TargetKind } from '../shared/target.ts'
 
 /** One stored click row. */
 export interface ClickRecord {
   readonly clickId: string
   readonly entry: ClickEntry
-  readonly result: AckResult
+  readonly result: RecentClick['result']
   readonly targetKind: TargetKind
   readonly pageId: string | null
   readonly atMs: number

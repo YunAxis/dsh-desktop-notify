@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 苏拾柒 and 沐云Mvyvn
 
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { NotificationIntent } from '../../src/domain/notification.ts'
 import type { HostContext, LoggerLike } from '../../src/host/dsh.ts'
 import type { Notifier } from '../../src/host/notifier.ts'
@@ -156,6 +156,243 @@ describe('startup reporter', () => {
     }))
   }
 
+  describe('startup integrations', () => {
+    beforeEach(() => {
+      vi.useFakeTimers()
+    })
+    afterEach(() => {
+      vi.useRealTimers()
+    })
+
+    function setup(services: Record<string, unknown>, withMarket = false) {
+      const notify = makeNotify()
+      const get = vi.fn((name: string) => services[name] ?? manager(withMarket).get(name))
+      const settings = { enabled: true }
+      const reporter = createStartupReporter({
+        ctx: { get } as unknown as HostContext,
+        notifier: { notify } as unknown as Notifier,
+        logger,
+        once: false,
+        settleMs: 0,
+        integrationsEnabled: () => settings.enabled,
+      })
+      return { get, notify, settings, reporter }
+    }
+
+    const server = (name: string, state: string, configured = true) => ({
+      name,
+      configured,
+      status: { state },
+    })
+    const candidate = { sessionId: 's1', status: 'awaiting-decision' }
+
+    it.each(['timeout', 'dispose'])('abandons a stalled plugin inventory on %s', async (action) => {
+      const pending = Promise.withResolvers<typeof plugins>()
+      const { reporter, notify, get } = setup({
+        pluginManager: { listPlugins: () => pending.promise, listBundles: async () => bundles },
+      })
+      reporter.start()
+      await vi.advanceTimersByTimeAsync(1)
+      expect(get).toHaveBeenCalledWith('pluginManager')
+      expect(reporter.wantsMarketReport()).toBe(true)
+      if (action === 'dispose') reporter.dispose()
+      else await vi.advanceTimersByTimeAsync(2_000)
+      expect(reporter.wantsMarketReport()).toBe(false)
+      expect(vi.getTimerCount()).toBe(0)
+
+      pending.resolve(plugins)
+      reporter.reportUpdatable(3)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(get).not.toHaveBeenCalledWith('mcpManager')
+      expect(get).not.toHaveBeenCalledWith('sessionAutoResume')
+      expect(notify).not.toHaveBeenCalled()
+      expect(vi.getTimerCount()).toBe(0)
+    })
+
+    it('includes live connections and distinct actionable sessions in the requested order', async () => {
+      const closed = vi.fn()
+      const decide = vi.fn()
+      const services = {
+        mcpManager: {
+          list: () => [
+            server('docs', 'connected'),
+            server('wiki', 'connected'),
+            server('docs', 'connected'),
+            server('removed', 'connected', false),
+            server('disabled', 'disabled'),
+            server('offline', 'failed'),
+            server('starting', 'connecting'),
+            server('retry', 'reconnecting'),
+            null,
+          ],
+        },
+        sessionAutoResume: {
+          decide,
+          async *watch() {
+            try {
+              yield {
+                items: [
+                  candidate,
+                  candidate,
+                  null,
+                  ...['queued', 'resuming', 'resumed', 'failed'].map((status) => ({
+                    sessionId: status,
+                    status,
+                  })),
+                ],
+                earlierRuns: [{ ...candidate, sessionId: 'old' }],
+              }
+              yield { items: [] }
+            } finally {
+              closed()
+            }
+          },
+        },
+      }
+      const { reporter, notify } = setup(services, true)
+      reporter.start()
+      reporter.reportUpdatable(3)
+      await vi.advanceTimersByTimeAsync(5)
+      expect(notify).toHaveBeenCalledOnce()
+      expect(notify.mock.calls[0]?.[0].body).toBe(
+        '共有2个插件成功加载，2个mcp服务器已连接，1个插件运行异常，2个插件未启用，3个插件可升级，1个中断会话可继续',
+      )
+      expect(notify.mock.calls[0]?.[0].unlinkedBody).toBe(
+        '共有2个插件成功加载，1个插件运行异常，2个插件未启用',
+      )
+      expect(closed).toHaveBeenCalledOnce()
+      expect(decide).not.toHaveBeenCalled()
+      expect(vi.getTimerCount()).toBe(0)
+    })
+
+    it('does not request a known absent market while MCP is settling', async () => {
+      const firstAttempt = Promise.withResolvers<void>()
+      const { reporter, notify } = setup({
+        mcpManager: { whenSettled: () => firstAttempt.promise },
+      })
+      reporter.start()
+      await vi.advanceTimersByTimeAsync(1)
+      reporter.pageAttached()
+      expect(reporter.wantsMarketReport()).toBe(false)
+      expect(notify).not.toHaveBeenCalled()
+      firstAttempt.resolve()
+      await vi.advanceTimersByTimeAsync(1)
+      expect(notify).toHaveBeenCalledOnce()
+      expect(vi.getTimerCount()).toBe(0)
+    })
+
+    it('uses the latest snapshot after first attempts and the market wait, not the configured rows', async () => {
+      const firstAttempt = Promise.withResolvers<void>()
+      const list = vi.fn(() => [server('docs', 'connected')])
+      const watch = vi.fn(async function* () {
+        yield { items: [] }
+      })
+      const { reporter, notify } = setup(
+        {
+          mcpManager: { list, whenSettled: () => firstAttempt.promise },
+          sessionAutoResume: { watch },
+        },
+        true,
+      )
+      reporter.start()
+      await vi.advanceTimersByTimeAsync(1)
+      reporter.reportUpdatable(null)
+      expect(notify).not.toHaveBeenCalled()
+      expect(watch).not.toHaveBeenCalled()
+      firstAttempt.resolve()
+      await vi.advanceTimersByTimeAsync(1)
+      expect(notify.mock.calls[0]?.[0].body).toBe(
+        '共有2个插件成功加载，1个mcp服务器已连接，1个插件运行异常，2个插件未启用',
+      )
+      expect(list).toHaveBeenCalledOnce()
+      expect(watch).toHaveBeenCalledOnce()
+    })
+
+    it('does not wait indefinitely for optional services, even if they ignore abort', async () => {
+      const signals: AbortSignal[] = []
+      function stuck(signal: AbortSignal) {
+        signals.push(signal)
+        return new Promise<void>(() => {})
+      }
+      const { reporter, notify } = setup({
+        mcpManager: { whenSettled: stuck, list: () => [server('docs', 'connected')] },
+        sessionAutoResume: {
+          async *watch(signal: AbortSignal) {
+            await stuck(signal)
+            yield {}
+          },
+        },
+      })
+      reporter.start()
+      await vi.advanceTimersByTimeAsync(2_010)
+      expect(signals.map((signal) => signal.aborted)).toEqual([true, true])
+      expect(notify).toHaveBeenCalledOnce()
+      expect(notify.mock.calls[0]?.[0].body).toContain('1个mcp服务器已连接')
+      expect(vi.getTimerCount()).toBe(0)
+    })
+
+    it('keeps the other fields if one service throws or returns invalid rows', async () => {
+      const { reporter, notify } = setup({
+        mcpManager: {
+          list() {
+            throw new Error('unavailable')
+          },
+        },
+        sessionAutoResume: {
+          async *watch() {
+            yield { items: [candidate, { status: candidate.status }] }
+          },
+        },
+      })
+      reporter.start()
+      await vi.advanceTimersByTimeAsync(5)
+      expect(notify.mock.calls[0]?.[0].body).toBe(
+        '共有1个插件成功加载，1个插件运行异常，2个插件未启用，1个中断会话可继续',
+      )
+    })
+
+    it('skips all optional services when disabled', async () => {
+      const { get, reporter, notify, settings } = setup({}, true)
+      settings.enabled = false
+      reporter.start()
+      await vi.advanceTimersByTimeAsync(5)
+      expect(get).not.toHaveBeenCalledWith('sessionAutoResume')
+      expect(get).not.toHaveBeenCalledWith('mcpManager')
+      expect(notify).toHaveBeenCalledOnce()
+    })
+
+    it.each(['disable', 'dispose'])('drops in-flight extras on %s', async (action) => {
+      const list = vi.fn(() => [server('docs', 'connected')])
+      const first = Promise.withResolvers<void>()
+      const { reporter, notify, settings } = setup(
+        {
+          mcpManager: { list },
+          sessionAutoResume: {
+            async *watch() {
+              await first.promise
+              yield { items: [candidate] }
+            },
+          },
+        },
+        true,
+      )
+      reporter.start()
+      reporter.reportUpdatable(4)
+      await vi.advanceTimersByTimeAsync(1)
+      if (action === 'dispose') reporter.dispose()
+      else settings.enabled = false
+      first.resolve()
+      await vi.advanceTimersByTimeAsync(1)
+      if (action === 'dispose') expect(notify).not.toHaveBeenCalled()
+      else
+        expect(notify.mock.calls[0]?.[0].body).toBe(
+          '共有2个插件成功加载，1个插件运行异常，2个插件未启用',
+        )
+      expect(list).not.toHaveBeenCalled()
+      expect(vi.getTimerCount()).toBe(0)
+    })
+  })
+
   it.each(['pending', 'settled', 'absent'])(
     'releases startup timers on dispose with a %s loader',
     async (state) => {
@@ -253,7 +490,7 @@ describe('startup reporter', () => {
           once: false,
           settleMs: 0,
           browserEnabled: () => browser,
-          marketLinkEnabled: () => false,
+          integrationsEnabled: () => false,
         })
         reporter.start()
         expect(reporter.wantsMarketReport()).toBe(false)
@@ -286,7 +523,7 @@ describe('startup reporter', () => {
         settleMs: 0,
         browserEnabled: () => true,
         browserPageReady: () => ready,
-        marketLinkEnabled: () => false,
+        integrationsEnabled: () => false,
       })
       reporter.start()
       await vi.advanceTimersByTimeAsync(10)
@@ -314,7 +551,7 @@ describe('startup reporter', () => {
         logger,
         once: false,
         settleMs: 0,
-        marketLinkEnabled: () => enabled,
+        integrationsEnabled: () => enabled,
       })
       reporter.start()
       reporter.pageAttached()

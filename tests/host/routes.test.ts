@@ -36,6 +36,7 @@ interface World {
   readonly hub: SseHub
   readonly onAck: ReturnType<typeof vi.fn>
   readonly onChatGptReport: ReturnType<typeof vi.fn>
+  readonly unregister: ReturnType<typeof vi.fn>
   readonly issued: Set<string>
   close(): Promise<void>
 }
@@ -91,6 +92,7 @@ async function createWorld(options: { issued?: string[] } = {}): Promise<World> 
   const onAck = vi.fn()
   const issued = new Set(options.issued)
   const onChatGptReport = vi.fn()
+  const unregister = vi.fn(async () => true)
   const disposers: (() => void)[] = []
 
   const snapshot: StatusSnapshot = {
@@ -138,7 +140,7 @@ async function createWorld(options: { issued?: string[] } = {}): Promise<World> 
       limiter: createRateLimiter({ windowMs: 60_000, limit: 30 }),
       now: () => now,
     }),
-    'uninstall-windows': createUninstallWindowsHandler({ unregister: async () => true }),
+    'uninstall-windows': createUninstallWindowsHandler({ unregister }),
   }
 
   const ctx: HostContext = {
@@ -197,6 +199,7 @@ async function createWorld(options: { issued?: string[] } = {}): Promise<World> 
     hub,
     onAck,
     onChatGptReport,
+    unregister,
     issued,
     close: async () => {
       hub.closeAll('shutdown')
@@ -364,21 +367,27 @@ describe('route admission', () => {
     expect(response.headers.get('allow')).toBe('GET')
   })
 
-  it('requires an explicit confirmation before unregistering', async () => {
+  it('requires explicit confirmation without extra fields before unregistering', async () => {
     const w = await world()
-    const missing = await fetch(`${w.base}/dnotify/uninstall-windows`, {
-      method: 'POST',
-      headers: { ...ownerClient, 'content-type': 'application/json' },
-      body: '{}',
-    })
-    expect(missing.status).toBe(400)
-    const confirmed = await fetch(`${w.base}/dnotify/uninstall-windows`, {
-      method: 'POST',
-      headers: { ...ownerClient, 'content-type': 'application/json' },
-      body: JSON.stringify({ confirm: true }),
-    })
+    const post = (value: unknown) =>
+      fetch(`${w.base}/dnotify/uninstall-windows`, {
+        method: 'POST',
+        headers: { ...ownerClient, 'content-type': 'application/json' },
+        body: JSON.stringify(value),
+      })
+    for (const value of [
+      {},
+      { confirm: false },
+      { confirm: 'true' },
+      { confirm: true, extra: 1 },
+    ]) {
+      expect((await post(value)).status).toBe(400)
+    }
+    expect(w.unregister).not.toHaveBeenCalled()
+    const confirmed = await post({ confirm: true })
     expect(confirmed.status).toBe(200)
     expect(await confirmed.json()).toEqual({ removed: true })
+    expect(w.unregister).toHaveBeenCalledTimes(1)
   })
 
   it('requires the owner and a loopback request to unregister Windows keys', async () => {

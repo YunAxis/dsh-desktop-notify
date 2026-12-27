@@ -9,7 +9,7 @@
  * permission watcher, and Firefox compatibility state into the view.
  */
 
-import type { BrowserPreferences, BrowserPreferencesStore } from './browser-preferences.ts'
+import type { BrowserPreferencesStore, BrowserSound } from './browser-preferences.ts'
 import { type ClientContext, type ConfigFormLike, type LocaleLike, serviceOf } from './dsh-ctx.ts'
 import { isFirefoxOnWindows } from './firefox-pref.ts'
 import type { PagePipelineSource } from './page-pipeline.ts'
@@ -21,16 +21,13 @@ import {
 import { firefoxStatus, useFirefoxPref } from './settings-ui-firefox.ts'
 import { useSettingsForm } from './settings-ui-form.ts'
 import { deriveFirefoxCompatibility, deriveSettingsView, hostValueOf } from './settings-ui-model.ts'
-import type { PageFormLike, ReactLike } from './settings-ui-types.ts'
+import type { PageFormLike, ReactLike, SettingsUiOptions } from './settings-ui-types.ts'
 import { renderSettingsView } from './settings-ui-view.ts'
 import { useSettingsWriter } from './settings-ui-writer.ts'
 
-export interface SettingsPageOptions {
-  readonly react: ReactLike
+export interface SettingsPageOptions extends SettingsUiOptions {
   readonly ctx: ClientContext
   readonly forms: { get(id: string): ConfigFormLike | null }
-  readonly browserPreferences: BrowserPreferencesStore
-  readonly pipeline: PagePipelineSource
 }
 
 function useSettingsLocale(React: ReactLike, ctx: ClientContext, visible: boolean) {
@@ -86,11 +83,29 @@ function useBrowserPreferences(React: ReactLike, store: BrowserPreferencesStore,
   }, [store, visible])
   return {
     ...local,
-    set(field: keyof BrowserPreferences, next: boolean): void {
-      store.set(field, next)
-    },
+    set: store.set,
     resetFocusGate(): void {
       store.resetFocusGate()
+    },
+  }
+}
+
+function useSoundPreview(options: SettingsPageOptions, sound: BrowserSound, visible: boolean) {
+  const [failed, setFailed] = options.react.useState(false)
+  const generation = options.react.useRef(0)
+  options.react.useEffect(() => {
+    setFailed(false)
+    return () => {
+      generation.current += 1
+    }
+  }, [sound, visible])
+  return {
+    previewFailed: failed,
+    onPreview: () => {
+      const current = ++generation.current
+      void options.previewSound(sound).then((ok) => {
+        if (current === generation.current) setFailed(!ok)
+      })
     },
   }
 }
@@ -119,6 +134,7 @@ export function createSettingsPage(
     const locale = useSettingsLocale(React, ctx, visible)
     const permission = useBrowserPermission(React, visible)
     const preferences = useBrowserPreferences(React, browserPreferences, visible)
+    const preview = useSoundPreview(options, preferences.value.sound, visible)
     const pipelineSnapshot = usePagePipeline(React, pipeline, visible)
     const firefox = useFirefoxPref(React, visible)
     const writer = useSettingsWriter(React, {
@@ -152,6 +168,7 @@ export function createSettingsPage(
       permission: permission.state,
       permissionBusy: permission.busy,
       browserPreferences: preferences.value,
+      ...preview,
       pageOnly: preferences.pageOnly,
       defaultFocusGateEnabled,
       host,

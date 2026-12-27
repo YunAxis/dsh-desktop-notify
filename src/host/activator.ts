@@ -4,9 +4,8 @@
 /**
  * Execute an activation plan after a click entrance admitted a token.
  *
- * The plan is decided once from the page snapshot. A delivery that fails
- * because the page vanished is reported, not retried on another channel: one
- * click must never open a window and deliver a notification.
+ * Desktop session selection uses the live page snapshot after window restore.
+ * A vanished renderer never turns a local click into an external browser launch.
  */
 
 import { planActivation } from '../domain/activation.ts'
@@ -16,7 +15,7 @@ import type { ClickTarget } from '../shared/target.ts'
 import { DESKTOP_OPEN_URL } from './desktop.ts'
 import type { LoggerLike } from './dsh.ts'
 import type { DeepLink } from './entry-url.ts'
-import { type Launcher, launchMayHaveEffect } from './launcher.ts'
+import { type Launcher, type LaunchResult, launchMayHaveEffect } from './launcher.ts'
 import type { PageRegistry } from './page-registry.ts'
 import type { SseHub } from './sse-channel.ts'
 
@@ -37,9 +36,8 @@ export type ActivationOutcome =
       readonly clickId: ClickId
       readonly reason: 'not-ready' | 'open-failed'
       /**
-       * Whether something user-visible happened before the failure, such as
-       * raising the desktop window. A retryable token must not be returned when
-       * the activation already produced an effect.
+       * A launch may have taken effect before failing. Only a confirmed
+       * no-effect failure permits a retry.
        */
       readonly effective: boolean
     }
@@ -53,6 +51,9 @@ export interface ActivatorDeps {
   readonly now: () => number
   readonly log: LoggerLike
   readonly runtime: () => Runtime
+  readonly raiseWindow?: () => Promise<LaunchResult>
+  readonly waitForDesktop?: () => Promise<void>
+  readonly isInactive?: () => boolean
   readonly makeClickId?: () => ClickId
 }
 
@@ -65,72 +66,49 @@ export interface Activator {
 export function createActivator(deps: ActivatorDeps): Activator {
   const makeId = deps.makeClickId ?? (() => makeClickId())
 
+  const raise = deps.raiseWindow ?? (() => deps.launcher.open(DESKTOP_OPEN_URL))
+  let latest = 0
+
   const activate = async (target: ClickTarget, entry: ClickEntry): Promise<ActivationOutcome> => {
     const clickId = makeId()
-    const desktop = deps.runtime() === 'desktop'
-    // Web shares no trusted receiver with the host launcher. Open its target
-    // on the host instead of navigating whichever remote browser is focused.
-    const pages = desktop ? deps.registry.nativeDesktopPages() : []
-    const decision = planActivation(target, pages, deps.now())
-    if (decision.kind === 'ignore') return { kind: 'ignored', clickId }
-
-    if (decision.kind === 'open-url') {
-      const launched = await deps.launcher.open(decision.url)
-      return launched.ok
-        ? { kind: 'opened', clickId, url: decision.url }
-        : {
-            kind: 'failed',
-            clickId,
-            reason: 'open-failed',
-            effective: launchMayHaveEffect(launched),
-          }
-    }
-
-    if (decision.kind === 'open-deep-link' && desktop) {
-      const raised = await deps.launcher.open(DESKTOP_OPEN_URL)
-      return raised.ok
-        ? { kind: 'focused', clickId }
-        : {
-            kind: 'failed',
-            clickId,
-            reason: 'open-failed',
-            effective: launchMayHaveEffect(raised),
-          }
-    }
-
-    // A malformed origin must fail before opening or raising any window.
+    if (target.kind === 'none' || deps.isInactive?.()) return { kind: 'ignored', clickId }
+    const failed = { kind: 'failed', clickId, reason: 'open-failed', effective: false } as const
     let link: string
     try {
-      link = deps.deepLink(target)
+      link = target.kind === 'url' ? target.url : deps.deepLink(target)
     } catch {
-      return { kind: 'failed', clickId, reason: 'open-failed', effective: false }
+      return failed
     }
-    if (decision.kind === 'open-deep-link') {
+    // A Web click never navigates an arbitrary attached page. External URLs
+    // always open outside DSH, including when the host is Desktop.
+    if (target.kind === 'url' || deps.runtime() !== 'desktop') {
       const launched = await deps.launcher.open(link)
       return launched.ok
         ? { kind: 'opened', clickId, url: link }
-        : {
-            kind: 'failed',
-            clickId,
-            reason: 'open-failed',
-            effective: launchMayHaveEffect(launched),
-          }
+        : { ...failed, effective: launchMayHaveEffect(launched) }
     }
 
-    const command: NavigateCommand = { clickId, target, deepLink: link, atMs: deps.now() }
-    let focused = false
-    let raiseEffective = false
-    if (desktop) {
-      const raised = await deps.launcher.open(DESKTOP_OPEN_URL)
-      focused = raised.ok
-      raiseEffective = launchMayHaveEffect(raised)
+    const generation = ++latest
+    const raised = await raise().catch(() => ({ ok: false, reason: 'launch-error' }) as const)
+    const focused = raised.ok
+    const effective = launchMayHaveEffect(raised)
+    const current = () => generation === latest && !deps.isInactive?.()
+    if (focused && current() && !deps.registry.hasAttachedDesktopPage() && deps.waitForDesktop) {
+      await deps.waitForDesktop()
     }
+    // The renderer may have reconnected, changed access or been replaced while
+    // the OS was waking it. Nothing asynchronous may separate selection and send.
+    const pages =
+      current() && deps.runtime() === 'desktop' ? deps.registry.nativeDesktopPages() : []
+    const decision = planActivation(target, pages, deps.now())
+    if (decision.kind !== 'deliver')
+      return focused ? { kind: 'focused', clickId } : { ...failed, effective }
+    const command: NavigateCommand = { clickId, target, deepLink: link, atMs: deps.now() }
+    const missed = { kind: 'failed', clickId, reason: 'not-ready', effective } as const
     try {
-      if (!deps.hub.sendNavigate(decision.pageId, command)) {
-        return { kind: 'failed', clickId, reason: 'not-ready', effective: raiseEffective }
-      }
+      if (!deps.hub.sendNavigate(decision.pageId, command)) return missed
     } catch {
-      return { kind: 'failed', clickId, reason: 'not-ready', effective: raiseEffective }
+      return missed
     }
     deps.log.info({ entry, pageId: decision.pageId, targetKind: target.kind }, 'click.delivered')
     return { kind: 'delivered', clickId, pageId: decision.pageId, focused }

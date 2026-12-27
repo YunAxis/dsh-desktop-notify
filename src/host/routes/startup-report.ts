@@ -19,6 +19,10 @@ export function createStartupReportHandler(reporter: StartupReporter): WebRouteL
       return
     }
     const body = await readBoundedBody(req, 512)
+    if (peer.signal?.aborted === true) {
+      sendProblem(res, 'forbidden', '当前所有者会话已失效。', '/dnotify/startup-report')
+      return
+    }
     if (!body.ok) {
       sendProblem(res, 'body-invalid', '请求体无法读取。', '/dnotify/startup-report')
       return

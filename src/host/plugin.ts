@@ -35,43 +35,9 @@ export async function apply(rawCtx: unknown, rawConfig: unknown): Promise<void> 
   const config = parseConfig(rawConfig)
   const logger = createSafeLogger(ctx.logger, { debug: () => config.debug })
   let composition: Awaited<ReturnType<typeof compose>> | undefined
-  let disposeCompositionEffect: (() => void) | undefined
   try {
     composition = await compose(ctx, config)
     const active = composition
-    disposeCompositionEffect = ctx.effect(() => {
-      let withdraw: (() => void) | undefined
-      if (typeof ctx.provide === 'function') {
-        try {
-          const dispose = ctx.provide('desktopNotify', active.api)
-          if (typeof dispose === 'function') withdraw = dispose
-          else logger.warn({}, 'api.service-no-disposer')
-        } catch (error) {
-          logger.warn(
-            { error: error instanceof Error ? error.name : 'unknown' },
-            'api.service-registration-failed',
-          )
-        }
-      } else {
-        logger.warn({}, 'api.service-unavailable')
-      }
-      return async () => {
-        try {
-          withdraw?.()
-        } finally {
-          await active.dispose()
-        }
-      }
-    }, 'dsh-desktop-notify: composition')
-    logger.info(
-      {
-        version: PLUGIN_VERSION,
-        browser: config.browser,
-        silence: config.silence,
-        native: config.native,
-      },
-      'plugin.started',
-    )
     const check = await active.selfCheckReady()
     const failed: string[] = []
     const fatal: string[] = []
@@ -84,14 +50,36 @@ export async function apply(rawCtx: unknown, rawConfig: unknown): Promise<void> 
     if (!check.ok) logger.warn({ failed }, 'selfcheck.failed')
     if (fatal.length > 0) {
       logger.error({ failed: fatal }, 'selfcheck.fatal')
-      // A known-incompatible host or an incomplete route table would leave the
-      // plugin half-working. Refuse the load and let the Loader dispose the
-      // remaining effects of this fiber; optional degradations (token key,
-      // worker asset, native backend) remain available under /status.
-      disposeCompositionEffect?.()
-      await active.dispose()
+      // Roll back before publishing the API. Optional degradations stay visible via /status.
       throw new Error(`dsh-desktop-notify: startup self-check failed: ${fatal.join(', ')}`)
     }
+    if (active.lifecycle.stopped) return
+    ctx.effect(() => {
+      if (ctx.provide === undefined) {
+        logger.warn({}, 'api.service-unavailable')
+        return
+      }
+      try {
+        const withdraw = ctx.provide('desktopNotify', active.api)
+        if (typeof withdraw === 'function') return active.lifecycle.onStop(withdraw)
+        logger.warn({}, 'api.service-no-disposer')
+      } catch (error) {
+        logger.warn(
+          { error: error instanceof Error ? error.name : 'unknown' },
+          'api.service-registration-failed',
+        )
+      }
+      return undefined
+    }, 'dsh-desktop-notify: API')
+    logger.info(
+      {
+        version: PLUGIN_VERSION,
+        browser: config.browser,
+        silence: config.silence,
+        native: config.native,
+      },
+      'plugin.started',
+    )
   } catch (error) {
     await composition?.dispose().catch(() => undefined)
     logger.error(

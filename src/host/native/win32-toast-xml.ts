@@ -41,11 +41,11 @@ export interface ToastXmlInput {
   readonly title: string
   readonly body: string
   /**
-   * Browser landing URL, `dsh://open`, or `null` for a notification with no
-   * click target. A custom scheme is not used for a browser landing URL:
-   * Windows 11 unpackaged toasts do not deliver one on a real click.
+   * Browser landing URL, `dsh://open`, or `null` for no body action.
+   * Windows may ignore custom schemes on an unpackaged toast.
    */
   readonly launch: string | null
+  readonly action?: { readonly label: string; readonly uri: string } | undefined
   /** Already-validated `file:` URI for the app logo, or `null`. */
   readonly iconSrc?: string | null
 }
@@ -54,6 +54,10 @@ export interface ToastXmlInput {
 export function buildToastXml(input: ToastXmlInput): string {
   const activation =
     input.launch === null ? '' : ` activationType="protocol" launch="${escapeXml(input.launch)}"`
+  const action =
+    input.action === undefined
+      ? ''
+      : `<actions><action activationType="protocol" content="${escapeXml(input.action.label)}" arguments="${escapeXml(input.action.uri)}"/></actions>`
   const icon =
     input.iconSrc === undefined || input.iconSrc === null
       ? ''
@@ -66,6 +70,7 @@ export function buildToastXml(input: ToastXmlInput): string {
     `<text>${escapeXml(input.body)}</text>` +
     `${icon}` +
     '</binding></visual>' +
+    action +
     `<audio src="${DEFAULT_SOUND}"/>` +
     '</toast>'
   )

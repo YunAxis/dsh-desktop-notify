@@ -10,6 +10,7 @@ import {
   type FirefoxPrefAction,
   type FirefoxPrefSnapshot,
 } from '../shared/contract.ts'
+import { SAME_ORIGIN } from './request-policy.ts'
 
 const ENDPOINT = '/dnotify/firefox-pref'
 
@@ -80,12 +81,11 @@ async function call(
         'content-type': 'application/json',
         [CLIENT_HEADER]: CLIENT_HEADER_VALUE,
       },
-      credentials: 'same-origin',
-      cache: 'no-store',
+      ...SAME_ORIGIN,
       body: JSON.stringify({ action, restart, ...(reopenUrl === undefined ? {} : { reopenUrl }) }),
       signal: AbortSignal.timeout(30_000),
     })
-    if (!response.ok) return null
+    if (!response.ok || response.redirected) return null
     return snapshotOf(await response.json())
   } catch {
     return null

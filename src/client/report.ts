@@ -2,7 +2,7 @@
 // Copyright (C) 2026 苏拾柒 and 沐云Mvyvn
 
 /**
- * The page's presence report transport.
+ * Presence reports and best-effort click acknowledgements from pages and workers.
  *
  * The host can ask the page to rebuild a missing stream and report what it
  * knows about this page's access and native fallback. Both use the existing
@@ -10,11 +10,30 @@
  */
 
 import {
+  type AckReport,
   CLIENT_HEADER,
   CLIENT_HEADER_VALUE,
   type PagePipelineDiagnostics,
   type PageReport,
 } from '../shared/contract.ts'
+import { SAME_ORIGIN } from './request-policy.ts'
+
+const ACK_TIMEOUT_MS = 1_500
+
+/** Both the page and the worker report the click without risking a second action on failure. */
+export async function postAck(report: AckReport): Promise<void> {
+  try {
+    await fetch('/dnotify/ack', {
+      ...SAME_ORIGIN,
+      method: 'POST',
+      headers: { 'content-type': 'application/json', [CLIENT_HEADER]: CLIENT_HEADER_VALUE },
+      body: JSON.stringify(report),
+      signal: AbortSignal.timeout(ACK_TIMEOUT_MS),
+    })
+  } catch {
+    // The click has already been handled; the acknowledgement is diagnostic only.
+  }
+}
 
 /** Where a page reports presence. */
 const REPORT_ENDPOINT = '/dnotify/pages/report'
@@ -26,6 +45,7 @@ const REPORT_TIMEOUT_MS = 5_000
 export type ReportResult =
   | {
       readonly status: 'accepted'
+      readonly hostBrowserDisabled?: true
       /** The host has no stream for this page and asks for one. */
       readonly reconnect: boolean
       readonly diagnostics?: PagePipelineDiagnostics
@@ -42,9 +62,9 @@ export interface ReportOptions {
   readonly endpoint?: string
 }
 
-function diagnosticsOf(value: unknown): PagePipelineDiagnostics | undefined {
+function diagnosticsOf(value: unknown, desktop: boolean): PagePipelineDiagnostics | undefined {
   if (typeof value !== 'object' || value === null) return undefined
-  const { access, native, defaultFocusGateEnabled } = value as Partial<
+  const { access, native, desktopClick, defaultFocusGateEnabled } = value as Partial<
     Record<keyof PagePipelineDiagnostics, unknown>
   >
   if (
@@ -58,6 +78,16 @@ function diagnosticsOf(value: unknown): PagePipelineDiagnostics | undefined {
   return {
     access,
     native,
+    ...(desktop &&
+    access === 'local' &&
+    ((native === 'unchecked' && desktopClick === 'button') ||
+      (native === 'ready' &&
+        (desktopClick === 'action' ||
+          desktopClick === 'button' ||
+          desktopClick === 'window' ||
+          desktopClick === 'display')))
+      ? { desktopClick }
+      : {}),
     ...(typeof defaultFocusGateEnabled === 'boolean' ? { defaultFocusGateEnabled } : {}),
   }
 }
@@ -82,8 +112,7 @@ export async function postPageReport(
         'content-type': 'application/json',
         [CLIENT_HEADER]: CLIENT_HEADER_VALUE,
       },
-      credentials: 'same-origin',
-      cache: 'no-store',
+      ...SAME_ORIGIN,
       keepalive,
       body: JSON.stringify(report),
       ...(keepalive ? {} : { signal: AbortSignal.timeout(REPORT_TIMEOUT_MS) }),
@@ -92,7 +121,7 @@ export async function postPageReport(
     return UNCONFIRMED
   }
   // An unload report has no page left to reconnect, so its body is not read.
-  if (!response.ok || keepalive) return UNCONFIRMED
+  if (!response.ok || response.redirected || keepalive) return UNCONFIRMED
   try {
     const body: unknown = await response.json()
     if (typeof body !== 'object' || body === null) return UNCONFIRMED
@@ -100,15 +129,25 @@ export async function postPageReport(
       accepted,
       reason,
       stream,
+      hostBrowserDisabled,
       diagnostics: rawDiagnostics,
     } = body as Record<string, unknown>
     const reconnect = stream === 'reconnect'
     if (accepted === false && reason === 'stale') return { status: 'stale', reconnect }
-    if (accepted !== true) return UNCONFIRMED
-    const diagnostics = diagnosticsOf(rawDiagnostics)
+    const desktop = report.runtime === 'desktop'
+    // Older hosts omit controls. Malformed controls cannot grant permission.
+    if (
+      accepted !== true ||
+      reason !== undefined ||
+      (stream !== undefined && !reconnect) ||
+      (desktop && hostBrowserDisabled !== undefined && hostBrowserDisabled !== true)
+    )
+      return UNCONFIRMED
+    const diagnostics = diagnosticsOf(rawDiagnostics, desktop)
     return {
       status: 'accepted',
       reconnect,
+      ...(desktop && hostBrowserDisabled === true ? { hostBrowserDisabled: true } : {}),
       ...(diagnostics === undefined ? {} : { diagnostics }),
     }
   } catch {
