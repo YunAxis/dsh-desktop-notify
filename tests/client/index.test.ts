@@ -10,7 +10,11 @@ const BROWSER_KEY = 'dsh-desktop-notify:browser-notifications:v1'
 
 afterEach(() => vi.unstubAllGlobals())
 
-function page(protocol: 'dsh-app:' | 'https:', command = false, nativeOnly = false) {
+function page(
+  protocol: 'dsh-app:' | 'https:',
+  command: boolean | 'deliver' = false,
+  nativeOnly = false,
+) {
   const openSession = vi.fn()
   const endpoints: string[] = []
   let hostBrowserDisabled = nativeOnly
@@ -41,10 +45,22 @@ function page(protocol: 'dsh-app:' | 'https:', command = false, nativeOnly = fal
         deepLink: '',
         atMs: 2,
       }
-      return new Response(
-        `event: hello\ndata: ${JSON.stringify(hello)}\n\nevent: navigate\ndata: ${JSON.stringify(navigate)}\n\n`,
-        { headers: { 'content-type': 'text/event-stream' } },
-      )
+      const delivery = {
+        deliveryId: 'd_0123456789abcdef',
+        tag: 'ddn:d_0123456789abcdef',
+        title: 'Example',
+        body: '',
+        createdAtMs: 2,
+        target: navigate.target,
+        deepLink: '',
+      }
+      const message =
+        command === 'deliver'
+          ? `event: deliver\ndata: ${JSON.stringify(delivery)}`
+          : `event: navigate\ndata: ${JSON.stringify(navigate)}`
+      return new Response(`event: hello\ndata: ${JSON.stringify(hello)}\n\n${message}\n\n`, {
+        headers: { 'content-type': 'text/event-stream' },
+      })
     }
     if (String(input) === '/dnotify/pages/report') {
       reports.push(JSON.parse(String(init?.body)) as PageReport)
@@ -56,16 +72,24 @@ function page(protocol: 'dsh-app:' | 'https:', command = false, nativeOnly = fal
     return new Response(null, { status: 401 })
   }
   const permission = Promise.withResolvers<NotificationPermission>()
-  const notification = {
-    permission: 'default' as NotificationPermission,
-    requestPermission: vi.fn(() => permission.promise),
+  const show = vi.fn<(options: NotificationOptions, onShow: () => void) => void>()
+  class PageNotification {
+    static permission: NotificationPermission = 'default'
+    static requestPermission = vi.fn(() => permission.promise)
+    close = vi.fn()
+    readonly silent: boolean | null | undefined
+    onshow: (() => void) | null = null
+    constructor(_title: string, options: NotificationOptions) {
+      this.silent = options.silent
+      show(options, () => this.onshow?.())
+    }
   }
   vi.stubGlobal('window', window)
   vi.stubGlobal('document', document)
   vi.stubGlobal('location', { protocol, pathname: '/', hash: '' })
   vi.stubGlobal('navigator', {})
   vi.stubGlobal('fetch', fetchImpl)
-  vi.stubGlobal('Notification', notification)
+  vi.stubGlobal('Notification', PageNotification)
   const cleanups: (() => void)[] = []
   const ctx: ClientContext = {
     effect(run) {
@@ -80,7 +104,8 @@ function page(protocol: 'dsh-app:' | 'https:', command = false, nativeOnly = fal
   return {
     openSession,
     endpoints,
-    notifications: notification,
+    notifications: PageNotification,
+    show,
     reports,
     setSound(value: string) {
       const key = 'dsh-desktop-notify:sound:v1'
@@ -98,7 +123,7 @@ function page(protocol: 'dsh-app:' | 'https:', command = false, nativeOnly = fal
       )
     },
     grant() {
-      notification.permission = 'granted'
+      PageNotification.permission = 'granted'
       permission.resolve('granted')
     },
     dispose() {
@@ -108,6 +133,36 @@ function page(protocol: 'dsh-app:' | 'https:', command = false, nativeOnly = fal
 }
 
 describe('the page client notification permission', () => {
+  it.each([
+    ['silent', true],
+    ['system', false],
+    ['knock', true],
+  ] as const)(
+    'applies the latest %s choice to an incoming browser delivery',
+    async (sound, silent) => {
+      const audio = vi.fn(function blockedAudio() {
+        throw new Error('blocked')
+      })
+      vi.stubGlobal('AudioContext', audio)
+      const test = page('https:', 'deliver')
+      try {
+        test.grant()
+        test.setBrowser(true)
+        test.setSound(sound)
+        await vi.waitFor(() => expect(test.show).toHaveBeenCalledOnce())
+        expect(test.show.mock.calls[0]?.[0]).toMatchObject({ silent })
+        expect(audio).not.toHaveBeenCalled()
+        const displayed = test.show.mock.calls[0]?.[1]
+        if (!displayed) throw new Error('missing notification')
+        displayed()
+        displayed()
+        expect(audio).toHaveBeenCalledTimes(sound === 'knock' ? 1 : 0)
+      } finally {
+        test.dispose()
+      }
+    },
+  )
+
   it('does not send audio choices to the host or refresh presence for sound alone', async () => {
     const test = page('https:')
     try {

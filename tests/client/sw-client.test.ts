@@ -3,6 +3,8 @@
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { presentDelivery } from '../../src/client/index.ts'
+import type { NotificationSound } from '../../src/client/notification-sound.ts'
+import type { ShowNotificationOptions } from '../../src/client/notify.ts'
 import { createNotificationWorker } from '../../src/client/sw-client.ts'
 import type { Delivery } from '../../src/shared/contract.ts'
 
@@ -42,12 +44,18 @@ function registration(scope = SCOPE, active: Worker | null = new Worker()) {
     active,
     installing: null as Worker | null,
     waiting: null as Worker | null,
-    showNotification: vi.fn(async () => undefined),
+    showNotification: vi.fn<
+      (_title: string, options: ShowNotificationOptions) => Promise<undefined>
+    >(async () => undefined),
     getNotifications: vi.fn(async (): Promise<unknown[]> => []),
   })
 }
 
-function fixture(existing = registration(`${ORIGIN}/`), own = registration()) {
+function fixture(
+  existing = registration(`${ORIGIN}/`),
+  own = registration(),
+  sound: () => NotificationSound = () => ({ silent: false }),
+) {
   let listener: ((evt: MessageEvent) => void) | undefined
   const container = {
     getRegistration: vi.fn(async () => existing),
@@ -61,6 +69,7 @@ function fixture(existing = registration(`${ORIGIN}/`), own = registration()) {
   }
   const onNavigate = vi.fn()
   const worker = createNotificationWorker({
+    sound,
     container: container as unknown as ServiceWorkerContainer,
     onlineTarget: new EventTarget(),
     origin: ORIGIN,
@@ -91,6 +100,98 @@ afterEach(() => {
 })
 
 describe('notification worker registration', () => {
+  it.each(['missing', 'ignored', 'unknown', 'stale', 'wrong-tag', 'denied'])(
+    'keeps a successful worker display without playing when mute confirmation is %s',
+    async (reason) => {
+      vi.useFakeTimers()
+      vi.stubGlobal('Notification', { permission: 'granted' })
+      const onShown = vi.fn()
+      const t = fixture(undefined, undefined, () => ({ silent: true, onShown }))
+      await flush()
+      t.own.getNotifications.mockImplementationOnce(async () => {
+        if (reason === 'denied') throw new Error('denied')
+        if (reason === 'missing') return []
+        const sent = t.own.showNotification.mock.calls[0]?.[1]
+        if (!sent) throw new Error('missing delivery')
+        return [
+          {
+            tag: reason === 'wrong-tag' ? 'other' : sent.tag,
+            data: reason === 'stale' ? { ...sent.data, clickId: 'c_0123456789abcdef' } : sent.data,
+            silent: reason === 'unknown' ? null : reason !== 'ignored',
+          },
+        ]
+      })
+      expect(await t.worker.show(DELIVERY)).toEqual({ shown: true })
+      await flush()
+      expect(onShown).not.toHaveBeenCalled()
+      expect(t.own.showNotification).toHaveBeenCalledOnce()
+      expect(t.own.getNotifications).toHaveBeenCalledExactlyOnceWith({ tag: DELIVERY.tag })
+      t.worker.dispose()
+    },
+  )
+
+  it.each(['shutdown', 'dispose', 'disabled', 'late'])(
+    'does not hold up delivery or replay a pending mute check after %s',
+    async (reason) => {
+      vi.useFakeTimers()
+      vi.stubGlobal('Notification', { permission: 'granted' })
+      const onShown = vi.fn()
+      const t = fixture(undefined, undefined, () => ({ silent: true, onShown }))
+      await flush()
+      let enabled = true
+      const check = Promise.withResolvers<unknown[]>()
+      t.own.getNotifications.mockImplementationOnce(() => check.promise)
+      expect(await t.worker.show(DELIVERY, () => enabled)).toEqual({ shown: true })
+      expect(onShown).not.toHaveBeenCalled()
+      expect(t.own.getNotifications).toHaveBeenCalledOnce()
+      if (reason === 'shutdown') await t.worker.closeNotifications()
+      if (reason === 'dispose') t.worker.dispose()
+      if (reason === 'disabled') enabled = false
+      if (reason === 'late') vi.setSystemTime(Date.now() + 30_000)
+      check.resolve([t.own.showNotification.mock.calls[0]?.[1]])
+      await flush()
+      expect(onShown).not.toHaveBeenCalled()
+      t.worker.dispose()
+    },
+  )
+
+  it('reads sound after activation, and only plays a preset on successful display', async () => {
+    vi.useFakeTimers()
+    vi.stubGlobal('Notification', { permission: 'granted' })
+    const onShown = vi.fn()
+    let sound: NotificationSound = { silent: false }
+    const t = fixture(undefined, undefined, () => sound)
+    const pending = t.worker.show(DELIVERY)
+    sound = { silent: true }
+    await flush()
+    expect(await pending).toEqual({ shown: true })
+    expect(t.own.showNotification).toHaveBeenCalledWith(
+      'Completed',
+      expect.objectContaining({ silent: true }),
+    )
+    expect(t.own.getNotifications).not.toHaveBeenCalled()
+    sound = { silent: true, onShown }
+    t.own.showNotification.mockRejectedValueOnce(new Error('failed'))
+    expect(await t.worker.show(DELIVERY)).toMatchObject({ shown: false })
+    expect(onShown).not.toHaveBeenCalled()
+    expect(t.own.getNotifications).not.toHaveBeenCalled()
+    t.own.getNotifications.mockImplementationOnce(async () => [
+      t.own.showNotification.mock.calls.at(-1)?.[1],
+    ])
+    expect(await t.worker.show(DELIVERY)).toEqual({ shown: true })
+    await flush()
+    expect(onShown).toHaveBeenCalledOnce()
+    expect(t.own.getNotifications).toHaveBeenCalledExactlyOnceWith({ tag: DELIVERY.tag })
+    const late = Promise.withResolvers<undefined>()
+    t.own.showNotification.mockImplementationOnce(() => late.promise)
+    const cancelled = t.worker.show(DELIVERY)
+    await t.worker.closeNotifications()
+    late.resolve(undefined)
+    expect(await cancelled).toEqual({ shown: false, reason: 'cancelled' })
+    expect(onShown).toHaveBeenCalledOnce()
+    t.worker.dispose()
+  })
+
   it('registers and shows through the exact plugin scope, never the root registration', async () => {
     vi.useFakeTimers()
     vi.stubGlobal('Notification', { permission: 'granted' })
@@ -102,9 +203,11 @@ describe('notification worker registration', () => {
     expect(t.container.register).toHaveBeenCalledWith(SCRIPT, { scope: SCOPE })
     expect(await shown).toEqual({ shown: true })
     expect(t.existing.showNotification).not.toHaveBeenCalled()
+    expect(t.own.getNotifications).not.toHaveBeenCalled()
     expect(t.own.showNotification).toHaveBeenCalledWith(
       'Completed',
       expect.objectContaining({
+        silent: false,
         data: expect.objectContaining({ deepLink: `${ORIGIN}/#dsh-notify=session%3Aexample` }),
       }),
     )

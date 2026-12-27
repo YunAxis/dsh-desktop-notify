@@ -13,6 +13,7 @@
 
 import type { Delivery } from '../shared/contract.ts'
 import { type ClickId, makeClickId } from '../shared/ids.ts'
+import type { NotificationSound } from './notification-sound.ts'
 
 /** Why a page notification was not created. */
 export type PageNotificationFailure =
@@ -34,6 +35,8 @@ export type PageNotificationResult =
 /** The slice of `Notification` this module drives. */
 export interface NotificationLike {
   close(): void
+  readonly silent?: boolean | null
+  onshow: (() => void) | null
   onclick: (() => void) | null
   onclose: (() => void) | null
   onerror: (() => void) | null
@@ -52,6 +55,7 @@ export type PermissionSource = () => 'granted' | 'denied' | 'default' | 'unsuppo
 export interface PageNotifierOptions {
   readonly ctor?: PageNotificationCtor
   readonly permission?: PermissionSource
+  readonly sound?: () => NotificationSound
   readonly focus: () => void
   readonly onActivate: (delivery: Delivery, clickId: ClickId) => void
   readonly maxActive?: number
@@ -103,6 +107,7 @@ export function createPageNotifier(options: PageNotifierOptions): PageNotifier {
       : (Notification as unknown as PageNotificationCtor))
 
   const forget = (clickId: ClickId, notification: NotificationLike): void => {
+    notification.onshow = null
     notification.onclick = null
     notification.onclose = null
     notification.onerror = null
@@ -124,14 +129,12 @@ export function createPageNotifier(options: PageNotifierOptions): PageNotifier {
       if (ctor === undefined) return { shown: false, reason: 'unsupported' }
       let notification: NotificationLike
       const clickId = makeClickId()
+      const { silent, onShown } = options.sound?.() ?? { silent: false }
       try {
         notification = new ctor(delivery.title, {
           body: delivery.body,
           tag: delivery.tag,
-          // The platform's notification channel owns the sound: silent here
-          // would mute the browser lane even when the user asked for the
-          // system chime, and a custom sound is not part of this plugin.
-          silent: false,
+          silent,
         })
       } catch {
         return { shown: false, reason: 'show-failed' }
@@ -146,6 +149,17 @@ export function createPageNotifier(options: PageNotifierOptions): PageNotifier {
         }
       }
       active.set(clickId, notification)
+      if (silent && onShown) {
+        notification.onshow = () => {
+          notification.onshow = null
+          // Some implementations ignore the constructor option or omit the getter.
+          try {
+            if (notification.silent === true) onShown()
+          } catch {
+            // An unknown mute state must not add a second sound.
+          }
+        }
+      }
       notification.onclick = () => {
         // Same order as the proven page-notification path: close the system
         // notification, then focus the page from its click task.

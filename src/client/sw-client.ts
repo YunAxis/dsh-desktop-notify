@@ -2,12 +2,15 @@
 // Copyright (C) 2026 苏拾柒 and 沐云Mvyvn
 
 import type { Delivery } from '../shared/contract.ts'
+import { type ClickId, makeClickId } from '../shared/ids.ts'
+import type { NotificationSound } from './notification-sound.ts'
 import { type ShowResult, showDelivery } from './notify.ts'
 import { type ParsedNavigateMessage, parseClickData, parseNavigateMessage } from './sw-message.ts'
 import { WORKER_SCOPE_PATH, WORKER_SCRIPT_PATH } from './sw-paths.ts'
 import { createServiceWorkerRegistrar, type OnlineListenerTarget } from './sw-register.ts'
 
 const READY_TIMEOUT_MS = 3_000
+const MUTE_CHECK_MS = 1_500
 
 type WorkerContainer = Pick<
   ServiceWorkerContainer,
@@ -27,12 +30,37 @@ interface WorkerOptions {
   readonly container: WorkerContainer
   readonly origin: string
   readonly onlineTarget: OnlineListenerTarget
+  readonly sound?: () => NotificationSound
   readonly onNavigate: (parsed: ParsedNavigateMessage) => void
 }
 
 interface ActiveWait {
   readonly promise: Promise<void>
   finish(): void
+}
+
+// showNotification resolves without a Notification. A tag can be reused, so
+// only the exact instance that was just shown can confirm a muted display.
+async function confirmSilent(
+  registration: ServiceWorkerRegistration,
+  tag: string,
+  clickId: ClickId,
+  play: () => void,
+): Promise<void> {
+  const deadline = Date.now() + MUTE_CHECK_MS
+  try {
+    const items = await registration.getNotifications({ tag })
+    if (Date.now() >= deadline || items.length !== 1) return
+    const item = items[0]
+    if (
+      item?.tag === tag &&
+      item.silent === true &&
+      parseClickData(item.data, tag)?.clickId === clickId
+    )
+      play()
+  } catch {
+    // Readback is optional and must not turn display success into a retry.
+  }
 }
 
 function observeActivation(registration: ServiceWorkerRegistration, onChange: () => void) {
@@ -160,8 +188,17 @@ export function createNotificationWorker(options: WorkerOptions): NotificationWo
       // failure says anything about the next host's delivery lane.
       if (before !== generation) return { shown: false, reason: 'cancelled' }
       if (current === null || enabled?.() === false) return { shown: false, reason: 'show-failed' }
-      const result = await showDelivery(current, delivery, origin)
-      if (before === generation) return result
+      const { silent, onShown } = options.sound?.() ?? { silent: false }
+      const clickId = makeClickId()
+      const result = await showDelivery(current, delivery, origin, silent, clickId)
+      if (before === generation) {
+        if (result.shown && silent && onShown && usable() === current) {
+          void confirmSilent(current, delivery.tag, clickId, () => {
+            if (before === generation && usable() === current && enabled?.() !== false) onShown()
+          })
+        }
+        return result
+      }
       // A show already handed to the browser may finish after shutdown cleanup.
       if (result.shown && usable() === current) await dismiss(current, delivery.tag)
       return { shown: false, reason: 'cancelled' }

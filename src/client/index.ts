@@ -26,6 +26,7 @@ import { createEventStream } from './event-stream.ts'
 import { isFirefoxOnWindows } from './firefox-pref.ts'
 import type { NavigateOutcome } from './navigate.ts'
 import { createNavigationQueue } from './navigation-queue.ts'
+import { createNotificationSounds } from './notification-sound.ts'
 import {
   createPageNotifier,
   type PageNotificationFailure,
@@ -89,6 +90,7 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
   let refreshPresence: () => void = () => undefined
   const receiver = createReceiver(window, () => refreshPresence())
   const browserPreferences = createBrowserPreferences(window)
+  const sounds = createNotificationSounds(browserPreferences.get)
   const pipeline = createPagePipeline()
   let pageLaneTimer: ReturnType<typeof setTimeout> | null = null
   let disposed = false
@@ -163,6 +165,7 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
   const stopPreferenceReporting = browserPreferences.subscribe((next) => {
     const enabledChanged = next.browserEnabled !== previous.browserEnabled
     const gateChanged = next.focusGateEnabled !== previous.focusGateEnabled
+    if (enabledChanged || next.sound !== previous.sound) sounds.reset()
     previous = next
     if (enabledChanged || gateChanged) presence.refresh()
   })
@@ -185,6 +188,7 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
   }
 
   const pageNotifier: PageNotifier = createPageNotifier({
+    sound: sounds.notification,
     ...(runtime === 'web'
       ? {
           permission: () => {
@@ -221,6 +225,7 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
   })
 
   const closePageNotifications = (): void => {
+    sounds.reset()
     pageNotifier.closeAll()
   }
   window.addEventListener('pagehide', closePageNotifications)
@@ -241,6 +246,7 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
   const worker =
     runtime === 'web' && window.isSecureContext !== false && 'serviceWorker' in navigator
       ? createNotificationWorker({
+          sound: sounds.notification,
           container: navigator.serviceWorker,
           origin: location.origin,
           onlineTarget: window,
@@ -289,7 +295,7 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
       if (reason !== 'shutdown') return
       // The host is unloading the plugin: dismiss what this page still shows
       // and what the worker posted, so nothing stale survives the restart.
-      pageNotifier.closeAll()
+      closePageNotifications()
       void worker?.closeNotifications()
     },
     onDelivery: (delivery: Delivery) => {
@@ -334,6 +340,7 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
       presence.dispose()
       receiver.dispose()
       stopPreferenceReporting()
+      sounds.dispose()
       browserPreferences.dispose()
       stream.dispose()
       tracker.dispose()

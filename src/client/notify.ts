@@ -37,6 +37,7 @@ export interface ShowNotificationOptions {
   readonly tag: string
   readonly data: NotificationClickData
   readonly renotify: boolean
+  readonly silent: boolean
 }
 
 /** The slice of `ServiceWorkerRegistration` used here. */
@@ -81,6 +82,8 @@ export async function showDelivery(
   registration: NotificationRegistration,
   delivery: Delivery,
   origin: string,
+  silent = false,
+  clickId = makeClickId(),
 ): Promise<ShowResult> {
   const state = permission()
   if (state !== 'granted') return { shown: false, reason: failureOf(state) }
@@ -89,7 +92,7 @@ export async function showDelivery(
     const target = encodeTarget(delivery.target)
     const data: NotificationClickData = {
       deliveryId: delivery.deliveryId,
-      clickId: makeClickId(),
+      clickId,
       target,
       deepLink: notificationLink(origin, target),
     }
@@ -102,6 +105,7 @@ export async function showDelivery(
       tag: delivery.tag,
       data,
       renotify: false,
+      silent,
     })
     return { shown: true }
   } catch {
