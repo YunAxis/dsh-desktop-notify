@@ -80,10 +80,10 @@ export function createNativeActivation(
     try {
       outcome = await deps.activator.activate(verified.target, 'protocol')
     } catch {
-      // Nothing was reached, so the token must not stay spent.
-      deps.token.release(verified.claims.jti)
+      // The activator did not report whether anything was reached. Keep the
+      // token spent: retrying an uncertain launch could open the target twice.
       deps.log.warn({ reason: 'activation-failed' }, 'click.native-rejected')
-      return true
+      return false
     }
     const retryable = outcome.kind === 'failed' && !outcome.effective
     if (outcome.kind === 'ignored' || retryable) {

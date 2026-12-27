@@ -54,10 +54,7 @@ export const MCP_FAILURE_KIND = 'mcp-failure' as const
 
 /** The kind of a DSH event, active integration, or external push. */
 export type IntentKind =
-  | NotificationKind
-  | typeof CHATGPT_RELOGIN_KIND
-  | typeof MCP_FAILURE_KIND
-  | typeof EXTERNAL_KIND
+  NotificationKind | typeof CHATGPT_RELOGIN_KIND | typeof MCP_FAILURE_KIND | typeof EXTERNAL_KIND
 
 /** One row of the per-kind configuration. */
 export interface KindSetting {

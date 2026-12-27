@@ -21,7 +21,9 @@ vi.mock('../../src/host/window-raise.ts', () => ({ createWindowRaiser: vi.fn() }
 vi.mock('../../src/host/native/select.ts', () => ({ selectBackend: vi.fn() }))
 
 beforeEach(() => {
-  vi.mocked(createWindowRaiser).mockReturnValue({ raise: vi.fn(async () => ({ ok: true })) })
+  vi.mocked(createWindowRaiser).mockReturnValue({
+    raise: vi.fn(async () => ({ ok: true as const })),
+  })
   vi.mocked(selectBackend).mockReset().mockReturnValue(null)
 })
 
@@ -454,7 +456,7 @@ describe('plugin load', () => {
     const raised = Promise.withResolvers<void>()
     const raise = vi.fn(async () => {
       raised.resolve()
-      return { ok: true }
+      return { ok: true as const }
     })
     vi.mocked(createWindowRaiser).mockReturnValue({ raise })
     const app = await compose(test.ctx, parseConfig({ browser: false }))

@@ -60,7 +60,9 @@ SSE 页按本地或远程运输范围、当前浏览器配置与站点的随机�
 桌面端不注册 Service Worker。页面级通知点击由 `dsh-app://app` 页面请求 `POST /dnotify/raise` 恢复隐藏窗口并执行 `openSession`。原生点击则由宿主负责抬窗，渲染器不再重复请求。Windows 使用固定窗口助手，失败时及其他平台使用 `dsh://open`。这个入口没有会话参数。
 
 - **Linux**：按 D-Bus 通知服务所有者共享一次 `GetCapabilities`，只有支持 `actions` 时才绑定 `ActionInvoked` 默认动作。服务更换后旧映射和探测结果失效，下一条事件按需探测。原生显示遇到后端故障后，后续 60 秒优先使用可用页面，不禁止仅原生模式。
-- **Windows**：展示需要 AUMID；桌面 Toast 正文的 `dsh://open` 和独立的协议动作分别判定。只有会话或支持的内置页才尝试注册 `dsh-notify:`，并在登记端口后添加按钮。按钮参数只含固定回环入口和随机编号，静态转发脚本向 `/dnotify/activate` 提交编号。系统不一定送达未打包 Toast 的协议动作，因此不以按钮取代可用的页面通知。
+- **Windows**：Toast 展示需要 AUMID。Desktop 正文的 `dsh://open` 只能请求唤起窗口，不能定位会话。该入口不可用时省略正文动作，不影响独立按钮。激活 URL 无法表示时省略相应动作，仍可展示通知。`/status` 分别报告 `identity`、`setting`、`launch`、`click` 和最近的失败阶段。
+- **Windows Desktop 按钮**：只有会话或支持的内置页才尝试注册 `dsh-notify:`。宿主校验本机回环入口和随机票据，注册成功并登记 `activate-port` 后才添加「打开会话」或「打开页面」。静态脚本核对端口，再向 `/dnotify/activate` 提交票据。Web 的 `/dnotify/click`、纯抬窗和无动作通知都不改写端口。未打包 Toast 的协议动作不保证送达，因此不以按钮取代可用的页面通知。
+- **协议与端口**：注册和注销串行执行，固定 PowerShell 脚本在注册后和注销前逐字核对 `Owner` 和命令的原始 `REG_SZ` 值。端口写入按顺序执行，旧写入失败不取消后续更新；关闭时取消尚未开始的写入并等待在途写入。详见[平台约束](SECURITY.md#平台约束)。
 - **Desktop 导航**：内部目标激活时先尝试恢复窗口。若已唤起但渲染器尚未连接，最多等 3 秒，由 SSE 连接和页面登记事件唤醒。发送前重查运行状态、原生权限与本机范围，仅向已连接且本次连接重新上报的本地桌面页发送 `navigate`，无需页面通知权限。连续点击以最新的待处理目标为准。无合格页面不另开 Web 标签。账本 `dispatched` 只表示已发出命令，`focused` 只表示已抬窗；页面最近一次导航失败时在本页设置区提示，不记录目标内容。
 - **Web 导航**：Windows 通过 `/dnotify/click` 将系统打开的标签重定向到目标，Linux 由宿主启动深链。两者均不向其他浏览器或设备派发 `navigate`。`/dnotify/click` 在 Desktop 返回 `desktop-unsupported`。深链不携带 DSH 登录凭据。
 
@@ -106,13 +108,21 @@ Web 的服务工作线程后备使用 `/dnotify/` 专用作用域，不接管 DS
 
 - 页面级通知的点击在页面任务里执行，页面 ack `navigated` 或失败原因，入口记为 `browser-page`。
 - Service Worker 只在页面通知不可用时兜底，且只在无法交付时 ack：`focus-failed`、`no-window`、`open-failed`；成功交给页面后由页面 ack。
+- 浏览器点击回执必须携带当前宿主实际写入 SSE 响应的 `deliveryId`。`sent` 包含排队成功；排队帧在恢复写入并通过复核后才登记，因断连或复核失败而丢弃的帧不能用于回报。写入不代表页面已展示通知。
+- 宿主仅在内存中保留最近 4096 个签发的 `deliveryId`，重新登记会刷新顺序，不按时间过期，重启清空。未登记或已淘汰的编号不写账本；最近 256 个已接受的 `clickId` 用于回执去重。
 - `/click` 与 `/activate` 的投递结果由路由写入账本（入口分别记为 `http` 与 `protocol`），同时增加点击计数；页面 ack 只覆盖浏览器入口。
-- 窗口恢复不等于前台：Firefox 的 `alerts.useSystemBackend.windows.notificationserver.enabled=false` 时点击能回到页面，但 Windows 不授予浏览器前台权，窗口可能仍被其他应用盖住；改为 `true` 会让点击不再回到页面。插件固定要求 `false`，接受该边界，不伪造前台权。
+- 窗口恢复不等于前台。Windows Firefox 的兼容设置用于让点击回到页面，但不保证窗口置顶，也不作为当前页面已验证点击能力的依据。
 
 ## 点击与鉴权
 
-- `/dnotify/click` 与 `/dnotify/activate` 是 OS 入口，使用 HMAC 能力令牌：`ddn1.<payload>.<signature>`，绑定目标、受众、过期时间与随机 `jti`。令牌一次性：激活前占用 `jti`，第二次请求返回 409 `token-reused`；只有在没有产生任何用户可见效果的失败上才归还预留（例如页面断开且不会继续导航、系统启动器明确失败）；已经抬起桌面窗口或仍会 302 导航的失败不归还。Linux D-Bus 的异步激活在结果确认可重试前保留通知 id 映射。预留写入与令牌密钥同目录的 `consumed.jsonl`（0600，追加并 fsync）；压缩日志同样先 fsync 临时文件、原子替换并 fsync 父目录，替换失败不删除旧日志并进入 fail-closed。重启时先移除不完整尾记录，再接收新追加；完整坏行拒绝写入。重启后重放仍被拒；加载时清理过期记录，达到 4096 条有效预留或日志不可读写时按 fail-closed 返回 503，不淘汰仍有效的记录。
-- `/dnotify/firefox-pref` 是 owner-only 数据路由：客户端只发送 `status`/`set`/`revert`（可带 `restart` 与同源 `reopenUrl`），宿主只扫描默认的 Firefox profile 并在 `user.js` 里维护一个带标记的 `user_pref` 块；不接受客户端路径，不修改其它行。`set` 写入 `false`，`revert` 写回 `true`。该行只在 Windows Firefox 显示。只有判为直连本机时才查找、写入或重启宿主的 Firefox；远程只得到手动说明。profile 目录先解析真实路径，再与解析后的 Firefox 根比较；指向根外的 junction 或符号链接不成为写入目标；若 profile 级默认（`[Profile*] Default=1`）或安装级默认（`profiles.ini` 的 `[Install<HASH>] Default=...` 或 `installs.ini` 的 `[<HASH>] Default=...`）指向根外，管理器返回 `default-profile-outside-root` 并拒绝写入，避免静默改写排序后的其它 profile。Windows 上先枚举并校验全部 Firefox（`firefox.exe`）进程：所有进程必须能验证为同一条现存的绝对 `firefox.exe` 路径，无法验证或存在不同路径时拒绝自动关闭；对已验证进程的可见 Firefox 窗口复核 PID/TID 后投递 `WM_CLOSE`，在统一期限内等待所有 Firefox 进程退出并复查（正常启动不带 `-profile`/`-P`，旧进程不退出会沿用旧配置）。窗口不响应或进程未退出时报告失败，不强杀。重启使用同一份 exe、`-new-instance` 与本次写入的 profile，最多用 `-new-tab` 打开一个已配置同源的 DSH 根路径，不携带查询串或片段，不修改 Firefox 会话恢复设置。写入 `user.js` 时删除块外所有同名 `user_pref` 行，使标记块成为最后一条赋值。其它平台不扫描 profile。`user.js` 不存在时创建，profile 目录不存在时不猜路径；超过读取上限、符号链接或不可读时拒绝写入，符号链接的目标仍会被读取用于显示当前值。
+- `/dnotify/click` 与 `/dnotify/activate` 使用 HMAC 能力令牌 `ddn1.<payload>.<signature>`，绑定目标、受众、过期时间与随机 `jti`。Desktop 按钮的 `ddnw1.` 票据先由本实例查回对应的签名令牌。两条路由先验证签名与时效，验证失败才扣来源地址的共享预算；有效令牌按 `jti` 单独限流，通过后才原子预留。被限流的请求不写 `consumed.jsonl`，也不触发激活。
+- 只有能确认没有产生用户可见效果时才归还预留，例如启动器在创建子进程前明确失败且没有导航。已抬窗、已发出导航或 302 跳转，以及启动器超时、非零退出、子进程启动后报错（`launch-error`）或激活抛出异常时均不归还。重放返回 409 `token-reused`，不代表用户已经到达目标。Linux D-Bus 在等待异步结果时保留通知编号映射，只有确认可重试时才允许再次激活。
+- 预留写入与令牌密钥同目录的 `consumed.jsonl`（0600，追加并 fsync）；压缩日志同样先 fsync 临时文件、原子替换并 fsync 父目录，替换失败不删除旧日志并进入 fail-closed。重启时先移除不完整尾记录，再接收新追加；完整坏行拒绝写入。重启后重放仍被拒；加载时清理过期记录，达到 4096 条有效预留或日志不可读写时按 fail-closed 返回 503，不淘汰仍有效的记录。
+- `/dnotify/firefox-pref` 仅接受 owner 的 `status`/`set`/`revert`（可带 `restart` 与同源 `reopenUrl`），不接受客户端路径。「Windows Firefox 兼容性」仅在 Windows Firefox 显示。只有直连本机且宿主为 Windows 时才查找、修改或重启 Firefox。无法自动管理时显示原因及手动设置说明。宿主选定的配置未必是当前浏览器正在使用的配置。
+  - `profiles.ini` 是主索引。仅当它同时缺少 `[General] Version` 和安装节时，才尝试从 `installs.ini` 恢复旧版改写后丢失的安装记录。备份缺失不阻断传统默认选择，需要恢复却无法读取备份时不猜选。
+  - 每个安装级默认都必须对应主索引中可解析的目录。空 `Default=` 表示未选定，不能改写其他配置。没有安装级默认声明时才按 `ProfileN Default=1` 和 `prefs.js` 修改时间选择。生效的默认路径缺失、无法解析、不是目录或未列入主索引时返回 `default-profile-unavailable`；路径或解析 junction、符号链接后的真实目录越出 Firefox 根目录时返回 `default-profile-outside-root`。
+  - 「设置并重启」（`set`）写入 `false`，「撤回并重启」（`revert`）写回 `true`。确认后仅在选中配置的 `user.js` 中维护带标记的 `user_pref` 块，移除块外同名赋值，使该块最后生效。文件缺失时创建；超过读取上限、符号链接或不可读时拒绝写入，符号链接目标仍可读取以显示当前值。
+  - Windows 上先枚举并校验全部 Firefox（`firefox.exe`）进程：所有进程必须能验证为同一条现存的绝对 `firefox.exe` 路径，无法验证或存在不同路径时拒绝自动关闭；对已验证进程的可见 Firefox 窗口复核 PID/TID 后投递 `WM_CLOSE`，在统一期限内等待所有 Firefox 进程退出并复查（正常启动不带 `-profile`/`-P`，旧进程不退出会沿用旧配置）。窗口不响应或进程未退出时报告失败，不强杀。重启使用同一份 exe、`-new-instance` 与本次写入的 profile，最多用 `-new-tab` 打开一个已配置同源的 DSH 根路径，不携带查询串或片段，不修改 Firefox 会话恢复设置。已写入但重启失败时，设置区提示手动重启。
 - 宿主只在开启「主动联动」、启用启动简报且仍需市场数据时，在认证 SSE 的 `hello` 首帧带上 `startupMarket: true`。页面仅在收到这个标志后读取同源市场；缺少标志时不查询，重叠请求在同页合并。两次尝试共享 7 秒预算，失败则上报 `null`。`/dnotify/startup-report` 只接收可升级数；宿主处理上报和生成简报时再次检查开关，关闭时不使用计数。清单结算后最多等第一个页面 5 秒（供浏览器通知或市场读取），页面连接后最多等市场 8 秒。主动联动关闭时不等待市场；如果启用了浏览器通道，仍可等待页面接收基础简报。仅建立 SSE 不代表具备通知权限，基础简报可在最初的 5 秒窗口内等待合格接收端上报。等待依赖连接、上报事件和可取消的截止计时，不轮询。已经发出的简报不会因重连或重新开启开关而补发。
 - 页面登记（presence）上报 `permission`、`browserReady`、`clickReady`、`browserEnabled`、`focusGateEnabled` 和可选的 `receiverId`。省略 `browserEnabled` 视为开启；省略 `focusGateEnabled` 继承宿主的实时默认值，显式真或假均覆盖默认。`/status` 只报告访问类别、权限、就绪与开关状态等诊断信息，`nativeFallbackBlocked` 表示远程观测或部署入口限制了原生后备；不含稳定接收端 ID 或网络地址。
 - `lastSeenMs` 表示在线时间，影响投递资格；`attentionMs` 表示最近用户活动，影响静默。单纯连接、心跳、权限变化、兼容性变化和重新分组不算用户活动。首次用户活动前 `attentionMs` 为 `null`。键入、单击、滚轮与滚动只设置输入标记；页面收到 SSE keepalive 注释时最多每 `presenceBeatMs` 回应一次，有输入时上报用户活动，否则用 `beat` 刷新在线时间。
@@ -188,14 +198,14 @@ Web 的服务工作线程后备使用 `/dnotify/` 专用作用域，不接管 DS
 | 页面 SSE 断开 | 后续事件可选其他合格浏览器；只有未观察到远程访问才可能走宿主原生 | 连接 close 事件从注册表移除；曾经持过流的页面在下一次 presence 上报时收到 `stream: 'reconnect'` 并重建连接，不引入定时器 |
 | 浏览器通知权限被拒或局域网 HTTP | 当前浏览器不可投递 | 分别诊断拒绝和 `insecure`；不影响其他浏览器，远程不改走宿主原生 |
 | 页面超过 2 分钟没有用户事件 | 聚焦静默不再生效 | 过期用户事件不作为“用户在看”的证据；键入/点击/滚轮/滚动只写标志位，随下一次心跳上报，心跳本身不延长这个窗口 |
-| 浏览器窗口最小化/被遮挡 | 点击恢复窗口，可能仍不置顶 | Firefox 需保持 `notificationserver` pref=false 才能收到点击；Windows 不授予浏览器前台权时只恢复不置顶，不伪造前台权 |
+| 浏览器窗口最小化/被遮挡 | 点击可尝试恢复窗口，不保证置顶 | 在已验证的 Windows Firefox 组合中，`notificationserver` 设为 `false` 有助于将点击交回页面，但不能取得前台权 |
 | 原生后端不可用 | 仅原生模式下无系统通知 | 探测失败 60 秒内不重复探测。Linux 优先路径在尝试展示前可选合格页面；Windows 确定不可用（设置禁用、身份失败、helper 缺失）即丢弃，仅不确定的探测结果允许尝试一次 `show` |
-| 按钮协议或端口登记失败 | Toast 仍显示，无独立按钮 | 仅按需注册，失败后冷却 30 秒；不覆盖不匹配的注册项。`/status` 报告 `click` 和最近失败阶段 |
+| 按钮协议或端口登记失败 | Toast 仍可显示，无独立按钮 | 协议注册失败后冷却 30 秒，不覆盖冲突项。端口写入失败不记为成功，后续相同端口仍可重试。`/status` 报告 `click` 和最近失败阶段 |
 | 桌面抬窗协议未注册 | 正文无法唤起窗口 | Windows 省略不可用的 `dsh://open`，独立按钮仍可通过窗口助手和本地页面处理，不打开浏览器标签 |
 | 令牌密钥不可写 | 重启后旧通知点击失效 | 临时密钥启动并标 degraded；不阻断新通知 |
 | SSE 队列满 | 拒绝新帧 | 有界队列保持已接收帧的顺序；`sendDelivery()` 返回 `backpressure`（页面仍在但暂不可写），notifier 记 `page-busy`、API 归为 `dropped`；`too-large` 与页面断开分别记录，不再统一误报为页面不存在 |
 | 多实例 DSH | 点在旧实例的通知 | 令牌绑定 audience；不匹配返回 403 `token-invalid` |
-| 重复点击同一通知 | 第二次点击返回 409 `token-reused` | 首次点击已经执行；未产生效果的尝试会归还令牌 |
+| 重复使用已消费的 OS 令牌 | 返回 409 `token-reused`，不再次激活 | 仅确认未产生效果时才归还预留；结果不明时从 DSH 内手动打开目标 |
 | DSH 鉴权/路由变更 | 入口 401/404 | 启动自检与兼容矩阵；已知 DSH 版本不支持或路由表不完整时拒绝继续加载，密钥/worker/native 等可选能力降级并保留在 `/status` |
 | `settings-plugins` 内置页没有客户端入口 | 点击目标不可用 | 返回 `no-page-api`；`page:plugins` 走 `pluginNavigation.openList()`，不猜测 DOM，不静默跳到别的页面 |
 

@@ -28,26 +28,45 @@ $owner = '${REGISTRY_OWNER}'
 $description = 'URL:${CLICK_SCHEME} Protocol'
 $path = 'AppUserModelId\' + '${APP_ID}'
 $display = '${APP_DISPLAY_NAME}'
-$reader = [IO.StreamReader]::new([Console]::OpenStandardInput(), [Text.Encoding]::UTF8)
-$plan = $reader.ReadToEnd() | ConvertFrom-Json
-$reader.Dispose()
+$encoding = [Text.UTF8Encoding]::new($false, $true)
+$reader = [IO.StreamReader]::new([Console]::OpenStandardInput(), $encoding, $false)
+try { $plan = $reader.ReadToEnd() | ConvertFrom-Json } finally { $reader.Dispose() }
 
 function Test-Value($key, $name, $expected) {
-  return ($null -ne $key -and $key.GetValueKind($name) -eq 'String' -and
-    [string]::Equals($key.GetValue($name), $expected, [StringComparison]::Ordinal))
+  if ($null -eq $key) { return $false }
+  $actual = $key.GetValue($name, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+  if ($actual -isnot [string]) { return $false }
+  if ($key.GetValueKind($name) -ne [Microsoft.Win32.RegistryValueKind]::String) { return $false }
+  return [string]::Equals($actual, $expected, [System.StringComparison]::Ordinal)
+}
+function Open-ProtocolKey($root) {
+  $key = $root.OpenSubKey($scheme)
+  if ($null -eq $key) {
+    # An unreadable key must not be mistaken for an absent key.
+    foreach ($name in $root.GetSubKeyNames()) {
+      if ([string]::Equals($name, $scheme, [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'unreadable'
+      }
+    }
+  }
+  return $key
 }
 function Test-Protocol($key) {
   if ($null -eq $key -or $key.ValueCount -ne 3 -or $key.SubKeyCount -ne 1) { return $false }
   if (-not (Test-Value $key 'Owner' $owner)) { return $false }
   if (-not (Test-Value $key '' $description)) { return $false }
   if (-not (Test-Value $key 'URL Protocol' '')) { return $false }
-  foreach ($part in 'shell','open') {
-    $key = $key.OpenSubKey($part)
-    if ($null -eq $key -or $key.ValueCount -ne 0 -or $key.SubKeyCount -ne 1) { return $false }
+  $shell = $key.OpenSubKey('shell')
+  try {
+    if ($null -eq $shell -or $shell.ValueCount -ne 0 -or $shell.SubKeyCount -ne 1) { return $false }
+    $open = $shell.OpenSubKey('open')
+    if ($null -eq $open -or $open.ValueCount -ne 0 -or $open.SubKeyCount -ne 1) { return $false }
+    $command = $open.OpenSubKey('command')
+    return ($null -ne $command -and $command.SubKeyCount -eq 0 -and $command.ValueCount -eq 1 -and
+      (Test-Value $command '' $plan.command))
+  } finally {
+    foreach ($part in $command, $open, $shell) { if ($null -ne $part) { $part.Dispose() } }
   }
-  $command = $key.OpenSubKey('command')
-  return ($null -ne $command -and $command.SubKeyCount -eq 0 -and $command.ValueCount -eq 1 -and
-    (Test-Value $command '' $plan.command))
 }
 function Ensure-Identity {
   $key = $merged.OpenSubKey($path)
@@ -58,21 +77,23 @@ function Ensure-Identity {
   if (-not (Test-Value $key 'DisplayName' $display)) { throw 'identity' }
 }
 function Update-Protocol {
-  $key = $classes.OpenSubKey($scheme)
+  if ([string]::IsNullOrEmpty($plan.command)) { throw 'command' }
+  $key = Open-ProtocolKey $classes
   if ($plan.operation -eq 'unregister') {
     if (-not (Test-Protocol $key)) { throw 'conflict' }
+    $key.Dispose()
     # Never recursively delete an unexamined subtree.
     foreach ($suffix in '\shell\open\command','\shell\open','\shell','') {
       $classes.DeleteSubKey($scheme + $suffix)
     }
-    if ($null -ne $classes.OpenSubKey($scheme)) { throw 'remove' }
+    if ($null -ne (Open-ProtocolKey $classes)) { throw 'remove' }
     return
   }
   if ($plan.operation -ne 'register') { throw 'operation' }
   $choice = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\Microsoft\Windows\Shell\Associations\UrlAssociations\' + $scheme + '\UserChoice')
   if ($null -ne $choice -and $choice.GetValue('ProgId') -ne $scheme) { throw 'choice' }
   if ($null -eq $key) {
-    if ($null -ne $merged.OpenSubKey($scheme)) { throw 'conflict' }
+    if ($null -ne (Open-ProtocolKey $merged)) { throw 'conflict' }
     $key = $classes.CreateSubKey($scheme)
     if ($key.ValueCount -ne 0 -or $key.SubKeyCount -ne 0) { throw 'conflict' }
     $key.SetValue('Owner', $owner)
@@ -81,7 +102,7 @@ function Update-Protocol {
     # Publish only after the command exists.
     $key.SetValue('URL Protocol', '')
   }
-  if (-not (Test-Protocol $key) -or -not (Test-Protocol ($merged.OpenSubKey($scheme)))) { throw 'conflict' }
+  if (-not (Test-Protocol $key) -or -not (Test-Protocol (Open-ProtocolKey $merged))) { throw 'conflict' }
 }
 $mutex = [Threading.Mutex]::new($false, 'Local\yunaxis.dsh-desktop-notify.registration')
 $held = $false
@@ -97,8 +118,10 @@ try {
 `
 
 /** Keep even a non-ASCII installation path out of the script and command line. */
-export function registrationRequest(operation: RegistrationOperation): ProcessRequest | null {
-  const script = fileURLToPath(CLICK_SCRIPT_URL)
+export function registrationRequest(
+  operation: RegistrationOperation,
+  script = fileURLToPath(CLICK_SCRIPT_URL),
+): ProcessRequest | null {
   const command = operation === 'identity' ? null : protocolCommand(script)
   if (operation !== 'identity' && (command === null || !existsSync(script))) return null
   return {

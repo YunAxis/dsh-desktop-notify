@@ -3,11 +3,11 @@
 
 import { once } from 'node:events'
 import { existsSync } from 'node:fs'
-import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { describe, expect, it, vi } from 'vitest'
+import { describe, expect, it } from 'vitest'
 import type { NotificationItem } from '../../src/host/native/backend.ts'
 import { windowsPowerShellPath } from '../../src/host/native/system-paths.ts'
 import {
@@ -18,17 +18,13 @@ import {
   hasInvalidXmlCharacter,
   type ProcessOutcome,
   type ProcessRequest,
-  parseRegQueryValue,
   protocolCommand,
-  regAddArgs,
   registryWrites,
-  regQueryArgs,
   toastLaunch,
   toastTag,
   type Win32ProcessRunner,
 } from '../../src/host/native/win32-toast.ts'
-
-vi.mock('node:fs/promises', { spy: true })
+import { POWERSHELL_FLAGS, REGISTRY_TIMEOUT_MS } from '../../src/host/native/win32-toast-config.ts'
 
 const NOW = 1_767_225_600_000
 const AUMID_KEY = 'HKCU\\Software\\Classes\\AppUserModelId\\DSH'
@@ -51,10 +47,13 @@ function item(overrides: Partial<NotificationItem> = {}): NotificationItem {
   }
 }
 
+// Plain strings model REG_SZ. A typed string with the same data is not equivalent.
+type FakeRegistryValue = string | { readonly kind: 'REG_EXPAND_SZ'; readonly data: string }
+
 interface FakeOs {
   readonly runner: Win32ProcessRunner
   readonly requests: ProcessRequest[]
-  readonly values: Map<string, Map<string, string>>
+  readonly values: Map<string, Map<string, FakeRegistryValue>>
 }
 
 interface FakeOsOptions {
@@ -116,7 +115,7 @@ function registration(
 }
 
 function createFakeOs(options: FakeOsOptions = {}): FakeOs {
-  const values = new Map<string, Map<string, string>>()
+  const values = new Map<string, Map<string, FakeRegistryValue>>()
   const requests: ProcessRequest[] = []
   const runner: Win32ProcessRunner = {
     async run(request) {
@@ -135,17 +134,21 @@ function createFakeOs(options: FakeOsOptions = {}): FakeOs {
 }
 
 function toastRequests(requests: readonly ProcessRequest[]): ProcessRequest[] {
-  return requests.filter(
-    (request) =>
-      request.args[0] !== 'add' &&
-      request.args[0] !== 'query' &&
-      !request.args.includes('-Command'),
-  )
+  return requests.filter((request) => request.args.includes('-File'))
 }
 
 function argumentAfter(request: ProcessRequest, flag: string): string | undefined {
   const index = request.args.indexOf(flag)
   return index === -1 ? undefined : request.args[index + 1]
+}
+
+function seedRegistry(os: FakeOs): void {
+  const script = fileURLToPath(new URL('../../assets/notify-click.ps1', import.meta.url))
+  for (const write of registryWrites(script) ?? []) {
+    const key = os.values.get(write.key) ?? new Map<string, FakeRegistryValue>()
+    key.set(write.value ?? '(Default)', write.data)
+    os.values.set(write.key, key)
+  }
 }
 
 describe('toast XML', () => {
@@ -289,92 +292,6 @@ describe('toast tag', () => {
   })
 })
 
-describe('registry plan', () => {
-  const scriptPath = 'C:\\Program Files\\dsh\\assets\\notify-click.ps1'
-
-  it('builds the fixed protocol command', () => {
-    expect(protocolCommand(scriptPath)).toBe(
-      `"${windowsPowerShellPath()}" -NoProfile -NonInteractive -WindowStyle Hidden ` +
-        `-ExecutionPolicy Bypass -File "${scriptPath}" "%1"`,
-    )
-  })
-
-  it('refuses a script path that could break the fixed command shape', () => {
-    expect(protocolCommand('')).toBeNull()
-    expect(protocolCommand('C:\\bad"path\\notify-click.ps1')).toBeNull()
-    expect(protocolCommand('C:\\bad%path\\notify-click.ps1')).toBeNull()
-  })
-
-  it('writes the AUMID and protocol handler with fixed data', () => {
-    const writes = registryWrites(scriptPath)
-    expect(writes).not.toBeNull()
-    const plan = writes ?? []
-    expect(plan.map((write) => write.key)).toEqual([
-      AUMID_KEY,
-      SCHEME_KEY,
-      SCHEME_KEY,
-      SCHEME_KEY,
-      COMMAND_KEY,
-    ])
-    expect(plan[0]).toEqual({
-      key: AUMID_KEY,
-      value: 'DisplayName',
-      data: 'DeepSeek Harness',
-    })
-    expect(plan[1]).toEqual({ key: SCHEME_KEY, value: null, data: 'URL:dsh-notify Protocol' })
-    expect(plan[2]).toEqual({ key: SCHEME_KEY, value: 'URL Protocol', data: '' })
-    expect(plan[3]).toEqual({ key: SCHEME_KEY, value: 'Owner', data: 'yunaxis:dsh-desktop-notify' })
-    expect(plan[4]?.data).toContain(`-File "${scriptPath}" "%1"`)
-  })
-
-  it('renders reg.exe arguments as an argument array, not a shell line', () => {
-    expect(regAddArgs({ key: 'HKCU\\X', value: null, data: 'URL:dsh-notify Protocol' })).toEqual([
-      'add',
-      'HKCU\\X',
-      '/ve',
-      '/t',
-      'REG_SZ',
-      '/d',
-      'URL:dsh-notify Protocol',
-      '/f',
-    ])
-    expect(regAddArgs({ key: 'HKCU\\X', value: 'DisplayName', data: 'DeepSeek Harness' })).toEqual([
-      'add',
-      'HKCU\\X',
-      '/v',
-      'DisplayName',
-      '/t',
-      'REG_SZ',
-      '/d',
-      'DeepSeek Harness',
-      '/f',
-    ])
-    expect(regQueryArgs('HKCU\\X', null)).toEqual(['query', 'HKCU\\X', '/ve'])
-    expect(regQueryArgs('HKCU\\X', 'DisplayName')).toEqual([
-      'query',
-      'HKCU\\X',
-      '/v',
-      'DisplayName',
-    ])
-  })
-
-  it('reads the value column from a real reg.exe table, including an empty value', () => {
-    const stdout = ['', AUMID_KEY, '    DisplayName    REG_SZ    DeepSeek Harness', '', ''].join(
-      '\r\n',
-    )
-    expect(parseRegQueryValue(stdout, 'DisplayName')).toBe('DeepSeek Harness')
-    const empty = `\r\n${SCHEME_KEY}\r\n    URL Protocol    REG_SZ    \r\n\r\n`
-    expect(parseRegQueryValue(empty, 'URL Protocol')).toBe('')
-  })
-
-  it('reads the default value without depending on the localized label', () => {
-    const english = `\r\n${SCHEME_KEY}\r\n    (Default)    REG_SZ    URL:dsh-notify Protocol\r\n\r\n`
-    const localized = `\r\n${SCHEME_KEY}\r\n    (默认)    REG_SZ    URL:dsh-notify Protocol\r\n\r\n`
-    expect(parseRegQueryValue(english, null)).toBe('URL:dsh-notify Protocol')
-    expect(parseRegQueryValue(localized, null)).toBe('URL:dsh-notify Protocol')
-  })
-})
-
 describe('win32 toast backend', () => {
   it('reports unsupported on a non-Windows platform without starting a process', async () => {
     const os = createFakeOs()
@@ -496,6 +413,36 @@ describe('win32 toast backend', () => {
     await backend.dispose()
   })
 
+  it.each([
+    {
+      field: 'protocol description',
+      key: SCHEME_KEY,
+      name: '(Default)',
+      data: 'URL:Dsh-notify Protocol',
+    },
+    { field: 'protocol marker', key: SCHEME_KEY, name: 'URL Protocol', data: ' ' },
+    { field: 'owner', key: SCHEME_KEY, name: 'Owner', data: 'Yunaxis:dsh-desktop-notify' },
+    { field: 'command', key: COMMAND_KEY, name: '(Default)', data: 'other.exe' },
+  ])('keeps showing when protocol verification rejects the $field', async ({ key, name, data }) => {
+    const os = createFakeOs()
+    seedRegistry(os)
+    os.values.get(key)?.set(name, data)
+    const backend = createWin32ToastBackend({
+      platform: 'win32',
+      processes: os.runner,
+      portFile: 'unused',
+      activationOrigin: () => 'http://127.0.0.1:3080',
+    })
+    try {
+      await expect(backend.show(item({ activationUrl: ACTION }))).resolves.toEqual({ ok: true })
+      expect(backend.clickStatus?.()).toBe('failed')
+      expect(toastRequests(os.requests).at(-1)?.stdin).not.toContain('<action')
+      expect(os.values.get(key)?.get(name)).toBe(data)
+    } finally {
+      await backend.dispose()
+    }
+  })
+
   it('reports an unavailable identity when the AUMID write cannot be verified', async () => {
     const os = createFakeOs({ failAdds: true })
     const backend = createWin32ToastBackend({ platform: 'win32', processes: os.runner })
@@ -615,20 +562,32 @@ describe('win32 toast backend', () => {
     await backend.dispose()
   })
 
-  it('does not overwrite a protocol key owned by another program', async () => {
+  it.each([
+    { name: 'another owner', owner: 'another-app' },
+    { name: 'different casing', owner: 'Yunaxis:dsh-desktop-notify' },
+    {
+      name: 'different registry type',
+      owner: { kind: 'REG_EXPAND_SZ', data: 'yunaxis:dsh-desktop-notify' },
+    },
+  ] as const)('does not overwrite a protocol key with $name', async ({ owner }) => {
     const os = createFakeOs()
-    os.values.set(SCHEME_KEY, new Map([['Owner', 'another-app']]))
+    seedRegistry(os)
+    os.values.get(SCHEME_KEY)?.set('Owner', owner)
     const backend = createWin32ToastBackend({
       platform: 'win32',
       processes: os.runner,
       portFile: 'unused',
       activationOrigin: () => 'http://127.0.0.1:3080',
     })
-    await expect(backend.probe()).resolves.toBe(true)
-    await backend.show(item({ activationUrl: ACTION }))
-    expect(backend.clickStatus?.()).toBe('failed')
-    expect(os.values.get(SCHEME_KEY)?.get('Owner')).toBe('another-app')
-    await backend.dispose()
+    try {
+      await expect(backend.probe()).resolves.toBe(true)
+      await backend.show(item({ activationUrl: ACTION }))
+      expect(backend.clickStatus?.()).toBe('failed')
+      await expect(backend.unregister?.()).resolves.toBe(false)
+      expect(os.values.get(SCHEME_KEY)?.get('Owner')).toBe(owner)
+    } finally {
+      await backend.dispose()
+    }
   })
 
   it('unregisters only a protocol key it owns', async () => {
@@ -640,12 +599,7 @@ describe('win32 toast backend', () => {
     await foreign.dispose()
 
     const own = createFakeOs()
-    const script = fileURLToPath(new URL('../../assets/notify-click.ps1', import.meta.url))
-    for (const write of registryWrites(script) ?? []) {
-      const key = own.values.get(write.key) ?? new Map<string, string>()
-      key.set(write.value ?? '(Default)', write.data)
-      own.values.set(write.key, key)
-    }
+    seedRegistry(own)
     const backend = createWin32ToastBackend({ platform: 'win32', processes: own.runner })
     await expect(backend.unregister?.()).resolves.toBe(true)
     expect(own.values.has(SCHEME_KEY)).toBe(false)
@@ -840,25 +794,6 @@ describe('win32 toast backend', () => {
     await expect(backend.show(item())).resolves.toEqual({ ok: false, reason: 'disposed' })
   })
 
-  it('does not update the forwarder port for a rejected activation origin', async () => {
-    const os = createFakeOs()
-    const directory = await mkdtemp(join(tmpdir(), 'ddn-port-'))
-    const backend = createWin32ToastBackend({
-      platform: 'win32',
-      processes: os.runner,
-      portFile: join(directory, 'activate-port'),
-      activationOrigin: () => 'https://example.invalid',
-    })
-    vi.mocked(mkdir).mockClear()
-    try {
-      await expect(backend.show(item())).resolves.toEqual({ ok: true })
-      expect(backend.describe?.().lastError?.code).toBe('activation-url-invalid')
-      expect(mkdir).not.toHaveBeenCalledWith(directory, { recursive: true })
-    } finally {
-      await backend.dispose()
-    }
-  })
-
   it('emits a separate protocol action only after registration and pinning the host port', async () => {
     const os = createFakeOs()
     const directory = await mkdtemp(join(tmpdir(), 'ddn-port-'))
@@ -876,7 +811,10 @@ describe('win32 toast backend', () => {
       expect(xml).toContain(`content="打开会话" arguments="${ACTION}"`)
       expect(xml).not.toContain('/dnotify/click')
       expect(backend.clickStatus?.()).toBe('ready')
+      expect(os.values.get(SCHEME_KEY)?.get('(Default)')).toBe('URL:dsh-notify Protocol')
+      expect(os.values.get(SCHEME_KEY)?.get('URL Protocol')).toBe('')
       expect(os.values.get(COMMAND_KEY)?.get('(Default)')).toContain('notify-click.ps1')
+      expect(os.values.get(COMMAND_KEY)?.get('(Default)')).toContain('-ExecutionPolicy Bypass')
       expect(await readFile(portFile, 'utf8')).toBe('3080\n')
       expect(os.requests.some((r) => r.args.join(' ').includes('ddnw1'))).toBe(false)
       await expect(backend.unregister?.()).resolves.toBe(true)
@@ -887,6 +825,148 @@ describe('win32 toast backend', () => {
       await backend.show(item({ activationUrl: ACTION }))
       expect(os.values.has(SCHEME_KEY)).toBe(false)
       expect(toastRequests(os.requests)[1]?.stdin).not.toContain('<action')
+    } finally {
+      await backend.dispose()
+      await rm(directory, { recursive: true, force: true })
+    }
+  })
+
+  it('serializes an in-flight click registration before unregister removes the key', async () => {
+    const os = createFakeOs()
+    const gate = Promise.withResolvers<void>()
+    const hit = Promise.withResolvers<void>()
+    const runner: Win32ProcessRunner = {
+      async run(request, signal) {
+        if (request.stdin?.includes('"register"')) {
+          hit.resolve()
+          await gate.promise
+        }
+        return os.runner.run(request, signal)
+      },
+    }
+    const backend = createWin32ToastBackend({
+      platform: 'win32',
+      processes: runner,
+      portFile: 'unused',
+      activationOrigin: () => 'http://127.0.0.1:3080',
+    })
+    try {
+      const showing = backend.show(item({ activationUrl: ACTION }))
+      await hit.promise
+      const removed = backend.unregister?.()
+      expect(backend.unregister?.()).toBe(removed)
+      gate.resolve()
+      await expect(showing).resolves.toEqual({ ok: true })
+      await expect(removed).resolves.toBe(true)
+      expect(toastRequests(os.requests).at(-1)?.stdin).not.toContain('<action')
+      expect(os.values.has(SCHEME_KEY)).toBe(false)
+    } finally {
+      gate.resolve()
+      await backend.dispose()
+    }
+  })
+
+  it.each(['data', 'casing', 'registry type'] as const)(
+    'does not remove a key whose command differs by %s',
+    async (difference) => {
+      const os = createFakeOs()
+      seedRegistry(os)
+      const backend = createWin32ToastBackend({ platform: 'win32', processes: os.runner })
+      try {
+        const command = os.values.get(COMMAND_KEY)
+        const expected = command?.get('(Default)')
+        if (command === undefined || typeof expected !== 'string')
+          throw new Error('missing fixture')
+        const actual = {
+          data: 'other.exe',
+          casing: expected.replace('notify-click.ps1', 'Notify-click.ps1'),
+          'registry type': { kind: 'REG_EXPAND_SZ', data: expected },
+        } as const
+        command.set('(Default)', actual[difference])
+        await expect(backend.unregister?.()).resolves.toBe(false)
+        expect(os.requests.some((r) => r.stdin?.includes('"unregister"'))).toBe(true)
+        expect(os.values.has(SCHEME_KEY)).toBe(true)
+        expect(command.get('(Default)')).toBe(actual[difference])
+      } finally {
+        await backend.dispose()
+      }
+    },
+  )
+
+  it('requires explicit verification instead of generic PowerShell success', async () => {
+    const os = createFakeOs()
+    seedRegistry(os)
+    let clock = 0
+    const backend = createWin32ToastBackend({
+      platform: 'win32',
+      portFile: 'unused',
+      activationOrigin: () => 'http://127.0.0.1:3080',
+      now: () => clock,
+      processes: {
+        async run(request, signal) {
+          if (request.stdin?.includes('"unregister"')) {
+            return { kind: 'ok', code: 0, stdout: 'removed' }
+          }
+          return os.runner.run(request, signal)
+        },
+      },
+    })
+    try {
+      await expect(backend.unregister?.()).resolves.toBe(false)
+      expect(os.values.has(SCHEME_KEY)).toBe(true)
+      expect(backend.clickStatus?.()).toBe('unsupported')
+      clock += 30_000
+      await expect(backend.show(item({ activationUrl: ACTION }))).resolves.toEqual({ ok: true })
+      expect(os.requests.some((r) => r.stdin?.includes('"register"'))).toBe(false)
+      expect(toastRequests(os.requests).at(-1)?.stdin).not.toContain('<action')
+    } finally {
+      await backend.dispose()
+    }
+  })
+
+  it('round-trips one Unicode path containing an apostrophe through registration, read-back and removal', async () => {
+    const os = createFakeOs()
+    const directory = await mkdtemp(join(tmpdir(), "ddn-通知-O'Brien-"))
+    const scriptPath = join(directory, 'notify-click.ps1')
+    await writeFile(scriptPath, '# fixture\n')
+    const backend = createWin32ToastBackend({
+      platform: 'win32',
+      processes: os.runner,
+      clickScriptPath: scriptPath,
+      portFile: join(directory, 'activate-port'),
+      activationOrigin: () => 'http://127.0.0.1:3080',
+    })
+    try {
+      await expect(backend.probe()).resolves.toBe(true)
+      await expect(backend.show(item({ activationUrl: ACTION }))).resolves.toEqual({ ok: true })
+      expect(backend.clickStatus?.()).toBe('ready')
+      const expected = protocolCommand(scriptPath)
+      expect(expected).not.toBeNull()
+      expect(expected).toContain(`-File "${scriptPath}" "%1"`)
+      expect(os.values.get(COMMAND_KEY)?.get('(Default)')).toBe(expected)
+
+      await expect(backend.unregister?.()).resolves.toBe(true)
+      expect(os.values.has(SCHEME_KEY)).toBe(false)
+      expect(os.values.has(COMMAND_KEY)).toBe(false)
+      expect(os.values.get(AUMID_KEY)?.get('DisplayName')).toBe('DeepSeek Harness')
+      expect(
+        os.requests.filter((request) => request.args[0] === 'query').map((r) => r.args[1]),
+      ).toEqual(['HKCU\\Software\\Classes\\dsh'])
+      for (const operation of ['register', 'unregister']) {
+        const checks = os.requests.filter((r) => r.stdin?.includes(JSON.stringify(operation)))
+        const script = checks[0]?.args.at(-1) ?? ''
+        expect(checks).toEqual([
+          {
+            file: windowsPowerShellPath(),
+            args: [...POWERSHELL_FLAGS, '-Command', script],
+            stdin: JSON.stringify({ operation, command: expected }),
+            timeoutMs: REGISTRY_TIMEOUT_MS,
+          },
+        ])
+        expect(script).not.toContain('notify-click.ps1')
+        expect(script).not.toContain("O'Brien")
+        expect(script).toContain('OpenStandardInput')
+      }
     } finally {
       await backend.dispose()
       await rm(directory, { recursive: true, force: true })

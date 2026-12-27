@@ -29,7 +29,12 @@ const DEFAULT_BLOCK_TIMEOUT_MS = 60_000
 type EndReason = 'replaced' | 'shutdown'
 type CloseReason = EndReason | 'transport-closed' | 'transport-failed'
 type RefreshDelivery = () => Delivery | null
-type PendingFrame = string | RefreshDelivery
+
+/** Revalidate only on drain. Issue acknowledgements only after the write. */
+export interface DeliveryHooks {
+  readonly refresh?: RefreshDelivery
+  readonly onWritten?: () => void
+}
 
 interface Connection {
   readonly pageId: string
@@ -39,8 +44,13 @@ interface Connection {
   readonly chatGptPeerId: string | undefined
   pingTimer: NodeJS.Timeout | undefined
   blockTimer: NodeJS.Timeout | undefined
-  readonly queue: PendingFrame[]
+  readonly queue: QueuedFrame[]
   closed: boolean
+}
+
+interface QueuedFrame {
+  readonly pending: string | RefreshDelivery
+  readonly onWritten: (() => void) | undefined
 }
 
 function responseEnded(res: ServerResponse): boolean {
@@ -161,8 +171,8 @@ export class SseHub {
   }
 
   /** A queued delivery must still be permitted when the stream drains. */
-  sendDelivery(pageId: string, delivery: Delivery, refresh?: RefreshDelivery): SseSendResult {
-    return this.sendFrame(pageId, 'deliver', delivery, refresh)
+  sendDelivery(pageId: string, delivery: Delivery, hooks?: DeliveryHooks): SseSendResult {
+    return this.sendFrame(pageId, 'deliver', delivery, hooks)
   }
 
   /** Ask an open page to select a target without showing a notification. */
@@ -192,7 +202,7 @@ export class SseHub {
     pageId: string,
     event: 'deliver' | 'navigate' | 'chatgpt-check',
     data: unknown,
-    refresh?: RefreshDelivery,
+    hooks?: DeliveryHooks,
   ): SseSendResult {
     const connection = this.connections.get(pageId)
     if (connection === undefined || connection.closed) return 'missing'
@@ -200,7 +210,7 @@ export class SseHub {
     if (event !== 'deliver' && connection.blockTimer !== undefined) return 'backpressure'
     const body = frame(event, data)
     if (Buffer.byteLength(body, 'utf8') > MAX_FRAME_BYTES) return 'too-large'
-    const accepted = this.write(connection, body, refresh)
+    const accepted = this.write(connection, body, hooks?.onWritten, hooks?.refresh)
     if (accepted && event === 'deliver') this.deliveryCounter += 1
     if (accepted) return 'sent'
     // `write` closes the connection only when the socket itself failed; an
@@ -234,16 +244,32 @@ export class SseHub {
     return this.deliveryCounter
   }
 
-  private write(connection: Connection, body: string, refresh?: RefreshDelivery): boolean {
+  private write(
+    connection: Connection,
+    body: string,
+    onWritten?: () => void,
+    refresh?: RefreshDelivery,
+  ): boolean {
     if (connection.closed) return false
     if (responseEnded(connection.res)) {
       this.finish(connection, 'transport-closed')
       return false
     }
-    if (connection.blockTimer !== undefined) return this.enqueue(connection, refresh ?? body)
+    if (connection.blockTimer !== undefined) {
+      return this.enqueue(connection, { pending: refresh ?? body, onWritten })
+    }
     try {
       const ready = connection.res.write(body)
       if (connection.closed) return false
+      // The response accepted this frame. A queued frame only reaches this
+      // point when a drain flushes it, and a dropped queue entry never does.
+      if (onWritten !== undefined) {
+        try {
+          onWritten()
+        } catch {
+          // A diagnostic callback must not turn an accepted write into a failure.
+        }
+      }
       if (!ready) this.startBlockTimer(connection)
       return true
     } catch {
@@ -252,25 +278,26 @@ export class SseHub {
     }
   }
 
-  private enqueue(connection: Connection, pending: PendingFrame): boolean {
+  private enqueue(connection: Connection, queued: QueuedFrame): boolean {
     if (connection.queue.length >= this.queueDepth) {
       this.droppedFrames += 1
       return false
     }
-    connection.queue.push(pending)
+    connection.queue.push(queued)
     return true
   }
 
   private flush(connection: Connection): void {
     while (!connection.closed && connection.blockTimer === undefined) {
-      const pending = connection.queue.shift()
-      if (pending === undefined) return
+      const queued = connection.queue.shift()
+      if (queued === undefined) return
+      const { pending, onWritten } = queued
       const body = typeof pending === 'string' ? pending : refreshedFrame(pending)
       if (body === null) {
         this.droppedFrames += 1
         continue
       }
-      if (!this.write(connection, body)) return
+      if (!this.write(connection, body, onWritten)) return
     }
   }
 

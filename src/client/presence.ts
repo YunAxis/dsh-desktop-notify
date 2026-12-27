@@ -42,14 +42,7 @@ export interface PresenceDocument {
 
 /** One DOM event presence listens to. */
 type PresenceEvent =
-  | 'focus'
-  | 'blur'
-  | 'hashchange'
-  | 'pagehide'
-  | 'keydown'
-  | 'pointerdown'
-  | 'wheel'
-  | 'scroll'
+  'focus' | 'blur' | 'hashchange' | 'pagehide' | 'keydown' | 'pointerdown' | 'wheel' | 'scroll'
 
 /** Listener options presence uses; only passive and capture matter. */
 interface PresenceListenerOptions {

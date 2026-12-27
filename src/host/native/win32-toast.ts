@@ -59,6 +59,7 @@ import { TOAST_HELPER_SCRIPT } from './win32-toast-scripts.ts'
 import type {
   ProcessOutcome,
   ProcessRequest,
+  Win32PortIo,
   Win32ProcessRunner,
   Win32ToastOptions,
 } from './win32-toast-types.ts'
@@ -79,6 +80,7 @@ export type {
   ProcessOutcomeKind,
   ProcessRequest,
   RegistryWrite,
+  Win32PortIo,
   Win32ProcessRunner,
   Win32ToastOptions,
 } from './win32-toast-types.ts'
@@ -92,6 +94,17 @@ const FAILURE_HELPER = { ok: false, reason: 'helper-unavailable' } as const
 const FAILURE_PLATFORM = { ok: false, reason: 'unsupported-platform' } as const
 const FAILURE_DISPOSED = { ok: false, reason: 'disposed' } as const
 
+async function writePortFile(file: string, text: string): Promise<void> {
+  const temp = `${file}.${randomBytes(8).toString('hex')}.tmp`
+  await writeFile(temp, text, { mode: 0o600, flag: 'wx' })
+  try {
+    await rename(temp, file)
+  } catch (error) {
+    await unlink(temp).catch(() => undefined)
+    throw error
+  }
+}
+
 class Win32ToastBackend implements NotificationBackend {
   readonly kind = 'win32-toast' as const
 
@@ -99,11 +112,16 @@ class Win32ToastBackend implements NotificationBackend {
   private readonly runner: Win32ProcessRunner
   private readonly now: () => number
   private readonly portFile: string | undefined
+  private readonly portIo: Win32PortIo
+  private readonly clickScriptPath: string | undefined
   private readonly activationOrigin: (() => string) | undefined
   private readonly group = `ddn-${randomBytes(6).toString('hex')}`
-  private portWrite: Promise<boolean> | undefined
-  /** The port already written to `portFile`; null before the first write. */
-  private portFileWritten: number | null = null
+  private portTarget: number | undefined
+  private portStatus: ClickStatus = 'pending'
+  /** Incremented on every desired-state change and on close. */
+  private portGeneration = 0
+  /** Serializes port-file updates so the last request always wins on disk. */
+  private portWrite: Promise<boolean> = Promise.resolve(false)
   private readonly pool = new ProcessPool({
     maxActive: TOAST_CONCURRENCY,
     maxQueued: TOAST_QUEUE_DEPTH,
@@ -146,41 +164,52 @@ class Win32ToastBackend implements NotificationBackend {
   private readonly active = new Set<AbortController>()
   private readonly pending = new Set<Promise<void>>()
 
+  /** Set by unregister(): this process must not re-register afterwards. */
+  private clickDisabled = false
+
   constructor(options: Win32ToastOptions) {
     this.platform = options.platform ?? process.platform
     this.runner = options.processes ?? createSpawnRunner()
     this.now = options.now ?? Date.now
     this.portFile = options.portFile
+    this.clickScriptPath = options.clickScriptPath
     this.activationOrigin = options.activationOrigin
+    this.portIo = options.portIo ?? {
+      mkdir: async (path) => {
+        await mkdir(path, { recursive: true })
+      },
+      writeFile: writePortFile,
+      unlink,
+    }
   }
 
   /** Do not advertise an action until the forwarder can verify its port. */
-  private async pinPort(port: number): Promise<boolean> {
+  private pinPort(port: number): Promise<boolean> {
     const file = this.portFile
-    if (!file || this.stopping) return false
-    if (this.portFileWritten === port) return true
-    this.portWrite ??= this.writePort(file, port).finally(() => {
-      this.portWrite = undefined
-    })
-    return (await this.portWrite) && this.portFileWritten === port
-  }
-
-  private async writePort(file: string, port: number): Promise<boolean> {
-    const temp = `${file}.${randomBytes(8).toString('hex')}.tmp`
-    try {
-      await mkdir(dirname(file), { recursive: true })
-      await writeFile(temp, `${port}\n`, { mode: 0o600, flag: 'wx' })
+    if (!file || this.stopping || this.clickDisabled) return Promise.resolve(false)
+    if (port === this.portTarget) return this.portWrite
+    const generation = ++this.portGeneration
+    this.portTarget = port
+    this.portStatus = 'pending'
+    this.portWrite = this.portWrite.then(async () => {
+      if (generation !== this.portGeneration) return false
       try {
-        await rename(temp, file)
+        await this.portIo.mkdir(dirname(file))
+        if (generation !== this.portGeneration) return false
+        await this.portIo.writeFile(file, `${port}\n`)
+        if (generation !== this.portGeneration) return false
+        this.portStatus = 'ready'
+        return true
       } catch {
-        await unlink(temp).catch(() => undefined)
+        // A stale failure must not cancel a newer same-value request.
+        if (generation === this.portGeneration) {
+          this.portTarget = undefined
+          this.portStatus = 'failed'
+        }
         return false
       }
-      this.portFileWritten = port
-      return true
-    } catch {
-      return false
-    }
+    })
+    return this.portWrite
   }
 
   /** Probe the display only. Web launches and focus-only toasts need no protocol registration. */
@@ -251,8 +280,8 @@ class Win32ToastBackend implements NotificationBackend {
 
   clickStatus(): ClickStatus {
     if (this.platform !== 'win32') return 'unsupported'
-    if (this.unregistered || this.stopping || !this.portFile) return 'unsupported'
-    if (this.clickOk) return 'ready'
+    if (this.clickDisabled || this.stopping || !this.portFile) return 'unsupported'
+    if (this.clickOk) return this.portStatus
     if (Number.isFinite(this.clickFailedAt)) return 'failed'
     return 'pending'
   }
@@ -398,6 +427,7 @@ class Win32ToastBackend implements NotificationBackend {
   /** Refuse waiting shows, abort running ones, and wait for them to settle. */
   private async stopShowing(): Promise<void> {
     this.stopping = true
+    this.portGeneration += 1
     this.pool.close()
     for (const controller of this.active) controller.abort()
     await Promise.all([...this.pending, this.portWrite])
@@ -446,35 +476,36 @@ class Win32ToastBackend implements NotificationBackend {
 
   private async registration(operation: RegistrationOperation): Promise<boolean> {
     if (this.stopping) return false
-    const request = registrationRequest(operation)
+    const request = registrationRequest(operation, this.clickScriptPath)
     if (!request) return false
     const result = await this.runProcess(request)
     return result.kind === 'ok' && result.stdout.trim() === 'verified'
   }
 
   private async ensureClick(port: number): Promise<boolean> {
-    if (!this.portFile || this.unregistered || this.removing || this.stopping) return false
-    if (this.clickOk && this.portFileWritten === port) return true
-    if (this.now() - this.clickFailedAt < REGISTRATION_RETRY_MS) return false
-    this.click ??= this.registration('register')
-      .then(async (registered) => registered && !this.removing && (await this.pinPort(port)))
-      .then((ok) => {
-        this.clickOk = ok
-        if (!ok) this.clickFailedAt = this.now()
-        return ok
-      })
-      .finally(() => {
-        this.click = undefined
-      })
-    return (
-      (await this.click) && !this.removing && !this.unregistered && this.portFileWritten === port
-    )
+    if (!this.portFile || this.clickDisabled || this.stopping) return false
+    if (!this.clickOk) {
+      if (this.now() - this.clickFailedAt < REGISTRATION_RETRY_MS) return false
+      this.click ??= this.registration('register')
+        .then((ok) => {
+          this.clickOk = ok
+          if (!ok) this.clickFailedAt = this.now()
+          return ok
+        })
+        .finally(() => {
+          this.click = undefined
+        })
+      if (!(await this.click)) return false
+    }
+    return (await this.pinPort(port)) && !this.clickDisabled && this.portTarget === port
   }
 
   /** Explicit cleanup fences new actions and waits for any registration already admitted. */
   unregister(): Promise<boolean> {
     if (this.platform !== 'win32' || this.stopping || this.unregistered)
       return Promise.resolve(false)
+    this.clickDisabled = true
+    this.portGeneration += 1
     this.removing ??= this.removeRegistration().finally(() => {
       this.removing = undefined
     })
@@ -482,7 +513,7 @@ class Win32ToastBackend implements NotificationBackend {
   }
 
   private async removeRegistration(): Promise<boolean> {
-    await this.click
+    await Promise.all([this.click, this.portWrite])
     this.clickOk = false
     this.unregistered = await this.registration('unregister')
     if (!this.unregistered) this.clickFailedAt = this.now()

@@ -38,6 +38,8 @@ export function firefoxStatus(firefox: FirefoxPrefSnapshot | null): {
       return { label: '未找到默认配置', tone: 'warn' }
     case 'default-profile-outside-root':
       return { label: '默认配置位于 Firefox 目录之外，已拒绝写入其他配置', tone: 'warn' }
+    case 'default-profile-unavailable':
+      return { label: '默认配置目录缺失或无法解析，已拒绝写入其他配置', tone: 'warn' }
     case 'user-js-symlink':
       return { label: '符号链接，无法自动写入', tone: 'warn' }
     case 'user-js-unreadable':

@@ -62,11 +62,7 @@ export interface LoggerLike {
 type ListenOptions = boolean | { readonly prepend?: boolean; readonly global?: boolean }
 
 type WorkflowNoticeEvent =
-  | 'workflow/start'
-  | 'workflow/agent-start'
-  | 'workflow/agent-end'
-  | 'workflow/end'
-  | 'tools/result'
+  'workflow/start' | 'workflow/agent-start' | 'workflow/agent-end' | 'workflow/end' | 'tools/result'
 
 /** The host context surface this plugin needs. */
 export interface HostContext {

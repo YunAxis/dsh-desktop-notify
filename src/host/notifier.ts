@@ -72,6 +72,8 @@ export interface NotifierDeps {
   /** Absolute PNG path used as the native notification logo. */
   readonly iconPath?: string | null
   readonly makeDeliveryId?: () => DeliveryId
+  /** Called when a browser delivery frame is actually written, for ack issuance tracking. */
+  readonly onBrowserDelivered?: (deliveryId: DeliveryId) => void
 }
 
 /** Per-call lane overrides. The external API uses both fields. */
@@ -356,10 +358,13 @@ function sendBrowser(
     deepLink,
   }
   deps.log.debug({ lane: 'browser', pageId, kind: intent.kind }, 'lane.decided')
-  const sendResult = deps.hub.sendDelivery(pageId, delivery, () => {
-    if (!canFlushBrowser(deps, intent, options, selected)) return null
-    const body = displayBody(deps.config, intent)
-    return body === delivery.body ? delivery : { ...delivery, body }
+  const sendResult = deps.hub.sendDelivery(pageId, delivery, {
+    onWritten: () => deps.onBrowserDelivered?.(prepared.deliveryId),
+    refresh: () => {
+      if (!canFlushBrowser(deps, intent, options, selected)) return null
+      const body = displayBody(deps.config, intent)
+      return body === delivery.body ? delivery : { ...delivery, body }
+    },
   })
   if (sendResult !== 'sent') {
     const reason =

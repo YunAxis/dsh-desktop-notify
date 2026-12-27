@@ -64,9 +64,7 @@ export type NotifyApiReason =
 
 /** One external notification's session gate input. */
 export type NotifySessionRef =
-  | string
-  | { readonly id: string }
-  | readonly (string | { readonly id: string })[]
+  string | { readonly id: string } | readonly (string | { readonly id: string })[]
 
 /** Payload accepted by `push`, `pushAlways`, and `notify`. */
 export interface NotifyApiItem {

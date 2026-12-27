@@ -11,12 +11,8 @@
  */
 
 import { DESKTOP_OPEN_URL } from './desktop.ts'
-import type { Launcher } from './launcher.ts'
-import {
-  createWin32WindowRaiser,
-  type WindowRaiseResult,
-  type WindowSpawnLike,
-} from './native/win32-window.ts'
+import { type Launcher, type LaunchResult, launchMayHaveEffect } from './launcher.ts'
+import { createWin32WindowRaiser, type WindowSpawnLike } from './native/win32-window.ts'
 
 /** Options for the platform raiser. */
 export interface WindowRaiserOptions {
@@ -32,7 +28,7 @@ export interface WindowRaiserOptions {
 
 /** One platform-specific raise function. */
 export interface WindowRaiser {
-  raise(): Promise<WindowRaiseResult>
+  raise(): Promise<LaunchResult>
 }
 
 /** Build the raise function for this host. */
@@ -51,20 +47,17 @@ export function createWindowRaiser(options: WindowRaiserOptions): WindowRaiser {
         if (primary.ok) return primary
         // A missing or failed helper must not make the Windows path worse than
         // the previous protocol entrance; try it once as a fallback.
-        let fallback: Awaited<ReturnType<Launcher['open']>>
+        let fallback: LaunchResult
         try {
           fallback = await options.launcher.open(DESKTOP_OPEN_URL)
         } catch {
-          return primary
+          return { ok: false, reason: 'launch-error' }
         }
-        return fallback.ok ? { ok: true } : primary
+        // A failed fallback cannot undo a possible effect of the first attempt.
+        if (fallback.ok || primary.reason === 'helper-missing') return fallback
+        return launchMayHaveEffect(primary) ? primary : fallback
       },
     }
   }
-  return {
-    async raise() {
-      const result = await options.launcher.open(DESKTOP_OPEN_URL)
-      return result.ok ? { ok: true } : { ok: false, reason: 'spawn-failed' }
-    },
-  }
+  return { raise: () => options.launcher.open(DESKTOP_OPEN_URL) }
 }

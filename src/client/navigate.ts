@@ -33,8 +33,7 @@ export type NavigateFailure =
 
 /** Whether the target was handed to the UI. */
 export type NavigateOutcome =
-  | { readonly ok: true }
-  | { readonly ok: false; readonly reason: NavigateFailure }
+  { readonly ok: true } | { readonly ok: false; readonly reason: NavigateFailure }
 
 const WORKSPACE_SERVICE = 'uiWorkspace'
 const PLUGIN_NAVIGATION_SERVICE = 'pluginNavigation'

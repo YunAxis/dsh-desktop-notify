@@ -16,13 +16,13 @@ https://github.com/YunAxis/dsh-desktop-notify/security/advisories/new
 
 ## 信任边界
 
-插件有四个入口，每个入口的信任级别不同：
+各入口的凭据与权限如下：
 
 | 入口           | 凭据               | 能做什么                             |
 | -------------- | ------------------ | ------------------------------------ |
 | DSH 页面       | DSH Peer（Cookie） | 上报页面状态、接收投递、回报点击结果 |
 | 系统通知点击   | HMAC 能力令牌（一次性） | 对单个目标触发一次激活               |
-| 本机协议转发器 | HMAC 能力令牌（一次性） | 提交一次激活；只访问回环地址         |
+| 本机协议转发器 | 本实例桌面票据或兼容的 HMAC 令牌 | 提交一次激活；只访问回环地址 |
 | DSH 宿主       | 进程内上下文       | 订阅事件、注册路由、写账本           |
 | 其它 DSH 插件  | 进程内 Cordis 服务 | 经 `desktopNotify` 推送；受 API 开关约束 |
 
@@ -32,9 +32,11 @@ https://github.com/YunAxis/dsh-desktop-notify/security/advisories/new
 
 - 每条路由显式声明 `anonymous`、`required` 或 `deny`；未知路径拒绝。DSH 0.2.2-rc.2 起宿主在 handler 之前用 `webserver/authorize` 裁决 `auth`；0.2.2-rc.1 没有路由级 `auth` 参数，因此兼容下限是 `0.2.2-rc.2`，上界是 `0.3.1`。
 - OS 入口使用 HMAC-SHA256 令牌：`ddn1.<payload>.<signature>`。payload 绑定目标、受众（origin）、过期时间与随机 id；签名使用常量时间比较。
-- 令牌一次性：`/click`、`/activate` 与原生激活共用一个 `jti` 账本，激活前占用，重放返回 409 `token-reused`。只有在**没有产生任何用户可见效果**的失败上才归还预留（例如页面断开且不会继续导航、系统启动器明确失败）；已经抬起桌面窗口或仍会通过 302 导航的失败不归还。Linux D-Bus 在异步激活结果确认可重试前保留通知 id 到 URL 的映射。预留追加写入 `$DSH_HOME/state/dsh-desktop-notify/consumed.jsonl`（0600，写入后 fsync）并在启动时重放，所以重启前用过的令牌在重启后仍被拒绝；重放时清理过期记录，崩溃留下的半行记录在接收新预留前原子移除，完整坏行保持 fail-closed。压缩日志时临时文件先 fsync，再原子替换并 fsync 父目录；替换失败不会先删除旧日志。失败后存储进入不可用状态，后续预留按 fail-closed 拒绝。有效预留达到 4096 条，或日志不可读、不可写、含损坏的完整行时按 fail-closed 返回 503 `token-store-unavailable`，不淘汰仍有效的记录；恢复方式是修复或删除该日志后重启，删除等于放弃跨重启的重放保护。
+- `/click`、`/activate` 与原生激活共用一个 `jti` 账本，激活前占用，重放返回 409 `token-reused`。**只有能确认没有产生任何用户可见效果时才归还预留**，例如页面断开、没有抬窗且不会继续导航，或启动器在创建子进程前明确失败。已抬窗、已派发导航或将通过 302 跳转时不归还。启动器超时、非零退出、子进程启动后报错（`launch-error`）或激活抛出异常也按已消费处理，避免结果不明时重复打开目标。Linux D-Bus 在异步激活期间保留通知编号到 URL 的映射，只有确认可重试时才允许再次激活。
+- 预留追加写入 `$DSH_HOME/state/dsh-desktop-notify/consumed.jsonl`（0600，写入后 fsync）并在启动时重放，所以重启前用过的令牌在重启后仍被拒绝；重放时清理过期记录，崩溃留下的半行记录在接收新预留前原子移除，完整坏行保持 fail-closed。压缩日志时临时文件先 fsync，再原子替换并 fsync 父目录；替换失败不会先删除旧日志。失败后存储进入不可用状态，后续预留按 fail-closed 拒绝。有效预留达到 4096 条，或日志不可读、不可写、含损坏的完整行时按 fail-closed 返回 503 `token-store-unavailable`，不淘汰仍有效的记录；恢复方式是修复或删除该日志后重启，删除等于放弃跨重启的重放保护。
 - 令牌密钥保存在 DSH 状态目录，权限 0600；不进入日志、通知、账本或配置。读取时先 `lstat` 拒绝符号链接（含 Windows 重解析点），再按描述符校验设备/文件标识与单一硬链接；POSIX 上还要求当前用户所有且不向组或其他用户开放。状态目录在读密钥前验证，末级目录拒绝链接。曾以宽松权限存放的密钥会轮换，而不是收紧权限后继续使用；对应的旧通知不再有效。Windows 上由状态目录 ACL 承担属主隔离。
 - 数据路由要求有效的 DSH 所有者（`owner`）Peer、同源来源和路由规定的客户端头。通知页面和诊断数据在宿主内共享，不向受限 Peer 开放；Peer 撤销会关闭已连接的 SSE 流。读取请求体期间发生 Peer 撤销或插件停用时，写操作在提交前拒绝，不因入口校验曾经通过而继续。同源比较接受 Host 或 DSH WebApp 对外公告的 origin（`webApp.getAdvertisedUrl` / `webStartup.publicUrl`）；反向代理保留 Host 或通过 DSH 配置公开 origin。跨站表单不能设置客户端头，跨站 fetch 的预检不会获准。
+- 浏览器点击回执只接受本进程已实际写入 SSE 响应的 `deliveryId`。立即写入时立即登记；背压排队返回 `sent` 只表示已入队，恢复发送时须先复核再实际写入。因断连或复核失败被丢弃的帧不登记。登记仅存于内存，最多 4096 条，超出时淘汰最早签发的记录，重新登记刷新顺序，不按时间过期，重启清空。回执按最近 256 个已接受的 `clickId` 去重。通过准入检查后，未知 `deliveryId` 或重复 `clickId` 都返回 204，不写账本。
 - 接收端 ID 是浏览器配置和站点内生成的随机分组标识，不是身份、凭据或会话权限。它只随已认证页面上报并存于有界内存中的页面记录，不写日志、账本或状态响应。缺少 ID 时按页面隔离；本地和远程也不因标识相同而合并，不按 IP 或 MAC 分组。`owner` 是权限，不是个人身份；会话事件不能据此证明本地归属。观察到远程或无法判为直连本机的页面后，本次插件运行不再将浏览器不可投递的事件降级到宿主原生；断连与清理不放开此边界。
 - 本机副作用要求回环套接字、回环 Host、如有 Origin 也须为回环，且没有 `Forwarded`、`X-Real-IP` 或任意 `X-Forwarded-*` 头。原生通知还要求宿主监听与公开入口均为已知回环；仅存在本机页面不足以放开。无标记的代理或 SSH 隧道在全部运输信号均呈回环时仍无法区分，部署不得把它们当作人员身份认证。
 - `POST /dnotify/raise` 是 owner-only、仅回环的数据路由，忽略请求体；Windows 上运行固定 PowerShell helper 恢复父进程的 Electron 主窗口，其他平台只打开固定 `dsh://open`；不接受客户端 URL，不作为通用启动器。web 宿主直接返回 204，失败不改变导航结果。
@@ -45,9 +47,10 @@ https://github.com/YunAxis/dsh-desktop-notify/security/advisories/new
 
 - 原生通知仅在探测和实时准入检查后生成点击能力。Linux 默认动作和 Windows Web 使用宿主 origin；后者把 `/dnotify/activate` 转为 `/dnotify/click`。OS 路由只接受一个 `t` 参数值，令牌不出现在通知正文、页面文本或诊断账本中。
 - Windows Desktop 按钮 URI 仅携带 `ddnw1.` 加 128 位随机编号，不放会话标识或签名载荷。编号本身是敏感凭证，只在本实例内映射回原 HMAC 令牌，最多保留最近 256 条；被挤出或实例停用后失效。`POST /dnotify/activate` 只接受本机直连、同源检查通过且允许原生通知的请求；编号不能替代登录或用于 `/click`。保留旧 `ddn1` 转发格式，仍须通过相同的签名、过期与重放检查。
-- 令牌有效期 24 小时，且只能使用一次；第二次请求返回 409 `token-reused`。响应带 `cache-control: no-store` 与 `referrer-policy: no-referrer`。
+- 令牌有效期 24 小时，已消费的令牌不能再次激活目标。桌面票据还受当前实例和内存容量限制。响应带 `cache-control: no-store` 与 `referrer-policy: no-referrer`。
 - 插件日志在转发前屏蔽敏感字段、能力令牌、HTTP(S) URL 和 DSH 会话 Cookie；超过检查深度的对象不转发。请求模式错误只记录固定原因，不记录输入内容。宿主或代理自身的访问日志由其各自控制。点击账本只记录 clickId、入口、结果、目标类型、页面 id 与时间。
-- `/click` 的内部目标跳转只含 DSH origin 与 `#dsh-notify=` 片段；明确配置的外部 URL 目标按 URL 自身跳转。两者均不附加插件或宿主凭据。`/click` 与 `/activate` 先应用来源地址的请求预算，再验证和预留通知能力。
+- `/click` 的内部目标跳转只含 DSH origin 与 `#dsh-notify=` 片段；明确配置的外部 URL 目标按 URL 自身跳转。两者均不附加插件或宿主凭据。
+- `/click` 与 `/activate` 各自先验证能力令牌的签名与时效。验证失败的请求按来源地址限流，不挤占有效令牌的尝试次数。有效令牌只按 `jti` 限流，通过后才原子预留。被限流的请求不写 `consumed.jsonl`，不占用或归还预留，也不触发激活。
 
 ### 本机文件与进程边界
 
@@ -81,12 +84,17 @@ https://github.com/YunAxis/dsh-desktop-notify/security/advisories/new
 ## 平台约束
 
 - Windows 原生展示先验证 AUMID 和通知设置。身份不存在才尝试在 HKCU 创建；已存在但显示名称不符时不覆盖。身份、系统设置或 helper 明确不可用时不展示。Web Toast 走 `/dnotify/click`，展示探测、Web 和纯抬窗通知均不注册 `dsh-notify:`。
-- 首次需要桌面按钮时，固定 PowerShell 脚本在当前登录会话的命名互斥锁内检查协议。注册时同时检查 HKCU、合并视图和用户选择；`Owner`、值类型、子键结构及固定命令需完全匹配。若升级改变了脚本路径，或有残留的部分注册，按冲突处理，不自动覆盖。锁只协调本插件实例，不是系统注册表事务。`/dnotify/uninstall-windows` 要求直连本机的 owner 显式确认；只逐层删除完全匹配的用户协议键，不递归删除未知子树，不移除共享 AUMID。成功后本实例不再注册按钮。
-- 注册通过后原子写入 `%LOCALAPPDATA%\dsh-desktop-notify\activate-port`。转发脚本要求恰好一个规范 URI，目标为 IPv4 回环 HTTP、显式非默认端口、固定路径、单一票据，端口必须匹配记录。没有诊断地址覆盖，不走代理、不跟随重定向，只认 2xx，失败不重试。注册或端口写入失败只省略按钮，不影响展示；正文的 `dsh://open` 入口独立判定。正常退出仅尝试移除本实例随机分组内的通知。
-- DSH Desktop 页面使用 `dsh-app://app`；Service Worker 不可用，页面不能聚焦隐藏窗口。桌面端由宿主抬窗：Windows 使用固定 PowerShell helper 恢复窗口句柄，其他平台走 `dsh://open`；页面点击先请求 `POST /dnotify/raise`，该路由只接受 owner、回环来源与客户端头，不接收 URL 或载荷。原生点击在唤起后再次核对开关和本地范围，只选当前连接已重新登记的本地 Desktop 页面，不切换远端 Web 会话；没有本地 Desktop 页面时最多只抬窗。
+- `dsh-notify:` 只为校验通过的 Desktop 按钮按需注册。注册与注销在进程内串行执行。固定 PowerShell 脚本通过 UTF-8 标准输入接收同一格式的命令；注册内容不含通知正文、票据或令牌。普通 Unicode 和单引号路径保持原样，含双引号、`%` 或控制字符的路径不进入注册。
+- 脚本在当前登录会话的命名互斥锁内检查协议。注册时核对 HKCU、合并视图与用户选择，写入后回读。`Owner`、子键结构、值类型及固定命令必须完全匹配；直接逐字比较原始 `REG_SZ`，不展开环境变量，也不解析 `reg.exe` 的本地化文本。脚本路径变化、部分残留、读取失败或无法验证都按冲突处理，不覆盖、不删除。
+- `/dnotify/uninstall-windows` 要求直连本机的 owner 显式确认。注销前再次核对用户协议键，只逐层删除完全匹配的键，不递归删除未知子树，不移除共享 AUMID。成功后本实例不再注册按钮。锁只协调本插件实例，不能阻止外部进程并发改写注册表。
+- 只有 Desktop 按钮的 `/dnotify/activate` 与当前宿主的 HTTP 回环入口完全匹配，且协议注册成功后，才原子写入 `%LOCALAPPDATA%\dsh-desktop-notify\activate-port`。Web 的 `/dnotify/click`、纯抬窗、无动作或被拒绝的目标不更新也不清除记录。端口写入串行执行；旧写入失败不取消后续更新，关闭时取消尚未开始的写入并等待在途写入。
+- 转发脚本只接受一个规范 URI：IPv4 回环 HTTP、显式非默认端口、固定路径、单一票据。端口记录缺失、为空或不匹配时拒绝转发。没有诊断地址覆盖，不走代理、不跟随重定向，只认 2xx，失败不重试。注册或端口写入失败只省略按钮，不影响展示；正文的 `dsh://open` 入口独立判定。正常退出仅尝试移除本实例随机分组内的通知。
+- DSH Desktop 页面使用 `dsh-app://app`；Service Worker 不可用，页面不能聚焦隐藏窗口。桌面端由宿主抬窗：Windows 先使用固定 PowerShell helper 恢复窗口，失败时及其他平台只尝试固定的 `dsh://open`。页面通知在窗口未聚焦时请求 `POST /dnotify/raise`，该路由只接受 owner、回环来源与客户端头，不接收 URL 或载荷。原生点击定位内部目标时，在尝试唤起窗口后再次核对开关和本地范围，只选当前连接已重新登记的本地 Desktop 页面，不切换远端 Web 会话；没有本地 Desktop 页面时最多只抬窗。
 - Linux 的 D-Bus 回复绑定至发送请求时选定的通知服务唯一名称；激活信号还检查对象路径、接口与签名。只在服务声明 `actions` 时提供默认动作，支持正文标记时先转义纯文本。通知关闭或编号复用时淘汰旧目标，服务所有者变更时使能力缓存和旧通知映射失效。
 - 插件不伪造 Windows 前台权，不使用 `SendInput`、`ALT` 或 `AttachThreadInput`。
-- Firefox 通知兼容性偏好只在 Windows Firefox 中显示，写入与重启须通过直连本机判定；远程只获手动设置指引，不读取宿主 profile、不写宿主文件、不重启宿主 Firefox。宿主不是 Windows 时不扫描 Firefox profile。`user.js` 超过 1 MiB、是符号链接或读取失败时拒绝写入并保留原文件；符号链接的目标仍会被读取用于显示当前值，成功写入使用临时文件原子替换。
+- Firefox 通知兼容性偏好只在 Windows Firefox 中显示，写入与重启须通过直连本机判定；远程只获手动设置指引，不读取宿主 profile、不写宿主文件、不重启宿主 Firefox。宿主不是 Windows 时不扫描 Firefox profile。设置页在请求写入并重启前提示用户确认：宿主上的所有 Firefox 窗口都将关闭，未保存的内容可能丢失。
+- `profiles.ini` 为主索引；仅在主索引同时缺少 `[General] Version` 和安装节时，才读取 `installs.ini` 恢复旧版安装记录。需要恢复时，备份存在但无法读取就拒绝写入。每个安装级默认都必须对应主索引中可解析的目录，空 `Default=` 表示明确未选择默认，不回退到备份或其他配置。没有安装级默认声明时，才依次按 `ProfileN Default=1` 和 `prefs.js` 修改时间选择。
+- 生效的默认路径缺失、无法解析、不是目录，或安装级默认未列入主索引时，拒绝写入并返回 `default-profile-unavailable`。路径或解析后的真实目录越界时返回 `default-profile-outside-root`。`user.js` 超过 1 MiB、是符号链接或读取失败时拒绝写入并保留原文件；符号链接的目标仍会被读取用于显示当前值，成功写入使用临时文件原子替换。
 - 不引入浏览器扩展；没有扩展时，原生通知点击无法选中已有后台标签，这是平台边界。
 
 ## 不在范围

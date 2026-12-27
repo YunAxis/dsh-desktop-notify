@@ -60,12 +60,7 @@ export interface FirefoxRestartTarget {
 }
 
 type ScriptStatus =
-  | 'closed'
-  | 'no-window'
-  | 'no-exe'
-  | 'close-failed'
-  | 'close-unknown'
-  | 'still-running'
+  'closed' | 'no-window' | 'no-exe' | 'close-failed' | 'close-unknown' | 'still-running'
 
 interface ScriptResult {
   readonly status: ScriptStatus

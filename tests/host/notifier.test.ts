@@ -13,7 +13,7 @@ import { Metrics } from '../../src/host/metrics.ts'
 import type { NotificationBackend } from '../../src/host/native/backend.ts'
 import { createNotifier, type NativePort } from '../../src/host/notifier.ts'
 import { PageRegistry } from '../../src/host/page-registry.ts'
-import { SseHub } from '../../src/host/sse-channel.ts'
+import { type DeliveryHooks, SseHub } from '../../src/host/sse-channel.ts'
 import { createTokenService } from '../../src/host/token.ts'
 import { type Delivery, LIMITS, type Runtime } from '../../src/shared/contract.ts'
 import { makeDeliveryId, makePageId } from '../../src/shared/ids.ts'
@@ -73,9 +73,11 @@ function setup(
   const send = vi.fn((_pageId: string, _delivery: Delivery) => true)
   const hub = {
     send,
-    sendDelivery: vi.fn((pageId: string, delivery: Delivery) =>
-      send(pageId, delivery) ? 'sent' : 'missing',
-    ),
+    sendDelivery: vi.fn((pageId: string, delivery: Delivery, hooks?: DeliveryHooks) => {
+      if (!send(pageId, delivery)) return 'missing'
+      hooks?.onWritten?.()
+      return 'sent'
+    }),
   } as unknown as SseHub & {
     send: ReturnType<typeof vi.fn>
     sendDelivery: ReturnType<typeof vi.fn>
@@ -98,7 +100,9 @@ function setup(
   const metrics = new Metrics()
   let disposed = false
   const allocate = vi.fn(() => makeDeliveryId())
+  const delivered = vi.fn()
   const notifier = createNotifier({
+    onBrowserDelivered: delivered,
     makeDeliveryId: allocate,
     isDisposed: () => disposed,
     registry,
@@ -116,6 +120,7 @@ function setup(
   })
   return {
     allocate,
+    delivered,
     registry,
     hub,
     backend,
@@ -172,6 +177,21 @@ describe('browser deliveries queued behind a slow stream', () => {
     return { ...test, res, report, stream: hub }
   }
 
+  it('reports a browser delivery only when the queued frame is written', async () => {
+    const test = blocked()
+    try {
+      expect(await test.notifier.notify(intent)).toEqual({ lane: 'browser', delivered: true })
+      expect(test.delivered).not.toHaveBeenCalled()
+      test.res.emit('drain')
+      expect(test.delivered).toHaveBeenCalledExactlyOnceWith(
+        expect.stringMatching(/^d_[0-9a-f]{16}$/),
+      )
+      expect(test.res.body).toContain(test.delivered.mock.calls[0]?.[0])
+    } finally {
+      test.stream.closeAll('shutdown')
+    }
+  })
+
   it.each([
     'browser',
     'permission',
@@ -209,6 +229,7 @@ describe('browser deliveries queued behind a slow stream', () => {
       if (gate === 'expired') test.advance(LIMITS.pageIdleMs + 1)
       test.res.emit('drain')
       expect(test.res.body).not.toContain('event: deliver')
+      expect(test.delivered).not.toHaveBeenCalled()
       expect(test.stream.dropped).toBe(1)
       expect(test.ensureAvailable).not.toHaveBeenCalled()
       expect(test.backend.show).not.toHaveBeenCalled()
@@ -246,6 +267,7 @@ describe('browser deliveries queued behind a slow stream', () => {
       test.res.emit('drain')
       expect(test.res.body.match(/event: deliver/g)).toHaveLength(1)
       expect(test.res.body).toContain(intent.title)
+      expect(test.delivered).toHaveBeenCalledOnce()
       expect(test.stream.dropped).toBe(2)
     } finally {
       test.stream.closeAll('shutdown')
@@ -948,5 +970,22 @@ describe('createNotifier', () => {
       expect.objectContaining({ lane: 'page-idle', kind: 'turn-end' }),
       'delivery.native',
     )
+  })
+
+  it('reports a browser delivery so acknowledgements can be validated', async () => {
+    const test = setup()
+    attach(test.registry, 'session-b')
+    expect(await test.notifier.notify(intent)).toEqual({ lane: 'browser', delivered: true })
+    expect(test.delivered).toHaveBeenCalledExactlyOnceWith(
+      expect.stringMatching(/^d_[0-9a-f]{16}$/),
+    )
+  })
+
+  it('reports no browser delivery when the page is gone', async () => {
+    const test = setup()
+    attach(test.registry, 'session-b')
+    test.hub.sendDelivery.mockReturnValue('missing')
+    expect(await test.notifier.notify(intent)).toMatchObject({ lane: 'browser', delivered: false })
+    expect(test.delivered).not.toHaveBeenCalled()
   })
 })

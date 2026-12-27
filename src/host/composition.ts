@@ -35,6 +35,7 @@ import { createDesktopActions, createDesktopWake } from './desktop-actions.ts'
 import type { HostContext, LoggerLike } from './dsh.ts'
 import { buildDeepLink, type DeepLink } from './entry-url.ts'
 import { createFirefoxPrefManager } from './firefox-pref.ts'
+import { IssuedDeliveries } from './issued-deliveries.ts'
 import { createLauncher } from './launcher.ts'
 import { ClickLedger, type ClickRecord, targetKindOfDetail } from './ledger.ts'
 import { HostLifecycle } from './lifecycle.ts'
@@ -301,6 +302,7 @@ async function assemble(
     if (access === 'remote' || nativeFallbackBlocked()) return 'blocked'
     return nativeReadiness.snapshot().state
   }
+  const issuedDeliveries = new IssuedDeliveries()
   const notifier = createNotifier({
     desktopActions: actions,
     isDisposed: () => lifecycle.stopped,
@@ -316,6 +318,9 @@ async function assemble(
     runtime,
     origin: () => ctx.webServer.getOrigin(),
     iconPath: notificationIconPath(root),
+    onBrowserDelivered: (deliveryId) => {
+      issuedDeliveries.add(deliveryId)
+    },
   })
   const api = createNotifyApi({ config, notifier, now })
   lifecycle.onStop(() => api.close())
@@ -460,6 +465,7 @@ async function assemble(
       limiter: ackLimiter,
       now,
       logger,
+      isIssuedDelivery: (deliveryId) => issuedDeliveries.has(deliveryId),
       onAck: (ack) => {
         recordClick({
           clickId: ack.clickId,

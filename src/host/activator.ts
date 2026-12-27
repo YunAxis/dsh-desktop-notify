@@ -15,7 +15,7 @@ import type { ClickTarget } from '../shared/target.ts'
 import { DESKTOP_OPEN_URL } from './desktop.ts'
 import type { LoggerLike } from './dsh.ts'
 import type { DeepLink } from './entry-url.ts'
-import type { Launcher } from './launcher.ts'
+import { type Launcher, type LaunchResult, launchMayHaveEffect } from './launcher.ts'
 import type { PageRegistry } from './page-registry.ts'
 import type { SseHub } from './sse-channel.ts'
 
@@ -36,9 +36,8 @@ export type ActivationOutcome =
       readonly clickId: ClickId
       readonly reason: 'not-ready' | 'open-failed'
       /**
-       * Whether something user-visible happened before the failure, such as
-       * raising the desktop window. A retryable token must not be returned when
-       * the activation already produced an effect.
+       * A launch may have taken effect before failing. Only a confirmed
+       * no-effect failure permits a retry.
        */
       readonly effective: boolean
     }
@@ -52,7 +51,7 @@ export interface ActivatorDeps {
   readonly now: () => number
   readonly log: LoggerLike
   readonly runtime: () => Runtime
-  readonly raiseWindow?: () => Promise<{ readonly ok: boolean }>
+  readonly raiseWindow?: () => Promise<LaunchResult>
   readonly waitForDesktop?: () => Promise<void>
   readonly isInactive?: () => boolean
   readonly makeClickId?: () => ClickId
@@ -84,14 +83,15 @@ export function createActivator(deps: ActivatorDeps): Activator {
     // always open outside DSH, including when the host is Desktop.
     if (target.kind === 'url' || deps.runtime() !== 'desktop') {
       const launched = await deps.launcher.open(link)
-      return launched.ok ? { kind: 'opened', clickId, url: link } : failed
+      return launched.ok
+        ? { kind: 'opened', clickId, url: link }
+        : { ...failed, effective: launchMayHaveEffect(launched) }
     }
 
     const generation = ++latest
-    const focused = await raise().then(
-      (result) => result.ok,
-      () => false,
-    )
+    const raised = await raise().catch(() => ({ ok: false, reason: 'launch-error' }) as const)
+    const focused = raised.ok
+    const effective = launchMayHaveEffect(raised)
     const current = () => generation === latest && !deps.isInactive?.()
     if (focused && current() && !deps.registry.hasAttachedDesktopPage() && deps.waitForDesktop) {
       await deps.waitForDesktop()
@@ -101,9 +101,10 @@ export function createActivator(deps: ActivatorDeps): Activator {
     const pages =
       current() && deps.runtime() === 'desktop' ? deps.registry.nativeDesktopPages() : []
     const decision = planActivation(target, pages, deps.now())
-    if (decision.kind !== 'deliver') return focused ? { kind: 'focused', clickId } : failed
+    if (decision.kind !== 'deliver')
+      return focused ? { kind: 'focused', clickId } : { ...failed, effective }
     const command: NavigateCommand = { clickId, target, deepLink: link, atMs: deps.now() }
-    const missed = { kind: 'failed', clickId, reason: 'not-ready', effective: focused } as const
+    const missed = { kind: 'failed', clickId, reason: 'not-ready', effective } as const
     try {
       if (!deps.hub.sendNavigate(decision.pageId, command)) return missed
     } catch {

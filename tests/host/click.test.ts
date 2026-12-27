@@ -124,18 +124,55 @@ describe('createClickHandler', () => {
     }
   })
 
-  it('rate limits repeated entrances', async () => {
+  it('accepts a valid capability after invalid tokens exhausted the shared bucket', async () => {
     const test = clickSetup()
+    for (const expected of [403, 403, 429]) {
+      const rejected = new FakeResponse()
+      await test.handler(
+        fakeRequest({ url: '/dnotify/click?t=placeholder' }),
+        rejected.asResponse(),
+      )
+      expect(rejected.statusCode).toBe(expected)
+    }
     const raw = test.token.issue({ kind: 'none' })
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const response = new FakeResponse()
       await test.handler(fakeRequest({ url: `/dnotify/click?t=${raw}` }), response.asResponse())
       expect(response.statusCode).toBe(204)
     }
-    const limited = new FakeResponse()
-    await test.handler(fakeRequest({ url: `/dnotify/click?t=${raw}` }), limited.asResponse())
-    expect(limited.statusCode).toBe(429)
-    expect(limited.headers.get('retry-after')).toBe('60')
+  })
+
+  it('charges replay of a spent capability to its token bucket', async () => {
+    const test = clickSetup()
+    const raw = test.token.issue({ kind: 'session', sessionId: 'session-a' })
+    const first = new FakeResponse()
+    await test.handler(fakeRequest({ url: `/dnotify/click?t=${raw}` }), first.asResponse())
+    expect(first.statusCode).toBe(302)
+    for (const expected of [409, 429]) {
+      const replay = new FakeResponse()
+      await test.handler(fakeRequest({ url: `/dnotify/click?t=${raw}` }), replay.asResponse())
+      expect(replay.statusCode).toBe(expected)
+    }
+  })
+
+  it('caps a released capability retry loop per token without using the address bucket', async () => {
+    const test = clickSetup()
+    const raw = test.token.issue({ kind: 'none' })
+    const consume = vi.spyOn(test.token, 'consume')
+    const release = vi.spyOn(test.token, 'release')
+    for (const expected of [204, 204, 429]) {
+      const response = new FakeResponse()
+      await test.handler(fakeRequest({ url: `/dnotify/click?t=${raw}` }), response.asResponse())
+      expect(response.statusCode).toBe(expected)
+    }
+    // The rate-limited attempt was rejected before any journal write, so
+    // consume and release were called only by the two earlier requests.
+    expect(consume).toHaveBeenCalledTimes(2)
+    expect(release).toHaveBeenCalledTimes(2)
+    const other = test.token.issue({ kind: 'none' })
+    const response = new FakeResponse()
+    await test.handler(fakeRequest({ url: `/dnotify/click?t=${other}` }), response.asResponse())
+    expect(response.statusCode).toBe(204)
   })
 
   it('rejects a second click after routing the OS-opened tab to DSH', async () => {
@@ -153,8 +190,17 @@ describe('createClickHandler', () => {
   })
 })
 
-function activateSetup(runtime: Runtime = 'web') {
+function activationRequest(token: string) {
+  return fakeRequest({
+    url: `/dnotify/activate?t=${token}`,
+    method: 'POST',
+    headers: { host: '127.0.0.1:3080' },
+  })
+}
+
+function activateSetup(runtime: Runtime = 'web', limit = 10) {
   const token = tokenService()
+  const tickets = new Map<string, string>()
   const registry = new PageRegistry({ now: () => NOW })
   const hub = { sendNavigate: vi.fn(() => true) } as unknown as SseHub
   const launcher = { open: vi.fn(async () => ({ ok: true as const })) } as unknown as Launcher
@@ -170,15 +216,48 @@ function activateSetup(runtime: Runtime = 'web') {
   })
   const handler = createActivateHandler({
     token,
+    lookupAction: (ticket) => tickets.get(ticket),
     activator,
-    limiter: createRateLimiter({ windowMs: 60_000, limit: 10 }),
+    limiter: createRateLimiter({ windowMs: 60_000, limit }),
     runtime: () => runtime,
     now: () => NOW,
   })
-  return { token, registry, hub, launcher, handler }
+  return { token, tickets, registry, hub, launcher, handler }
 }
 
 describe('createActivateHandler', () => {
+  it('uses one retry budget for a desktop action and its signed capability', async () => {
+    const test = activateSetup('desktop', 2)
+    const raw = test.token.issue({ kind: 'none' })
+    const ticket = `ddnw1.${'a'.repeat(32)}`
+    test.tickets.set(ticket, raw)
+    for (const [key, expected] of [
+      ['ddnw1.unknown', 403],
+      [ticket, 200],
+      [raw, 200],
+      [ticket, 429],
+    ] as const) {
+      const response = new FakeResponse()
+      await test.handler(activationRequest(key), response.asResponse())
+      expect(response.statusCode).toBe(expected)
+      expect(response.body).not.toContain(raw)
+    }
+  })
+
+  it('does not return a click after an uncertain raise with no attached renderer', async () => {
+    const test = activateSetup('desktop')
+    const raw = test.token.issue({ kind: 'session', sessionId: 'session-a' })
+    vi.mocked(test.launcher.open).mockResolvedValueOnce({ ok: false, reason: 'timeout' })
+    const first = new FakeResponse()
+    await test.handler(activationRequest(raw), first.asResponse())
+    expect(first.statusCode).toBe(500)
+    const replay = new FakeResponse()
+    await test.handler(activationRequest(raw), replay.asResponse())
+    expect(replay.statusCode).toBe(409)
+    expect(replay.body).toContain('若目标没有打开，请在 DSH 内手动选择')
+    expect(test.launcher.open).toHaveBeenCalledOnce()
+  })
+
   it('refuses indirect, cross-site or ambiguous activations before reserving the token', async () => {
     const test = activateSetup('desktop')
     const raw = test.token.issue({ kind: 'session', sessionId: 'session-a' })
@@ -219,6 +298,37 @@ describe('createActivateHandler', () => {
     expect(response.statusCode).toBe(200)
     expect(JSON.parse(response.body)).toEqual({ plan: 'opened' })
     expect(test.launcher.open).toHaveBeenCalledWith(`${ORIGIN}/#dsh-notify=session%3Asession-a`)
+  })
+
+  it('charges replay of a spent capability to its token bucket', async () => {
+    const test = activateSetup('web', 2)
+    const raw = test.token.issue({ kind: 'session', sessionId: 'session-a' })
+    const first = new FakeResponse()
+    await test.handler(activationRequest(raw), first.asResponse())
+    expect(first.statusCode).toBe(200)
+    for (const expected of [409, 429]) {
+      const replay = new FakeResponse()
+      await test.handler(activationRequest(raw), replay.asResponse())
+      expect(replay.statusCode).toBe(expected)
+    }
+  })
+
+  it('caps a released capability retry loop per token without using the address bucket', async () => {
+    const test = activateSetup('web', 2)
+    const raw = test.token.issue({ kind: 'none' })
+    const consume = vi.spyOn(test.token, 'consume')
+    const release = vi.spyOn(test.token, 'release')
+    for (const expected of [200, 200, 429]) {
+      const response = new FakeResponse()
+      await test.handler(activationRequest(raw), response.asResponse())
+      expect(response.statusCode).toBe(expected)
+    }
+    expect(consume).toHaveBeenCalledTimes(2)
+    expect(release).toHaveBeenCalledTimes(2)
+    const other = test.token.issue({ kind: 'none' })
+    const response = new FakeResponse()
+    await test.handler(activationRequest(other), response.asResponse())
+    expect(response.statusCode).toBe(200)
   })
 
   it('opens on the host without navigating an attached LAN page', async () => {
@@ -331,7 +441,7 @@ describe('createActivateHandler', () => {
     expect(invalid.statusCode).toBe(403)
   })
 
-  it('returns the reservation when activation throws', async () => {
+  it('keeps the token spent when activation throws', async () => {
     const test = activateSetup()
     const activator = {
       activate: vi.fn(async () => {
@@ -356,7 +466,7 @@ describe('createActivateHandler', () => {
       first.asResponse(),
     )
     expect(first.statusCode).toBe(500)
-    // The token was released: the retry fails the same way, not as a replay.
+    // The activation may have taken effect: the retry is a replay, not a fresh attempt.
     const second = new FakeResponse()
     await handler(
       fakeRequest({
@@ -366,8 +476,9 @@ describe('createActivateHandler', () => {
       }),
       second.asResponse(),
     )
-    expect(second.statusCode).toBe(500)
-    expect(second.body).not.toContain('/token-reused')
+    expect(second.statusCode).toBe(409)
+    expect(second.body).toContain('/token-reused')
+    expect(activator.activate).toHaveBeenCalledTimes(1)
   })
 
   it('rejects a forwarded URL that already opened its target', async () => {
