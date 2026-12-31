@@ -30,7 +30,7 @@ https://github.com/YunAxis/dsh-desktop-notify/security/advisories/new
 
 ## 鉴权模型
 
-- 每条路由显式声明 `anonymous`、`required` 或 `deny`；未知路径拒绝。DSH 0.2.2-rc.2 起宿主在 handler 之前用 `webserver/authorize` 裁决 `auth`；0.2.2-rc.1 没有路由级 `auth` 参数，因此兼容下限是 `0.2.2-rc.2`，上界是 `0.3.1`。
+- 每条路由显式声明 `anonymous`、`required` 或 `deny`；未知路径拒绝。DSH 0.2.2-rc.2 起宿主在 handler 之前用 `webserver/authorize` 裁决 `auth`；0.2.2-rc.1 没有路由级 `auth` 参数，因此兼容下限是 `0.2.2-rc.2`。在原范围 `>=0.2.2-rc.2 <=0.3.1` 之外，仅新增同样支持路由级鉴权的 `0.4.0-rc.1`。
 - OS 入口使用 HMAC-SHA256 令牌：`ddn1.<payload>.<signature>`。payload 绑定目标、受众（origin）、过期时间与随机 id；签名使用常量时间比较。
 - 令牌一次性：`/click`、`/activate` 与原生激活共用一个 `jti` 账本，激活前占用，重放返回 409 `token-reused`。只有在**可以证明没有产生任何用户可见效果**的失败上才归还预留（例如页面断开且不会继续导航、系统启动器在进入子进程前明确失败、桌面端确认没有执行激活）；已经抬起桌面窗口、仍会通过 302 导航、启动器超时或非零退出、启动器子进程产生后报错（`launch-error`）、激活过程抛出异常等结果不确定的情况不归还，按已消费处理。Linux D-Bus 在异步激活结果确认可重试前保留通知 id 到 URL 的映射。预留追加写入 `$DSH_HOME/state/dsh-desktop-notify/consumed.jsonl`（0600，写入后 fsync）并在启动时重放，所以重启前用过的令牌在重启后仍被拒绝；重放时清理过期记录，崩溃留下的半行记录在接收新预留前原子移除，完整坏行保持 fail-closed。压缩日志时临时文件先 fsync，再原子替换并 fsync 父目录；替换失败不会先删除旧日志。失败后存储进入不可用状态，后续预留按 fail-closed 拒绝。有效预留达到 4096 条，或日志不可读、不可写、含损坏的完整行时按 fail-closed 返回 503 `token-store-unavailable`，不淘汰仍有效的记录；恢复方式是修复或删除该日志后重启，删除等于放弃跨重启的重放保护。
 - 令牌密钥保存在 DSH 状态目录，权限 0600；不进入日志、通知、账本或配置。读取时先 `lstat` 拒绝符号链接（含 Windows 重解析点），再按描述符校验设备/文件标识与单一硬链接；POSIX 上还要求当前用户所有且不向组或其他用户开放。状态目录在读密钥前验证，末级目录拒绝链接。曾以宽松权限存放的密钥会轮换，而不是收紧权限后继续使用；对应的旧通知不再有效。Windows 上由状态目录 ACL 承担属主隔离。

@@ -7,7 +7,7 @@ import { isSupportedDshVersion } from '../src/host/compat.ts'
 import { SUPPORTED_DSH_RANGE } from '../src/shared/version.ts'
 
 describe('DSH compatibility range', () => {
-  it('accepts the supported lines, including 0.3 prereleases', () => {
+  it('accepts the existing range and the verified 0.4 release candidate', () => {
     for (const version of [
       '0.2.2-rc.2',
       '0.2.2-rc.5',
@@ -23,6 +23,7 @@ describe('DSH compatibility range', () => {
       '0.3.0',
       '0.3.1-rc.1',
       '0.3.1',
+      '0.4.0-rc.1',
     ]) {
       expect(isSupportedDshVersion(version), version).toBe(true)
     }
@@ -33,7 +34,9 @@ describe('DSH compatibility range', () => {
       '0.2.2-rc.1',
       '0.2.1',
       '0.3.2',
-      '0.4.0-rc.1',
+      '0.4.0-alpha.3',
+      '0.4.0-rc.2',
+      '0.4.0',
       '1.0.0',
       'not-a-version',
       '',
