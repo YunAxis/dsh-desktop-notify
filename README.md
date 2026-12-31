@@ -14,7 +14,7 @@ DDN 为 DSH 会话事件推送桌面通知，并附带快捷跳转和聚焦静�
 
 ## 通知格式
 
-[![通知示例：单元测试任务已完成，导出报告的会话正在等待你选择格式。](docs/images/notification-examples.png)](docs/images/notification-examples.png)
+<p align="center"><a href="docs/images/notification-examples.png"><img src="docs/images/notification-examples.png" width="580" alt="Linux Mint 的 Cinnamon 通知中心截图：DSH 提示登录页修复完成，并询问报表要导出为 Excel 还是 CSV。"></a></p>
 
 | 通知 | 标题 | 正文 |
 | --- | --- | --- |
