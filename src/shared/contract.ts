@@ -335,6 +335,7 @@ export interface AckReport {
  */
 export interface NavigateCommand {
   readonly clickId: string
+  readonly deliveryId?: string
   readonly target: ClickTarget
   readonly deepLink: string
   readonly atMs: number

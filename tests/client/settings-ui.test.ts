@@ -6,6 +6,7 @@ import type { BrowserPreferencesStore } from '../../src/client/browser-preferenc
 import type { ClientContext, SlotRegisterOptions } from '../../src/client/dsh-ctx.ts'
 import { createPagePipeline } from '../../src/client/page-pipeline.ts'
 import { applyKindPatch, type ReactLike, registerSettingsUi } from '../../src/client/settings-ui.ts'
+import { desktopNativeHint } from '../../src/client/settings-ui-copy.ts'
 import {
   deriveFirefoxCompatibility,
   deriveSettingsView,
@@ -78,6 +79,21 @@ const unconfiguredFirefox: FirefoxPrefSnapshot = {
 }
 
 describe('settings status', () => {
+  it('only explains durable clicks on the local Windows desktop and links unavailable notifications to system settings', () => {
+    const local = { access: 'local', native: 'ready' } as const
+    expect(desktopNativeHint(false, local, true)).toBeUndefined()
+    expect(desktopNativeHint(true, null, true)).toBeUndefined()
+    expect(desktopNativeHint(true, { ...local, access: 'remote' }, true)).toBeUndefined()
+    expect(desktopNativeHint(true, { ...local, native: 'blocked' }, true)).toBeUndefined()
+    expect(desktopNativeHint(true, local, false)?.zh).toContain('退出')
+    expect(desktopNativeHint(true, { ...local, native: 'unavailable' }, true)?.zh).toContain(
+      'Windows 设置',
+    )
+    expect(desktopNativeHint(true, { ...local, native: 'unavailable' }, false)?.en).toContain(
+      'reopen',
+    )
+  })
+
   it('reports Firefox management separately from browser permission and host configuration', () => {
     const checking = deriveFirefoxCompatibility(true, null)
     const pending = deriveFirefoxCompatibility(true, unconfiguredFirefox)

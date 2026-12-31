@@ -46,6 +46,8 @@ export interface ToastXmlInput {
    * Windows 11 unpackaged toasts do not deliver one on a real click.
    */
   readonly launch: string | null
+  /** Only the desktop COM identity accepts a non-protocol launch argument. */
+  readonly desktopTicket?: string
   /** Already-validated `file:` URI for the app logo, or `null`. */
   readonly iconSrc?: string | null
 }
@@ -53,7 +55,11 @@ export interface ToastXmlInput {
 /** Build a `ToastGeneric` document, with or without an activation. */
 export function buildToastXml(input: ToastXmlInput): string {
   const activation =
-    input.launch === null ? '' : ` activationType="protocol" launch="${escapeXml(input.launch)}"`
+    input.desktopTicket !== undefined && /^[0-9a-f]{64}$/.test(input.desktopTicket)
+      ? ` activationType="foreground" launch="${input.desktopTicket}"`
+      : input.launch === null
+        ? ''
+        : ` activationType="protocol" launch="${escapeXml(input.launch)}"`
   const icon =
     input.iconSrc === undefined || input.iconSrc === null
       ? ''

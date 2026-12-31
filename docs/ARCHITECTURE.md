@@ -46,9 +46,13 @@ shared <- client
 
 SSE 页按本地或远程运输范围、当前浏览器配置与站点的随机接收端 ID 分组。无 ID 的旧客户端或存储不可用的页面只代表自己；不按 IP、MAC 或 User-Agent 合并。`session` 和 `tab` 静默只在启用聚焦门控的接收端内生效；浏览器未授权、主动关闭或连接不安全不会挡住其他接收端。浏览器路线先排除已静默分组，再按点击可信度、近期聚焦和用户活动选一个页面。点击可信度只用于排序，不证明实际跳转或前台。同一授权配置档案的浏览器接收共享事件，接收端分组不是用户级访问控制。
 
-桌面端优先使用页面级 Notification：点击留在 Electron 的 `dsh-app://app` 页面，页面执行 `openSession`，不会打开浏览器。Electron 在关窗时只 `hide()`，所以页面先请求 `POST /dnotify/raise` 恢复主窗口（Windows 使用固定 PowerShell helper，其他平台使用 `dsh://open`）。桌面端不注册 Service Worker。
+桌面端不注册 Service Worker。页面级 Notification 的点击留在 Electron 的 `dsh-app://app` 页面。关窗时 Electron 可以只隐藏窗口；页面请求 `POST /dnotify/raise` 恢复主窗口，再定位会话。Windows helper 按还原矩形比较最小化窗口，只对最小化窗口执行 `SW_RESTORE`，只有隐藏时才显示；检查前台进程、可见性和最小化状态，失败回退 `dsh://open`。其他平台直接使用该入口。
 
-Windows Desktop 原生 Toast 的 `dsh://open` 只抬窗，不能选择会话，未打包 Toast 可能不投递此协议。Linux D-Bus 的 `ActionInvoked` 回调宿主；Desktop 的原生激活只向通过回环上报的 Desktop 渲染器发送 `navigate`。Web 运行时的 Windows 原生点击通过 `/dnotify/click` 将系统打开的标签重定向到目标，Linux 原生点击由宿主启动目标深链；两者都不向其他浏览器或设备派发 `navigate`。`/dnotify/click` 在 Desktop 返回 `desktop-unsupported`；`/dnotify/activate` 是旧协议入口。深链不携带 DSH 登录凭据。
+Windows 本机桌面运行时选中 Desktop 接收端或原生后备、目标是会话且原生通道开启时，优先使用独立身份 `YunAxis.DSH.DesktopNotify`。先核验本地部署、持久存储、桌面协议及组件注册，在签发后复查静默和接收端。显示前准备失败可走原有路径；已尝试显示时不再跨通道重发。旧身份的 `dsh://open` 仅抬窗，不携带会话参数。
+
+持久通知的 `launch` 是一次性票据摘要。Windows 按用户启动本地 COM 组件，将相应票据原子发布为 `.pending` 后调用固定的 `dsh://open`。宿主用文件事件、启动扫描与桌面连接上报接收点击，等待本机 Desktop 页面，2 分钟后放弃。优先最新有效点击，向同一点击最多投递四次 `navigate`，不再发通知。客户端等会话和工作区列表就绪，只调用一次 `openSession`，核对主视图持有及会话打开状态后回执，15 秒未就绪则报 `not-ready`。同一点击的后续投递只重发已缓存回执。点击处理不依赖上次启动的端口。
+
+Linux D-Bus 的 `ActionInvoked` 回调宿主；Desktop 的原生激活只向通过回环上报的 Desktop 渲染器发送 `navigate`。Web 运行时的 Windows 原生点击通过 `/dnotify/click` 将系统打开的标签重定向到目标，Linux 原生点击由宿主启动目标深链；两者都不向其他浏览器或设备派发 `navigate`。`/dnotify/click` 在 Desktop 返回 `desktop-unsupported`；`/dnotify/activate` 是旧协议入口。深链不携带 DSH 登录凭据。
 
 Windows 原生展示要求 AUMID 可用；兼容协议 `dsh-notify:` 注册失败不阻断展示。`/status` 报告 `identity`、`setting`、`launch` 与最近的失败阶段。激活 URL 无法表示或已知 `dsh://open` 不可用时，Toast 仍可显示，但没有可点击目标。协议的注册与注销在进程内串行执行。固定 PowerShell 脚本经 UTF-8 标准输入接收期望命令；注册后直接核对原始 `REG_SZ` 值，不解析 `reg.exe` 的本地化回读文本；注销前逐字核对原始 `Owner` 和命令值，缺失、不匹配或无法验证时不删除。注册与注销使用同一命令表示，普通 Unicode 和单引号路径保持原样，双引号、`%` 或控制字符路径不进入注册。只有最终点击目标为 HTTP 回环 `/dnotify/click` 时才更新 `activate-port`，其他通知不改变记录，已显示的通知仍可使用原端口。端口写入按更新代次串行化，旧写入失败不会取消更新的值，同一值失败后下次请求会重试，关闭会取消尚未开始的写入并等待在途写入。
 
@@ -62,7 +66,7 @@ Ralph 循环和时间线使用各自的逐项开关和静默档，不受 `active
 
 跨插件联动通知不新增逐项配置。ChatGPT 重登提醒只在对应凭据记录或引用变动后，通过一个已认证、支持核验的通知连接询问账号插件的现有状态。同步时序允许一次延时复查；没有连接、回执过期或状态无法确认时不补发，不常驻轮询。只有账号插件明确报告登录失效或绑定的登录资料已丢失才提醒。同一次失效在宿主进程内只报一次，不做聚焦静默；手动解绑、尚未登录和暂时性故障不提醒。`chatgpt-check` 不进入背压队列；`POST /dnotify/chatgpt-relogin-report` 要求已认证所有者、同源请求与客户端头，只接受同一存活连接持有的限时一次性编号。回执只包含校验编号、页面、失效代码及同步时间，不读取或转发凭据。重登提醒在客户端通过 `pluginNavigation.openBundle('dsh-chatgpt-sub')` 打开该插件详情，缺少详情接口或调用报错时回退到插件列表。此固定目标不对外开放；Windows Desktop 的原生通知仍只抬窗。
 
-原生通知统一渲染 DeepSeek 官方蓝的大肥鱼图标（`assets/deepseek-whale.png`；Windows 用 `appLogoOverride`，Linux 用 `app_icon`）并请求系统提示音（Windows `Notification.Default`，Linux `sound-name`，浏览器通知不再静默）。DSH 正常关闭时，若本进程显示过 Toast，宿主调用 `ToastNotificationManager.History.Clear` 清空本应用的 toast 历史（3 秒上限，失败只记调试日志），并通过 `bye: shutdown` 让页面关闭页面级与 Service Worker 通知；异常终止与 Linux 通知历史由平台决定，插件不处理。被引用到正文的模型输出会先去掉 Markdown 标记，再取首段。
+原生通知沿用 `assets/deepseek-whale.png`（Windows 用 `appLogoOverride`，Linux 用 `app_icon`）并请求系统提示音。DSH 正常关闭时，只对已使用的旧 `DSH` 身份调用 `ToastNotificationManager.History.Clear`（3 秒上限），通过 `bye: shutdown` 关闭页面级与 Service Worker 通知。桌面会话专用身份的通知及未消费票据跨重启保留，签发有效期最长 72 小时，保留最近 128 项，系统可提前清除通知。显式卸载路由负责注销自有身份和清理票据。被引用到正文的模型输出会先去掉 Markdown 标记，再取首段。
 
 插件页将「当前浏览器配置」的权限与「宿主配置」分开。每个页面共享一个事件驱动的权限观察器；`PermissionStatus.change`、返回页面与获得焦点时重读浏览器实际权限。用户手势才可申请授权；同时申请只启动一次。同一页面最多一个提示弹窗，权限变化原位更新；同一来源和浏览器配置的关闭提示选择在 24 小时内共享并随 live 状态变化失效，不作为授权证据。局域网 HTTP 上报为 `insecure`，不申请权限、不注册工作线程。
 
@@ -125,7 +129,7 @@ Web 的服务工作线程后备使用 `/dnotify/` 专用作用域，不接管 DS
 5. `src` 不使用轮询：`setInterval` 为零，定时器均为可取消的单次定时器；presence 心跳由 SSE keepalive 驱动，不新增定时器。
 6. domain 不依赖 IO、框架或三方包。
 7. 日志与账本不包含令牌、Cookie 或通知正文。
-8. 桌面端不注册 Service Worker；页面级点击通过 `POST /dnotify/raise` 唤起隐藏的 Electron 窗口（Windows 用窗口句柄 helper，其他平台用 `dsh://open`），再执行 `openSession`。Windows 原生 Toast 仍只能抬窗，不能选择会话，未打包 Toast 对 `dsh://open` 的投递尚未在 Windows 客户端验证；Linux D-Bus 的 `ActionInvoked` 直接回调宿主，Windows Toast 的 `/click` 在桌面端返回 `desktop-unsupported`。
+8. 桌面端不注册 Service Worker。Windows 的持久会话入口独立于 Web 点击 URL，Linux D-Bus 的 `ActionInvoked` 直接回调宿主。`/click` 在桌面端返回 `desktop-unsupported`。
 9. 对外 API 只经 `notifier.enqueue` 投递，不新增第二条通道或重试路径。
 10. OS 入口令牌一次性；重放不产生第二次激活。Windows Toast 的 helper 进程有并发与排队上限；超时但未确认退出时，暂停启动后继进程。Linux 通知服务换代时失效其旧点击映射。
 

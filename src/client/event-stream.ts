@@ -105,7 +105,10 @@ export function parseNavigate(
   }
   const target = parseTarget(value.target)
   if (target?.kind !== 'session' && target?.kind !== 'page') return null
-  return { clickId: value.clickId, target, deepLink: value.deepLink, atMs: value.atMs }
+  const command = { clickId: value.clickId, target, deepLink: value.deepLink, atMs: value.atMs }
+  if (value.deliveryId === undefined) return command
+  if (typeof value.deliveryId !== 'string' || !isDeliveryId(value.deliveryId)) return null
+  return { ...command, deliveryId: value.deliveryId }
 }
 
 function parseHello(value: unknown, expectedPageId: string): HelloData | null {

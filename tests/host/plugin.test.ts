@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 苏拾柒 and 沐云Mvyvn
 
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, readdir, rename, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { compose } from '../../src/host/composition.ts'
 import { parseConfig } from '../../src/host/config.ts'
+import { DesktopInbox } from '../../src/host/desktop-inbox.ts'
 import { asHostContext, type HostContext, type WebRouteLike } from '../../src/host/dsh.ts'
 import type { NotificationBackend } from '../../src/host/native/backend.ts'
 import { selectBackend } from '../../src/host/native/select.ts'
@@ -334,6 +335,116 @@ describe('plugin load', () => {
 })
 
 describe('composition', () => {
+  it('hands a desktop click across a real host teardown, changed port, SSE attachment and acknowledged navigation', async () => {
+    const dir = await home()
+    const directory = join(dir, 'state', 'dsh-desktop-notify', 'desktop-clicks')
+    const services = { profileContext: { name: 'desktop' } }
+    const show = vi.fn<NotificationBackend['show']>().mockResolvedValue({ ok: true })
+    const unregisterDesktop = vi.fn(async () => true)
+    vi.mocked(selectBackend).mockReturnValue({
+      kind: 'win32-toast',
+      probe: async () => true,
+      prepareDesktop: async () => true,
+      unregisterDesktop,
+      show,
+      dispose: async () => undefined,
+    })
+    const test = harness(dir, services)
+    const original = await compose(test.ctx, parseConfig({}))
+    const target = { kind: 'session', sessionId: 'session-b' } as const
+    try {
+      await original.notifier.notify({ ...NATIVE_INTENT, target })
+    } finally {
+      await original.dispose()
+      test.disposeAll()
+    }
+    expect(unregisterDesktop).not.toHaveBeenCalled()
+    const ticket = show.mock.calls[0]?.[0].desktopTicket
+    expect(ticket).toMatch(/^[0-9a-f]{64}$/)
+    await rename(join(directory, `${ticket}.ticket`), join(directory, `${ticket}.pending`))
+    const next = harness(dir, services, 'http://127.0.0.1:2843')
+    const restarted = await compose(next.ctx, parseConfig({}))
+    const peer = { id: 'owner-peer', principal: { kind: 'owner' } } as const
+    const headers = { host: 'localhost', 'x-ddn-client': '1', 'content-type': 'application/json' }
+    try {
+      const events = next.routes.find((r) => r.path === '/dnotify/events')
+      const ack = next.routes.find((r) => r.path === '/dnotify/ack')
+      if (!events || !ack) throw new Error('Missing notification route')
+      const stream = new FakeResponse()
+      await events.handler(
+        fakeRequest({ url: `${events.path}?pageId=${REPORT_PAGE_ID}`, headers }),
+        stream.asResponse(),
+        peer,
+      )
+      expect(stream.body).not.toContain('event: navigate')
+      await reportPage(next, { runtime: 'desktop' })
+      await vi.waitFor(() => expect(stream.body).toContain('event: navigate'))
+      const command = JSON.parse(/event: navigate\ndata: ([^\n]+)/.exec(stream.body)?.[1] ?? '{}')
+      expect(command.target).toEqual(target)
+      expect(command.deepLink).toContain(':2843/')
+      expect(stream.body).not.toContain(ticket)
+      const body = JSON.stringify({
+        clickId: command.clickId,
+        deliveryId: command.deliveryId,
+        entry: 'desktop',
+        targetKind: 'session',
+        result: 'navigated',
+      })
+      for (const h of [{ ...headers, 'x-forwarded-for': '192.0.2.1' }, headers, headers]) {
+        const response = new FakeResponse()
+        await ack.handler(
+          fakeRequest({ url: ack.path, method: 'POST', headers: h, body }),
+          response.asResponse(),
+          peer,
+        )
+        if ('x-forwarded-for' in h) expect((await statusOf(next)).recentClicks).toHaveLength(0)
+      }
+      expect((await statusOf(next)).recentClicks).toMatchObject([
+        { entry: 'desktop', result: 'navigated', pageId: REPORT_PAGE_ID },
+      ])
+      await vi.waitFor(async () => expect(await readdir(directory)).toEqual([]))
+      expect(show).toHaveBeenCalledTimes(1)
+    } finally {
+      await restarted.dispose()
+      next.disposeAll()
+    }
+  })
+
+  it('reports incomplete removal if the desktop inbox cannot be cleared', async () => {
+    vi.mocked(selectBackend).mockReturnValue({
+      kind: 'win32-toast',
+      probe: async () => true,
+      prepareDesktop: async () => true,
+      unregisterDesktop: async () => true,
+      show: async () => ({ ok: true }),
+      dispose: async () => undefined,
+    })
+    const test = harness(await home(), { profileContext: { name: 'desktop' } })
+    const composition = await compose(test.ctx, parseConfig({}))
+    const clear = vi.spyOn(DesktopInbox.prototype, 'clear').mockRejectedValueOnce(new Error('busy'))
+    try {
+      const route = test.routes.find((r) => r.path === '/dnotify/uninstall-windows')
+      if (!route) throw new Error('Missing uninstall route')
+      const response = new FakeResponse()
+      await route.handler(
+        fakeRequest({
+          url: route.path,
+          method: 'POST',
+          headers: { host: 'localhost', 'content-type': 'application/json', 'x-ddn-client': '1' },
+          body: '{"confirm":true}',
+        }),
+        response.asResponse(),
+        { id: 'owner', principal: { kind: 'owner' } },
+      )
+      expect(clear).toHaveBeenCalledTimes(1)
+      expect(JSON.parse(response.body)).toEqual({ removed: false })
+    } finally {
+      clear.mockRestore()
+      await composition.dispose()
+      test.disposeAll()
+    }
+  })
+
   it('uses the live focus gate default for report acknowledgements and focused delivery', async () => {
     const { probe, show } = mockNativeBackend()
     const test = harness(await home())

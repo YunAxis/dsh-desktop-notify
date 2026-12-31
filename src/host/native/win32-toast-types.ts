@@ -52,6 +52,12 @@ export interface Win32PortIo {
 
 /** Construction seams; production normally relies on the defaults. */
 export interface Win32ToastOptions {
+  /** Supplied only by a Windows Desktop host with persistent local storage. */
+  readonly desktop?: {
+    readonly executable: string
+    readonly directory: string
+    readonly icon: string
+  }
   /** Defaults to `process.platform`. */
   readonly platform?: NodeJS.Platform
   /** Defaults to a `spawn`-based runner with a hard timeout. */

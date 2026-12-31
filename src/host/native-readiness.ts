@@ -20,6 +20,7 @@ const BACKEND_FAILURES = new Set([
   'helper-unavailable',
   'no-address',
   'registration-failed',
+  'toast-disabled',
   'toast-error',
   'unsupported-platform',
 ])
@@ -66,7 +67,11 @@ export function createNativeReadiness(backend: NotificationBackend | null, now: 
   }
 
   return {
-    snapshot: () => observation,
+    // The desktop identity can be disabled independently of legacy toasts.
+    snapshot: (): NativeObservation =>
+      backend?.desktopAlertsDisabled?.()
+        ? { state: 'unavailable', reason: 'toast-disabled' }
+        : observation,
     ensureAvailable(): Promise<BackendResult> {
       if (backend === null) return Promise.resolve(MISSING)
       if (pendingProbe !== undefined) return pendingProbe

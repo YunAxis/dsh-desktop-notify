@@ -26,6 +26,8 @@ export interface SwitchProps {
 export interface RowProps {
   readonly react: ReactLike
   readonly label: string
+  readonly hint?: string
+  readonly descriptionId?: string
   readonly control?: unknown
   readonly right?: unknown
   readonly disabled: boolean
@@ -117,7 +119,18 @@ export function Row(props: RowProps): unknown {
       className: 'ddn-row',
       'data-ddn-disabled': props.disabled ? 'true' : 'false',
     },
-    React.createElement('span', { className: 'ddn-row__label' }, props.label),
+    React.createElement(
+      'span',
+      { className: 'ddn-row__label' },
+      props.label,
+      props.hint
+        ? React.createElement(
+            'span',
+            { className: 'ddn-row__hint', id: props.descriptionId },
+            props.hint,
+          )
+        : null,
+    ),
     React.createElement(
       'div',
       { className: 'ddn-row__control' },

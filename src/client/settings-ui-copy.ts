@@ -6,11 +6,30 @@
 import { FIREFOX_NOTIFICATION_PREF } from '../shared/contract.ts'
 import type { NotificationKind, SilenceMode } from '../shared/kinds.ts'
 import type { LocalizedText } from './dsh-ctx.ts'
+import type { PagePipelineSnapshot } from './page-pipeline.ts'
 import type { PermissionState } from './permission-state.ts'
 
 export const ACTIVE_INTEGRATIONS_LABEL: LocalizedText = {
   zh: '主动联动',
   en: 'Active integrations',
+}
+
+/** Only promise a return path where the local desktop lane can be used. */
+export function desktopNativeHint(
+  windowsDesktop: boolean,
+  host: PagePipelineSnapshot['host'],
+  enabled: boolean,
+): LocalizedText | undefined {
+  if (!windowsDesktop || host?.access !== 'local' || host.native === 'blocked') return
+  if (enabled && host.native === 'unavailable')
+    return {
+      zh: '请检查「Windows 设置 → 系统 → 通知 → DeepSeek Harness」是否已开启。',
+      en: 'Check Windows Settings → System → Notifications → DeepSeek Harness.',
+    }
+  return {
+    zh: '开启后，即使已退出 DSH，也能从通知中心点击新发的提醒返回对应会话。',
+    en: 'Enable this to reopen DSH at the right session from new notifications, even after quitting.',
+  }
 }
 
 export const SETTINGS_COPY = {

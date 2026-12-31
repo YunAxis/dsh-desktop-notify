@@ -6,6 +6,16 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 ## [Unreleased]
 
+### Changed
+
+- The manifest and startup check now accept DSH `0.4.0-rc.1` in addition to `>=0.2.2-rc.2 <=0.3.1`. Cordis listener types use object options only.
+
+### Fixed
+
+- Local Windows Desktop session toasts use a per-user activation callback so clicks in Notification Center can reopen DSH and select the session after shutdown. The renderer waits for workspace readiness and acknowledges the selected session. Previously issued notifications keep their original behavior.
+- The Windows helper now checks which process actually owns the foreground before reporting success, and chooses minimized windows by their restored size.
+- On Windows, notification clicks no longer restore an already visible desktop window to normal size. Only minimized windows use `SW_RESTORE`; hidden windows are shown at their current size.
+
 ## [3.0.0-rc.10] - 2026-12-20
 
 ### Added

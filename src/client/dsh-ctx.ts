@@ -18,6 +18,7 @@ export interface SnapshotStore<T> {
 
 /** The session list snapshot; newer DSH builds project retention onto each row. */
 export interface SessionListStateLike {
+  readonly phase?: 'pending' | 'ready'
   readonly ids: readonly string[]
   /** `ids` rows by id; `retainedBy` is absent when the row has no owner. */
   readonly byId?: Readonly<

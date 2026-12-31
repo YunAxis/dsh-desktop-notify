@@ -11,7 +11,7 @@ import type { LoggerLike } from '../../src/host/dsh.ts'
 import { buildDeepLink, type DeepLink } from '../../src/host/entry-url.ts'
 import { Metrics } from '../../src/host/metrics.ts'
 import type { NotificationBackend } from '../../src/host/native/backend.ts'
-import { createNotifier, type NativePort } from '../../src/host/notifier.ts'
+import { createNotifier, type NativePort, type NotifierDeps } from '../../src/host/notifier.ts'
 import { PageRegistry } from '../../src/host/page-registry.ts'
 import type { SseHub } from '../../src/host/sse-channel.ts'
 import { createTokenService } from '../../src/host/token.ts'
@@ -53,6 +53,7 @@ function setup(
   overrides: Partial<PluginConfig> = {},
   iconPath: string | null = null,
   log: LoggerLike = logger,
+  desktop?: NotifierDeps['desktop'],
 ) {
   let current = runtime
   let nowMs = NOW
@@ -91,6 +92,7 @@ function setup(
   const metrics = new Metrics()
   let disposed = false
   const notifier = createNotifier({
+    ...(desktop ? { desktop } : {}),
     isDisposed: () => disposed,
     registry,
     hub,
@@ -139,6 +141,83 @@ function attach(registry: PageRegistry, sessionId: string | null, focused = true
     true,
   )
 }
+
+describe('durable Windows desktop delivery', () => {
+  function local(runtime: Runtime = 'desktop', native = true, focused = false) {
+    const desktop = {
+      issue: vi.fn(async (): Promise<string | null> => 'a'.repeat(64)),
+      discard: vi.fn(),
+    }
+    const test = setup(runtime, { native }, null, logger, desktop)
+    test.registry.attach(pageId, true)
+    test.registry.report(
+      pageId,
+      { seq: 1, focused, visibility: 'visible', sessionId: 'session-a', path: '/', runtime },
+      true,
+    )
+    return { ...test, desktop }
+  }
+
+  it('promotes only a selected local desktop session to one durable toast', async () => {
+    const t = local()
+    expect(await t.notifier.notify(intent)).toEqual({ lane: 'native', delivered: true })
+    expect(t.desktop.issue).toHaveBeenCalledWith(intent.target)
+    expect(t.backend.show).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ desktopTicket: 'a'.repeat(64), activationUrl: null }),
+    )
+    expect(t.hub.sendDelivery).not.toHaveBeenCalled()
+    expect(t.ensureAvailable).not.toHaveBeenCalled()
+    expect(t.metrics.snapshot().native).toBe(1)
+  })
+
+  it('retains the selected browser lane if registration or ticket storage failed before show', async () => {
+    const t = local()
+    t.desktop.issue.mockResolvedValueOnce(null).mockRejectedValueOnce(new Error('storage'))
+    for (let i = 0; i < 2; i++)
+      expect(await t.notifier.notify(intent)).toEqual({ lane: 'browser', delivered: true })
+    expect(t.hub.sendDelivery).toHaveBeenCalledTimes(2)
+    expect(t.backend.show).not.toHaveBeenCalled()
+  })
+
+  it('does not promote muted, remote, web, disabled-native or non-session deliveries', async () => {
+    const remote = local()
+    remote.fallbackBlocked.mockReturnValue(true)
+    for (const t of [local('web'), local('desktop', false), local('desktop', true, true), remote]) {
+      expect((await t.notifier.notify(intent)).lane).not.toBe('native')
+      expect(t.desktop.issue).not.toHaveBeenCalled()
+    }
+    const t = local()
+    expect((await t.notifier.notify({ ...intent, target: { kind: 'none' } })).lane).toBe('browser')
+    expect(t.desktop.issue).not.toHaveBeenCalled()
+  })
+
+  it('rechecks local scope after preparation and never duplicates an uncertain show', async () => {
+    const t = local()
+    t.desktop.issue.mockImplementationOnce(async () => {
+      t.fallbackBlocked.mockReturnValue(true)
+      return 'a'.repeat(64)
+    })
+    await t.notifier.notify(intent)
+    expect(t.backend.show).not.toHaveBeenCalled()
+    expect(t.desktop.discard).toHaveBeenCalledWith('a'.repeat(64))
+    const other = local()
+    other.backend.show.mockResolvedValueOnce({ ok: false, reason: 'toast-timeout' })
+    expect((await other.notifier.notify(intent)).delivered).toBe(false)
+    expect(other.hub.sendDelivery).not.toHaveBeenCalled()
+    expect(other.desktop.discard).not.toHaveBeenCalled()
+  })
+
+  it('also queues a durable click when no page is connected', async () => {
+    const t = local()
+    t.registry.detach(pageId)
+    expect(t.notifier.enqueue(intent)).toMatchObject({ queued: true, lane: 'native' })
+    await vi.waitFor(() =>
+      expect(t.backend.show).toHaveBeenCalledWith(
+        expect.objectContaining({ desktopTicket: 'a'.repeat(64) }),
+      ),
+    )
+  })
+})
 
 describe('createNotifier', () => {
   it('delivers the relogin integration regardless of focus and external API settings', async () => {

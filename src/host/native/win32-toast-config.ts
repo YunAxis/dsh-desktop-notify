@@ -14,6 +14,10 @@ import { LIMITS } from '../../shared/contract.ts'
 /** HKCU key that gives the unpackaged process a display identity. */
 export const APP_ID = 'DSH'
 
+/** Separate from ephemeral /click toasts: preserve these across Desktop restarts. */
+export const DESKTOP_APP_ID = 'YunAxis.DSH.DesktopNotify'
+export const DESKTOP_HISTORY_MS = 72 * 60 * 60 * 1000
+
 /** Name shown above a toast; changing it does not change the history identity. */
 export const APP_DISPLAY_NAME = 'DeepSeek Harness'
 

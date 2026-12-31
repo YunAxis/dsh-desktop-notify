@@ -31,6 +31,7 @@ import { isSupportedDshVersion } from './compat.ts'
 import { type PluginConfig, readKindSetting } from './config.ts'
 import { consumedLogPath } from './consumed-store.ts'
 import { currentRuntime, runtimeFromProfile } from './desktop.ts'
+import { DesktopInbox } from './desktop-inbox.ts'
 import type { HostContext, LoggerLike } from './dsh.ts'
 import { buildDeepLink, type DeepLink } from './entry-url.ts'
 import { createFirefoxPrefManager } from './firefox-pref.ts'
@@ -229,10 +230,19 @@ export async function compose(ctx: HostContext, config: PluginConfig): Promise<C
     })
   }
   const nativeActivation = createNativeActivation({ token, activator, log: logger, recordClick })
+  const desktopConfig =
+    !secretResult.degraded && (profileRuntime ?? process.env.DSH_PROFILE) === 'desktop'
+      ? {
+          executable: join(root, 'lib', 'desktop-activator.exe'),
+          directory: join(stateDir, 'desktop-clicks'),
+          icon: notificationIconPath(root),
+        }
+      : undefined
   // Select the backend even when `native` starts false: the setting is live, so
   // enabling it later must not require a remount. The notifier still checks the
   // current value before showing anything.
   const backend: NotificationBackend | null = selectBackend({
+    desktop: desktopConfig,
     activationOrigin: () => ctx.webServer.getOrigin(),
     onActivate: (url) =>
       nativeActivation(url).catch((error: unknown) => {
@@ -257,8 +267,58 @@ export async function compose(ctx: HostContext, config: PluginConfig): Promise<C
   }
   let disposed = false
   const issuedDeliveries = new IssuedDeliveries()
+  const inbox =
+    desktopConfig && backend?.kind === 'win32-toast' && backend.prepareDesktop
+      ? new DesktopInbox({
+          directory: desktopConfig.directory,
+          secret: secretResult.secret,
+          now,
+          registry,
+          deepLink,
+          issued: issuedDeliveries,
+          record: recordClick,
+          send: (page, command) => hub.sendNavigate(page, command),
+          warn: (reason) => logger.warn({ reason }, 'desktop.click-unavailable'),
+        })
+      : undefined
+  let desktopEnabled = false
+  if (inbox) {
+    try {
+      await inbox.start()
+      desktopEnabled = true
+    } catch {
+      await inbox.dispose()
+      logger.warn({ reason: 'storage-unavailable' }, 'desktop.click-unavailable')
+    }
+  }
+  const prepareDesktop = async (): Promise<boolean> => {
+    if (
+      !desktopEnabled ||
+      disposed ||
+      !config.native ||
+      runtime() !== 'desktop' ||
+      nativeFallbackBlocked()
+    )
+      return false
+    return (await backend?.prepareDesktop?.()) === true
+  }
+  const desktopPageReady = (): void => {
+    if (!desktopEnabled || !registry.hasAttachedDesktopPage()) return
+    inbox?.wake()
+    void prepareDesktop().catch(() =>
+      logger.warn({ reason: 'registration-failed' }, 'desktop.click-unavailable'),
+    )
+  }
   const notifier = createNotifier({
     isDisposed: () => disposed,
+    ...(inbox
+      ? {
+          desktop: {
+            issue: async (target) => ((await prepareDesktop()) ? inbox.issue(target) : null),
+            discard: (ticket) => inbox.discard(ticket),
+          },
+        }
+      : {}),
     registry,
     hub,
     token,
@@ -362,11 +422,26 @@ export async function compose(ctx: HostContext, config: PluginConfig): Promise<C
       now,
     }),
     'uninstall-windows': createUninstallWindowsHandler({
-      unregister: async () => (await backend?.unregister?.()) === true,
+      unregister: async () => {
+        desktopEnabled = false
+        const legacy = await backend?.unregister?.()
+        if (!inbox) return legacy === true
+        const desktop = await backend?.unregisterDesktop?.()
+        try {
+          await inbox.clear()
+          return desktop === true
+        } catch {
+          logger.warn({ reason: 'cleanup-failed' }, 'desktop.click-unavailable')
+          return false
+        }
+      },
     }),
     sw: createSwHandler(swLoader, logger),
     events: createEventsHandler(registry, hub, {
-      onAttached: () => startupReporter.pageAttached(),
+      onAttached: () => {
+        startupReporter.pageAttached()
+        desktopPageReady()
+      },
       wantsMarketReport: () => startupReporter.wantsMarketReport(),
     }),
     'pages-report': createPageReportHandler({
@@ -375,7 +450,10 @@ export async function compose(ctx: HostContext, config: PluginConfig): Promise<C
       now,
       logger,
       nativeState,
-      onAttachedReport: () => startupReporter.pageReported(),
+      onAttachedReport: () => {
+        startupReporter.pageReported()
+        desktopPageReady()
+      },
     }),
     click: createClickHandler({
       token,
@@ -399,6 +477,10 @@ export async function compose(ctx: HostContext, config: PluginConfig): Promise<C
       logger,
       isIssuedDelivery: (deliveryId) => issuedDeliveries.has(deliveryId),
       onAck: (ack) => {
+        if (ack.entry === 'desktop') {
+          inbox?.ack(ack)
+          return
+        }
         recordClick({
           clickId: ack.clickId,
           entry: ack.entry,
@@ -471,9 +553,9 @@ export async function compose(ctx: HostContext, config: PluginConfig): Promise<C
       chatGptRelogin.dispose()
       startupReporter.dispose()
       hub.closeAll('shutdown')
-      // A normal shutdown is the only moment this process can remove its
-      // notifications from the OS history; the host allows five seconds for
-      // the whole disposal and the backend bounds its own call.
+      await inbox?.dispose()
+      // Only ephemeral notifications are cleared. Desktop COM history and
+      // its tickets must outlive the process so the OS can start a new one.
       try {
         const cleared = await backend?.clearHistory?.()
         if (cleared === false) logger.debug({}, 'native.history-clear-failed')

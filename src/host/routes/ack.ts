@@ -15,7 +15,14 @@ import { type AckReport, LIMITS } from '../../shared/contract.ts'
 import type { LoggerLike, PeerScope, WebRouteLike } from '../dsh.ts'
 import type { RateLimiter } from '../rate-limit.ts'
 import { parseAck } from '../validation.ts'
-import { isJsonContentType, parseJson, readBoundedBody, sendEmpty, sendProblem } from './http.ts'
+import {
+  isDirectHostRequest,
+  isJsonContentType,
+  parseJson,
+  readBoundedBody,
+  sendEmpty,
+  sendProblem,
+} from './http.ts'
 
 /** How many click ids are remembered for idempotency. */
 const DEDUPE_LIMIT = 256
@@ -80,6 +87,13 @@ export function createAckHandler(deps: AckDeps): WebRouteLike['handler'] {
     }
     if (deps.isIssuedDelivery !== undefined && !deps.isIssuedDelivery(parsed.value.deliveryId)) {
       deps.logger.debug({ route: 'ack', reason: 'delivery-unknown' }, 'ack.ignored')
+      sendEmpty(res, 204)
+      return
+    }
+    if (
+      parsed.value.entry === 'desktop' &&
+      (peer?.principal.kind !== 'owner' || !isDirectHostRequest(req))
+    ) {
       sendEmpty(res, 204)
       return
     }

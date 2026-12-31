@@ -21,7 +21,9 @@
 import {
   closeSync,
   constants,
+  fstatSync,
   fsyncSync,
+  lstatSync,
   mkdirSync,
   openSync,
   readFileSync,
@@ -91,6 +93,34 @@ function writeAll(handle: number, text: string): void {
   }
 }
 
+/** The journal is private to this instance; never read or append through a link. */
+function openJournal(path: string, append: boolean): number {
+  const before = lstatSync(path, { throwIfNoEntry: false })
+  if (before && (!before.isFile() || before.nlink !== 1)) throw new Error('invalid journal')
+  const operation = append ? constants.O_WRONLY | constants.O_APPEND : constants.O_RDONLY
+  const create = append && !before ? constants.O_CREAT | constants.O_EXCL : 0
+  const handle = openSync(
+    path,
+    operation | create | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
+    0o600,
+  )
+  try {
+    const info = fstatSync(handle)
+    if (
+      !info.isFile() ||
+      info.nlink !== 1 ||
+      (!before && !append) ||
+      (before && (before.ino !== info.ino || before.dev !== info.dev))
+    ) {
+      throw new Error('journal changed')
+    }
+    return handle
+  } catch (error) {
+    closeSync(handle)
+    throw error
+  }
+}
+
 let temporaryCounter = 0
 
 /** Reservations, optionally journaled next to the signing key. */
@@ -156,7 +186,12 @@ export class ConsumedStore {
   private replay(): void {
     let text: string
     try {
-      text = readFileSync(this.path as string, 'utf8')
+      const handle = openJournal(this.path as string, false)
+      try {
+        text = readFileSync(handle, 'utf8')
+      } finally {
+        closeSync(handle)
+      }
     } catch (error) {
       if (errorCode(error) === 'ENOENT') return
       this.unusable = true
@@ -208,7 +243,7 @@ export class ConsumedStore {
     let handle: number | undefined
     try {
       mkdirSync(directory, { recursive: true, mode: 0o700 })
-      handle = openSync(path, 'a', 0o600)
+      handle = openJournal(path, true)
       writeAll(handle, `${line}\n`)
       fsyncSync(handle)
       // The first record may also have created the journal's directory entry.

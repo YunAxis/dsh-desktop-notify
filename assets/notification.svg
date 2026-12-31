@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 36 36" fill="none">
+  <defs>
+    <linearGradient id="notification-bell" x1="11" y1="7" x2="23" y2="29" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#65BFFF"/>
+      <stop offset="1" stop-color="#445DE2"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#notification-bell)" d="M16 8a2 2 0 1 1 4 0v.45A7.5 7.5 0 0 1 25.5 16c0 3.15.6 4.55 2.25 6.35A1.6 1.6 0 0 1 26.55 25H9.45a1.6 1.6 0 0 1-1.2-2.65C9.9 20.55 10.5 19.15 10.5 16A7.5 7.5 0 0 1 16 8.45ZM14.8 26.8h6.4a3.2 3.2 0 0 1-6.4 0Z"/>
+</svg>

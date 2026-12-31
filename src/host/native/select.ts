@@ -13,10 +13,12 @@
 import type { NotificationBackend } from './backend.ts'
 import { createLinuxDbusBackend } from './linux-notify.ts'
 import { createWin32ToastBackend, windowsActivationPortFile } from './win32-toast.ts'
+import type { Win32ToastOptions } from './win32-toast-types.ts'
 
 /** Inputs the selection needs from the composition root. */
 export interface SelectBackendOptions {
   readonly platform?: NodeJS.Platform
+  readonly desktop?: Win32ToastOptions['desktop']
   /**
    * Linux only: receives the opaque activation URL of an accepted click and
    * optionally resolves whether a later click may retry the same URL.
@@ -40,6 +42,7 @@ export function selectBackend(options: SelectBackendOptions = {}): NotificationB
     const portFile = windowsActivationPortFile()
     return createWin32ToastBackend({
       platform,
+      ...(options.desktop ? { desktop: options.desktop } : {}),
       ...(portFile === null ? {} : { portFile }),
       ...(options.activationOrigin === undefined
         ? {}

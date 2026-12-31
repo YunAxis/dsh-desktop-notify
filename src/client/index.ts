@@ -21,6 +21,8 @@ import { makePageId } from '../shared/ids.ts'
 import { createBrowserPreferences } from './browser-preferences.ts'
 import { confirmChatGptRelogin } from './chatgpt-relogin.ts'
 import { readDeepLink, withoutDeepLink } from './deeplink.ts'
+import { registerDesktopFeedback } from './desktop-feedback.ts'
+import { createDesktopNavigation } from './desktop-navigation.ts'
 import { asClientContext, type SessionsLike, serviceOf } from './dsh-ctx.ts'
 import { createEventStream } from './event-stream.ts'
 import { isFirefoxOnWindows } from './firefox-pref.ts'
@@ -84,6 +86,22 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
   const pageId = makePageId()
   const sessions = serviceOf<SessionsLike>(ctx, 'sessions')
   const navigation = createNavigationQueue(ctx)
+  const feedback =
+    runtime === 'desktop' && ui ? registerDesktopFeedback(ctx, ui.react as ReactLike) : undefined
+  const desktop =
+    runtime === 'desktop'
+      ? createDesktopNavigation(
+          ctx,
+          () => {
+            // Supersede a legacy click still waiting for service registration.
+            navigation.dispatch({ kind: 'none' })
+            feedback?.(null)
+            raiseDesktopWindow()
+          },
+          postAck,
+          feedback,
+        )
+      : undefined
 
   const firefoxWindows = runtime === 'web' && isFirefoxOnWindows()
   let refreshPresence: () => void = () => undefined
@@ -190,6 +208,7 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
       }, 120)
     },
     onActivate: (delivery, clickId) => {
+      desktop?.cancel()
       navigation.dispatch(delivery.target, (outcome) => {
         postAck({
           clickId,
@@ -286,6 +305,11 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
       )
     },
     onNavigate: (command) => {
+      if (desktop && command.deliveryId !== undefined && command.target.kind === 'session') {
+        desktop.dispatch(command.clickId, command.deliveryId, command.target.sessionId)
+        return
+      }
+      desktop?.cancel()
       raiseDesktopWindow()
       navigation.dispatch(command.target)
     },
@@ -313,6 +337,7 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
   ctx.effect(
     () => () => {
       disposed = true
+      desktop?.dispose()
       navigation.dispose()
       presence.dispose()
       receiver.dispose()
@@ -340,9 +365,8 @@ export async function presentDelivery(
 ): Promise<void> {
   // A newer local opt-out wins even if the host queued the delivery earlier.
   if (!enabled()) return
-  // The page path keeps the click handler in the page. On desktop this is the
-  // only path that can avoid opening a browser: Electron still shows the
-  // Notification, but the click stays in the page and can switch the session.
+  // Deliveries sent to the page use the in-process handler. Durable Windows
+  // session toasts are instead issued by the host and arrive via onNavigate.
   const pageResult = pageNotifier.show(delivery)
   if (pageResult.shown) return
   const result =

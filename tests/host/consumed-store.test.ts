@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 苏拾柒 and 沐云Mvyvn
 
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { linkSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -68,6 +68,21 @@ describe('ConsumedStore', () => {
     const store = new ConsumedStore({ path, now: () => 1_000 })
     expect(store.reserve('0123456789abcdef', 5_000, 1_000)).toBe('unusable')
   })
+
+  it.each([true, false])(
+    'does not read or append to a multi-linked journal (exists before startup: %s)',
+    (early) => {
+      const other = join(directory, 'other')
+      const line = '{"j":"aaaaaaaaaaaaaaaa","e":9000}\n'
+      writeFileSync(other, line)
+      if (early) linkSync(other, path)
+      const store = new ConsumedStore({ path, now: () => 1000 })
+      if (!early) linkSync(other, path)
+      expect(store.has('aaaaaaaaaaaaaaaa')).toBe(false)
+      expect(store.reserve('0123456789abcdef', 5000, 1000)).toBe('unusable')
+      expect(readFileSync(other, 'utf8')).toBe(line)
+    },
+  )
 
   it('repairs a partial last line before accepting an append', () => {
     const original = new ConsumedStore({ path, now: () => 1_000 })

@@ -53,6 +53,11 @@ export interface NotifierDeps {
   readonly deepLink: DeepLink
   readonly metrics: Metrics
   readonly native: NativePort
+  /** Only the local Windows desktop composition owns this port. */
+  readonly desktop?: {
+    issue(target: Extract<ClickTarget, { kind: 'session' }>): Promise<string | null>
+    discard(ticket: string): Promise<void>
+  }
   readonly config: PluginConfig
   readonly now: () => number
   readonly log: LoggerLike
@@ -105,12 +110,13 @@ interface PreparedDelivery {
  */
 type Resolution =
   | { readonly kind: 'done'; readonly outcome: NotifyOutcome }
+  | { readonly kind: 'desktop'; readonly target: Extract<ClickTarget, { kind: 'session' }> }
   | {
       readonly kind: 'native'
       readonly intent: NotificationIntent
       readonly item: NotificationItem
       readonly backend: NotificationBackend
-      readonly laneReason: NativeReason
+      readonly laneReason: NativeReason | 'desktop-session'
     }
 
 function sessionIdOf(target: ClickTarget): string | null {
@@ -173,8 +179,8 @@ function activationUrlFor(
   backend: NotificationBackend,
 ): string | null {
   // A Windows Desktop toast must not open the default browser. The shell's
-  // only registered entrance is `dsh://open`; page-level notifications are
-  // the primary desktop path, so this is the no-page fallback. When the
+  // only registered entrance is `dsh://open`; a durable session has already
+  // taken the separate ticket path before this legacy fallback. When the
   // entrance is known to be missing the toast still displays without one:
   // a launch that cannot work only pretends the click is alive.
   if (deps.runtime() === 'desktop' && backend.kind === 'win32-toast') {
@@ -189,10 +195,11 @@ async function showNative(
   intent: NotificationIntent,
   item: NotificationItem,
   backend: NotificationBackend,
-  laneReason: NativeReason,
+  laneReason: NativeReason | 'desktop-session',
   options: NotifyOptions | undefined,
 ): Promise<BackendResult> {
-  const probe = await deps.native.ensureAvailable()
+  // Durable sessions already probed their own identity, not the legacy AUMID.
+  const probe = item.desktopTicket ? { ok: true as const } : await deps.native.ensureAvailable()
   // A shared probe may outlive the plugin or the user's permission to send.
   if (deps.isDisposed?.()) {
     deps.metrics.increment('dropped')
@@ -330,6 +337,7 @@ function resolve(
   deps: NotifierDeps,
   intent: NotificationIntent,
   options: NotifyOptions | undefined,
+  desktopTicket?: string | null,
 ): Resolution {
   if (deps.isDisposed?.()) {
     return { kind: 'done', outcome: { lane: 'silent', delivered: false, reason: 'unloaded' } }
@@ -367,6 +375,29 @@ function resolve(
     return { kind: 'done', outcome: { lane: 'browser', delivered: false, reason: lane.reason } }
   }
 
+  const backend = deps.native.backend
+  if (
+    desktopTicket !== null &&
+    deps.desktop &&
+    intent.target.kind === 'session' &&
+    deps.runtime() === 'desktop' &&
+    deps.config.native &&
+    backend?.kind === 'win32-toast' &&
+    (lane.kind === 'native' ||
+      deps.registry.nativeDesktopPages().some((page) => page.pageId === lane.pageId)) &&
+    !deps.native.fallbackBlocked()
+  ) {
+    if (desktopTicket === undefined) return { kind: 'desktop', target: intent.target }
+    const item = nativeItem(intent, prepare(deps), null, deps.iconPath)
+    return {
+      kind: 'native',
+      intent,
+      item: { ...item, desktopTicket },
+      backend,
+      laneReason: 'desktop-session',
+    }
+  }
+
   const prepared = prepare(deps)
 
   if (lane.kind === 'browser') {
@@ -382,7 +413,6 @@ function resolve(
       outcome: { lane: 'native', delivered: false, reason: 'native-disabled' },
     }
   }
-  const backend = deps.native.backend
   if (backend === null) {
     deps.metrics.increment('dropped')
     deps.log.warn({ reason: 'backend-missing' }, 'delivery.native-disabled')
@@ -410,23 +440,49 @@ function resolve(
   return { kind: 'native', intent, item, backend, laneReason: lane.reason }
 }
 
+/** Re-evaluate focus, preferences and locality after asynchronous preparation.
+ * A legacy lane can be selected only before attempting the first OS show. */
+async function deliver(
+  deps: NotifierDeps,
+  intent: NotificationIntent,
+  initial: Exclude<Resolution, { kind: 'done' }>,
+  options: NotifyOptions | undefined,
+): Promise<NotifyOutcome> {
+  let resolved: Resolution = initial
+  if (initial.kind === 'desktop') {
+    let ticket: string | null = null
+    try {
+      ticket = (await deps.desktop?.issue(initial.target)) ?? null
+    } catch {
+      deps.log.warn({ reason: 'ticket-unavailable' }, 'delivery.desktop-unavailable')
+    }
+    resolved = resolve(deps, intent, options, ticket)
+    if (ticket && (resolved.kind !== 'native' || resolved.item.desktopTicket !== ticket)) {
+      await deps.desktop?.discard(ticket)
+    }
+    if (resolved.kind === 'done') return resolved.outcome
+  }
+  if (resolved.kind !== 'native') throw new Error('unresolved notification')
+  const shown = await showNative(
+    deps,
+    intent,
+    resolved.item,
+    resolved.backend,
+    resolved.laneReason,
+    options,
+  )
+  return shown.ok
+    ? { lane: 'native', delivered: true }
+    : { lane: 'native', delivered: false, reason: shown.reason }
+}
+
 /** Build the notifier. */
 export function createNotifier(deps: NotifierDeps): Notifier {
   return {
     async notify(intent, options) {
       const resolved = resolve(deps, intent, options)
       if (resolved.kind === 'done') return resolved.outcome
-      const shown = await showNative(
-        deps,
-        resolved.intent,
-        resolved.item,
-        resolved.backend,
-        resolved.laneReason,
-        options,
-      )
-      return shown.ok
-        ? { lane: 'native', delivered: true }
-        : { lane: 'native', delivered: false, reason: shown.reason }
+      return deliver(deps, intent, resolved, options)
     },
 
     enqueue(intent, options) {
@@ -434,18 +490,11 @@ export function createNotifier(deps: NotifierDeps): Notifier {
       if (resolved.kind === 'done') {
         return { ...resolved.outcome, queued: resolved.outcome.delivered }
       }
-      void showNative(
-        deps,
-        resolved.intent,
-        resolved.item,
-        resolved.backend,
-        resolved.laneReason,
-        options,
-      ).catch((error: unknown) => {
+      void deliver(deps, intent, resolved, options).catch((error: unknown) => {
         deps.metrics.increment('dropped')
         deps.log.warn(
           {
-            deliveryId: resolved.item.deliveryId,
+            ...(resolved.kind === 'native' ? { deliveryId: resolved.item.deliveryId } : {}),
             error: error instanceof Error ? error.name : 'unknown',
           },
           'delivery.native-failed',

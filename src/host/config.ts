@@ -43,7 +43,9 @@ export const Config = Schema.object({
     .volatile(),
   native: Schema.boolean()
     .default(true)
-    .description('允许本地通知降级到 Windows Toast 或 Linux D-Bus；不接管远程通知。')
+    .description(
+      '本机 Windows 桌面会话提醒可从通知中心重新打开；其他本机提醒可使用 Windows Toast 或 Linux D-Bus 后备。',
+    )
     .volatile(),
   // Deliberately no schema default: parseConfig must still be able to tell
   // "the user did not set this" from "the loader filled in a default".

@@ -11,13 +11,14 @@
 
 import type { BrowserPreferences, BrowserPreferencesStore } from './browser-preferences.ts'
 import { type ClientContext, type ConfigFormLike, type LocaleLike, serviceOf } from './dsh-ctx.ts'
-import { isFirefoxOnWindows } from './firefox-pref.ts'
+import { isFirefoxOnWindows, isWindows } from './firefox-pref.ts'
 import type { PagePipelineSource } from './page-pipeline.ts'
 import {
   readPermissionState,
   requestNotificationPermission,
   watchPermission,
 } from './permission-state.ts'
+import { detectRuntime } from './runtime.ts'
 import { firefoxStatus, useFirefoxPref } from './settings-ui-firefox.ts'
 import { useSettingsForm } from './settings-ui-form.ts'
 import { deriveFirefoxCompatibility, deriveSettingsView, hostValueOf } from './settings-ui-model.ts'
@@ -149,6 +150,8 @@ export function createSettingsPage(
         : hostValueOf('defaultFocusGateEnabled', committed) === true
     return renderSettingsView({
       react: React,
+      windowsDesktop:
+        typeof location !== 'undefined' && detectRuntime(location) === 'desktop' && isWindows(),
       permission: permission.state,
       permissionBusy: permission.busy,
       browserPreferences: preferences.value,

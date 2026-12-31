@@ -77,6 +77,17 @@ describe('native readiness', () => {
     expect(t.probe).toHaveBeenCalledTimes(1)
   })
 
+  it('reports disabled desktop notifications until a later show succeeds', async () => {
+    const t = setup()
+    await t.native.ensureAvailable()
+    t.show.mockResolvedValueOnce({ ok: false, reason: 'toast-disabled' })
+    await t.native.show(ITEM)
+    expect(t.native.snapshot()).toEqual({ state: 'unavailable', reason: 'toast-disabled' })
+    expect(t.show).toHaveBeenCalledTimes(1)
+    await t.native.show(ITEM)
+    expect(t.native.snapshot()).toEqual({ state: 'ready', reason: null })
+  })
+
   it('uses unchecked for failures that do not prove a backend-wide blocker', async () => {
     const t = setup()
     await t.native.ensureAvailable()

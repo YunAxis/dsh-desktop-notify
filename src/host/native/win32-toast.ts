@@ -6,10 +6,8 @@
  *
  * Two Windows facts shape this module. An unpackaged process has no package
  * identity, so its AppUserModelId must exist under HKCU before the toast
- * manager will show anything for it. A toast click activates a protocol
- * handler in another process, so `dsh-notify:` is registered once to a fixed
- * PowerShell command that forwards the capability token to the host instead
- * of letting the shell open a browser tab.
+ * manager will show anything for it. Desktop session clicks use a dedicated
+ * COM activator even after the host exits. Web toasts keep their landing URL.
  *
  * WinRT has no dependency-free binding for Node, so each toast is shown by a
  * short-lived PowerShell process. The toast XML travels on that process's
@@ -45,6 +43,8 @@ import {
   APP_ID,
   CLEAR_TIMEOUT_MS,
   CLICK_SCHEME,
+  DESKTOP_APP_ID,
+  DESKTOP_HISTORY_MS,
   HELPER_DIRECTORY_PREFIX,
   HELPER_FILE,
   POWERSHELL_FLAGS,
@@ -123,6 +123,12 @@ class Win32ToastBackend implements NotificationBackend {
   private readonly portIo: Win32PortIo
   private readonly clickScriptPath: string
   private readonly activationOrigin: (() => string) | undefined
+  private readonly desktop: Win32ToastOptions['desktop']
+  private desktopReady = false
+  private desktopDisabled = false
+  private desktopRetryAt = 0
+  private desktopPreparing: Promise<boolean> | undefined
+  private desktopSetting: string | null = null
   /** The loopback port already written, or `undefined` before a write / after a retryable failure. */
   private portFileWritten: number | undefined = undefined
   /** Incremented on every desired-state change and on close. */
@@ -179,6 +185,7 @@ class Win32ToastBackend implements NotificationBackend {
   constructor(options: Win32ToastOptions) {
     this.platform = options.platform ?? process.platform
     this.runner = options.processes ?? createSpawnRunner()
+    this.desktop = options.desktop
     this.now = options.now ?? Date.now
     this.portFile = options.portFile
     this.clickScriptPath = options.clickScriptPath ?? fileURLToPath(CLICK_SCRIPT_URL)
@@ -300,6 +307,7 @@ class Win32ToastBackend implements NotificationBackend {
 
   clickStatus(): ClickStatus {
     if (this.platform !== 'win32') return 'unsupported'
+    if (this.desktopReady) return 'ready'
     if (this.clickConflicted) return 'failed'
     if (this.clickOk) return 'ready'
     if (this.clickFailedAt !== 0) return 'failed'
@@ -312,8 +320,12 @@ class Win32ToastBackend implements NotificationBackend {
 
   describe(): NativeDiagnostics {
     return {
-      identity: this.identityOk ? { aumid: APP_ID, source: 'registry' } : null,
-      setting: this.setting,
+      identity: this.desktopReady
+        ? { aumid: DESKTOP_APP_ID, source: 'registry' }
+        : this.identityOk
+          ? { aumid: APP_ID, source: 'registry' }
+          : null,
+      setting: this.desktopReady ? this.desktopSetting : this.setting,
       launch: this.launchStatus(),
       lastError: this.lastError,
     }
@@ -331,6 +343,129 @@ class Win32ToastBackend implements NotificationBackend {
     return this.unavailableReason
   }
 
+  /** Do not register the legacy protocol or use its AUMID for durable clicks. */
+  async prepareDesktop(): Promise<boolean> {
+    if (!this.desktop || this.platform !== 'win32' || this.stopping || this.desktopDisabled)
+      return false
+    if (this.desktopReady) return true
+    if (this.now() < this.desktopRetryAt) return false
+    this.desktopPreparing ??= this.registerDesktop(this.desktop)
+      .catch(() => false)
+      .then((ok) => {
+        this.desktopReady = ok && !this.stopping && !this.desktopDisabled
+        if (!ok) {
+          this.desktopRetryAt = this.now() + REGISTRATION_RETRY_MS
+          this.recordError('registration', 'desktop-registration-failed')
+        }
+        return this.desktopReady
+      })
+      .finally(() => {
+        this.desktopPreparing = undefined
+      })
+    return this.desktopPreparing
+  }
+
+  private async registerDesktop(
+    config: NonNullable<Win32ToastOptions['desktop']>,
+  ): Promise<boolean> {
+    this.launch = await this.probeLaunch()
+    if (this.launch !== 'available' || this.desktopDisabled || this.stopping) return false
+    const registration = await this.runProcess({
+      file: config.executable,
+      args: ['--register', config.directory, config.icon],
+      timeoutMs: REGISTRY_TIMEOUT_MS,
+    })
+    if (registration.kind !== 'ok' || this.desktopDisabled || this.stopping) return false
+    const helper = await this.prepareHelper()
+    if (!helper) return false
+    const probe = await this.runProcess({
+      file: this.powershellPath,
+      args: [...POWERSHELL_FLAGS, '-File', helper, '-Probe', '-Aumid', DESKTOP_APP_ID],
+      timeoutMs: PROCESS_TIMEOUT_MS,
+    })
+    if (probe.kind !== 'ok') return false
+    // Newly registered unpackaged identities may have no Setting until the first Show.
+    this.desktopSetting = probe.stdout.trim() || null
+    return true
+  }
+
+  desktopAlertsDisabled(): boolean {
+    return this.desktopReady && this.desktopSetting !== null && this.desktopSetting !== 'Enabled'
+  }
+
+  async unregisterDesktop(): Promise<boolean> {
+    if (this.platform !== 'win32' || !this.desktop || this.stopping) return false
+    this.desktopDisabled = true
+    this.desktopReady = false
+    await this.desktopPreparing
+    // The pool rejects later desktop shows. Drain any process already in Show
+    // before clearing history so a late toast cannot survive unregistration.
+    await Promise.all([...this.pending])
+    const removed = await this.runProcess({
+      file: this.desktop.executable,
+      args: ['--unregister', this.desktop.directory],
+      timeoutMs: REGISTRY_TIMEOUT_MS,
+    })
+    if (removed.kind !== 'ok') return false
+    const helper = await this.prepareHelper()
+    if (!helper) return false
+    const cleared = await this.runProcess({
+      file: this.powershellPath,
+      args: [...POWERSHELL_FLAGS, '-File', helper, '-Clear', '-Aumid', DESKTOP_APP_ID],
+      timeoutMs: CLEAR_TIMEOUT_MS,
+    })
+    return cleared.kind === 'ok'
+  }
+
+  private async showDesktop(item: NotificationItem, ticket: string): Promise<BackendResult> {
+    if (
+      item.targetKind !== 'session' ||
+      item.activationUrl !== null ||
+      !/^[0-9a-f]{64}$/.test(ticket)
+    ) {
+      return { ok: false, reason: 'desktop-ticket-invalid' }
+    }
+    if (!this.desktopReady || this.desktopDisabled) return FAILURE_REGISTRATION
+    const helper = await this.prepareHelper()
+    if (!helper) return FAILURE_HELPER
+    const xml = buildToastXml({
+      title: item.title,
+      body: item.body,
+      launch: null,
+      desktopTicket: ticket,
+      iconSrc: this.iconUriFor(item.iconPath),
+    })
+    const outcome = await this.runShowProcess(
+      {
+        file: this.powershellPath,
+        args: [
+          ...POWERSHELL_FLAGS,
+          '-File',
+          helper,
+          '-Aumid',
+          DESKTOP_APP_ID,
+          '-Tag',
+          toastTag(item.tag, item.deliveryId),
+          '-ExpiresAt',
+          String(item.createdAtMs + DESKTOP_HISTORY_MS),
+        ],
+        stdin: xml,
+        timeoutMs: PROCESS_TIMEOUT_MS,
+      },
+      true,
+    )
+    if (outcome.kind === 'ok') {
+      this.lastError = null
+      this.desktopSetting = 'Enabled'
+      return { ok: true }
+    }
+    const disabled = outcome.kind === 'exit' && outcome.code === 4
+    if (disabled) this.desktopSetting = outcome.stdout.trim() || null
+    const reason = disabled ? 'toast-disabled' : `toast-${outcome.kind}`
+    this.recordError('show', reason)
+    return { ok: false, reason }
+  }
+
   async show(item: NotificationItem): Promise<BackendResult> {
     if (this.disposed || this.stopping) return FAILURE_DISPOSED
     if (this.platform !== 'win32') return FAILURE_PLATFORM
@@ -338,6 +473,7 @@ class Win32ToastBackend implements NotificationBackend {
       return FAILURE_TEXT_INVALID
     }
     if (item.title.trim() === '' && item.body.trim() === '') return FAILURE_TEXT_EMPTY
+    if (item.desktopTicket !== undefined) return this.showDesktop(item, item.desktopTicket)
 
     // A click target that cannot be represented must not cost the notification
     // itself: show it without activation and report the click-stage problem in
@@ -710,13 +846,14 @@ class Win32ToastBackend implements NotificationBackend {
    * one-shot per process, and a probe queued behind a full show queue could
    * deadlock the first notification.
    */
-  private async runShowProcess(request: ProcessRequest): Promise<ProcessOutcome> {
+  private async runShowProcess(request: ProcessRequest, desktop = false): Promise<ProcessOutcome> {
     if (this.stopping) return { kind: 'cancelled', code: null, stdout: '' }
     const result = await this.pool.run<ProcessOutcome>(() => {
       // A slot can be granted after `stopShowing` already closed the pool: the
       // task body is the last moment that can still refuse to spawn.
-      if (this.stopping) return Promise.resolve({ kind: 'cancelled', code: null, stdout: '' })
-      this.showStarted = true
+      if (this.stopping || (desktop && this.desktopDisabled))
+        return Promise.resolve({ kind: 'cancelled', code: null, stdout: '' })
+      if (!desktop) this.showStarted = true
       return this.runProcess(request)
     })
     if (result.kind === 'ran') return result.value
