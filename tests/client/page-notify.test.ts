@@ -48,6 +48,29 @@ function ctor(): PageNotificationCtor {
 }
 
 describe('createPageNotifier', () => {
+  it('activates once even if both close and focus throw', () => {
+    const onActivate = vi.fn()
+    const focus = vi.fn(() => {
+      throw new Error('focus')
+    })
+    const notifier = createPageNotifier({
+      ctor: ctor(),
+      permission: () => 'granted',
+      focus,
+      onActivate,
+    })
+    notifier.show(delivery)
+    const notification = FakeNotification.instances.at(-1)
+    if (!notification) throw new Error('missing notification')
+    notification.close = () => {
+      throw new Error('close')
+    }
+    notification.click()
+    notification.click()
+    expect(focus).toHaveBeenCalledOnce()
+    expect(onActivate).toHaveBeenCalledOnce()
+  })
+
   it('shows a page notification and routes its click through focus and activation', () => {
     FakeNotification.instances.length = 0
     const focus = vi.fn()

@@ -8,8 +8,8 @@
  * cannot show a hidden window, and the registered `dsh://open` protocol does
  * not reliably reach the owning process when it is launched from the Host's
  * job object. The fixed PowerShell helper instead enumerates the windows of
- * the Electron parent process and restores the largest Chrome widget window
- * with `ShowWindow`; it never opens a URL or accepts user input.
+ * the Electron parent process and focuses the largest Chrome widget window.
+ * Only minimized or hidden windows need `ShowWindow`; no URL is accepted.
  */
 
 import { type ChildProcess, spawn } from 'node:child_process'

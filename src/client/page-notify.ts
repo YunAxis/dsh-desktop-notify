@@ -147,8 +147,16 @@ export function createPageNotifier(options: PageNotifierOptions): PageNotifier {
         // Same order as the proven page-notification path: close the system
         // notification, then focus the page from its click task.
         forget(clickId, notification)
-        notification.close()
-        options.focus()
+        try {
+          notification.close()
+        } catch {
+          // The OS may already have dismissed this notification.
+        }
+        try {
+          options.focus()
+        } catch {
+          // A denied focus request must not swallow the click.
+        }
         options.onActivate(delivery, clickId)
       }
       notification.onclose = () => {
