@@ -1,3 +1,5 @@
+[![DSH 桌面通知 · Windows 与 Linux](docs/images/cover.jpg)](docs/images/cover.jpg)
+
 # DSH 桌面通知（dsh-desktop-notify）
 
 [![powered by DSH](https://img.shields.io/badge/powered_by-dsh-4D6BFE?style=flat-square&logo=deepseek&logoColor=white)](https://github.com/deepseek-ai/deepseek-harness)
@@ -11,6 +13,8 @@ DDN 为 DSH 会话事件推送桌面通知，并附带快捷跳转和聚焦静�
 - 支持平台 Windows 10/11、Linux；
 
 ## 通知格式
+
+[![通知示例：单元测试任务已完成，导出报告的会话正在等待你选择格式。](docs/images/notification-examples.png)](docs/images/notification-examples.png)
 
 | 通知 | 标题 | 正文 |
 | --- | --- | --- |
