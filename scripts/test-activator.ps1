@@ -4,7 +4,7 @@ $ErrorActionPreference = 'Stop'
 $nonce = [guid]::NewGuid().ToString('N')
 $app = "Notify.Test.$nonce"
 $cls = [guid]::NewGuid().ToString('B').ToUpperInvariant()
-$temp = node -e "process.stdout.write(require('node:fs').realpathSync(require('node:os').tmpdir()))"
+$temp = node -e "process.stdout.write(require('node:fs').realpathSync.native(process.env.RUNNER_TEMP || require('node:os').tmpdir()))"
 if ($LASTEXITCODE -ne 0 -or !$temp) { throw 'Could not resolve temporary directory' }
 $root = Join-Path $temp "Activator Test $nonce"
 $dir = "$root\desktop-clicks"
@@ -33,8 +33,8 @@ function Run([string]$exe, [string[]]$argv, [int]$expected=0, [int]$timeout=1500
         $stderr = $p.StandardError.ReadToEndAsync()
         if (!$p.WaitForExit($timeout)) { $p.Kill($true); $p.WaitForExit(3000) | Out-Null; throw "Timeout: $exe" }
         if ($stdout.Result) { Write-Host $stdout.Result }
-        if ($stderr.Result) { Write-Host $stderr.Result }
-        Assert ($p.ExitCode -eq $expected) "$exe exited $($p.ExitCode), expected $expected"
+        if ($p.ExitCode -ne $expected -and $stderr.Result) { Write-Host $stderr.Result }
+        Assert ($p.ExitCode -eq $expected) "$exe exited $($p.ExitCode), expected $expected at line $($MyInvocation.ScriptLineNumber)"
     } finally { $p.Dispose() }
 }
 function Ticket([string]$text, [int]$age=0) {
@@ -53,6 +53,8 @@ try {
     $src = [IO.File]::ReadAllText("$PSScriptRoot\..\assets\DesktopActivator.cs")
     $src = $src.Replace('YunAxis.DSH.DesktopNotify', $app).Replace('{51CFF9F0-32D4-4A22-966D-E837ED2E9D41}', $cls)
     $src = $src.Replace('Process.Start(new ProcessStartInfo("dsh://open") { UseShellExecute = true });','File.AppendAllText(Path.Combine(state, "calls"), "x");')
+    # Only this isolated copy reports setup exceptions. Production callbacks stay silent.
+    $src = $src.Replace('catch { return 1; }', 'catch (Exception error) { Console.Error.WriteLine(error); return 1; }')
     Assert ($src.Contains($app) -and $src.Contains($cls) -and $src.Contains('File.AppendAllText') -and $src -notmatch 'Process.Start|dsh:|51CFF9F0|YunAxis.DSH.DesktopNotify') 'isolation'
     [IO.File]::WriteAllText("$root\assets\DesktopActivator.cs", $src)
     Run (Get-Command node.exe).Source @("$root\scripts\build-activator.mjs")
