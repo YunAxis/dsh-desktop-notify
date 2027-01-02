@@ -64,9 +64,6 @@ export const REGISTRATION_RETRY_MS = 30_000
 /** Registry reads and writes are local and cheap; still bounded. */
 export const REGISTRY_TIMEOUT_MS = 5_000
 
-/** Captured stdout is diagnostic only, so it stays bounded. */
-export const OUTPUT_CAP = 8 * 1024
-
 /** File name of the generated toast helper inside its private temp directory. */
 export const HELPER_FILE = 'toast.ps1'
 

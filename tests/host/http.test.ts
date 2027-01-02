@@ -3,7 +3,7 @@
 
 import type { IncomingMessage } from 'node:http'
 import { Readable } from 'node:stream'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import {
   isDirectHostRequest,
   isLoopbackRequest,
@@ -120,6 +120,71 @@ describe('host-local page request', () => {
 })
 
 describe('bounded body reader', () => {
+  it('reassembles split UTF-8 and rejects incomplete text instead of changing the JSON', async () => {
+    const bytes = Buffer.from('{"text":"中文🐋"}')
+    const split = Readable.from([...bytes].map((byte) => Buffer.from([byte])))
+    expect(await readBoundedBody(split as unknown as IncomingMessage)).toEqual({
+      ok: true,
+      text: '{"text":"中文🐋"}',
+    })
+    const invalid = Readable.from([
+      Buffer.from('{"text":"'),
+      Buffer.from([0xe6]),
+      Buffer.from('"}'),
+    ])
+    expect(await readBoundedBody(invalid as unknown as IncomingMessage)).toEqual({
+      ok: false,
+      reason: 'unreadable',
+    })
+  })
+
+  it('bounds total read time even when chunks keep arriving', async () => {
+    vi.useFakeTimers()
+    const req = new Readable({ read() {} }) as unknown as IncomingMessage
+    try {
+      const done = vi.fn()
+      const pending = readBoundedBody(req).then(done)
+      req.emit('data', Buffer.from('{'))
+      vi.advanceTimersByTime(9_999)
+      req.emit('data', Buffer.from(' '))
+      expect(done).not.toHaveBeenCalled()
+      vi.advanceTimersByTime(1)
+      await Promise.resolve()
+      expect(done).toHaveBeenCalledExactlyOnceWith({ ok: false, reason: 'unreadable' })
+      expect(req.listenerCount('data')).toBe(0)
+      req.emit('error', new Error('late transport error'))
+      req.emit('close')
+      await pending
+      expect(req.listenerCount('error')).toBe(0)
+      vi.runAllTimers()
+      expect(done).toHaveBeenCalledOnce()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('handles an aborted request followed by a transport error and close', async () => {
+    const req = fakeRequest({ url: '/' })
+    const pending = readBoundedBody(req)
+    req.emit('aborted')
+    req.emit('error', new Error('connection reset'))
+    req.emit('close')
+    expect(await pending).toEqual({ ok: false, reason: 'unreadable' })
+    expect(req.listenerCount('error')).toBe(0)
+  })
+
+  it('rejects a declared oversize without waiting for the first chunk', async () => {
+    const req = fakeRequest({ url: '/', headers: { 'content-length': '5000' } })
+    const result = readBoundedBody(req, 4096)
+    expect(req.listenerCount('data')).toBe(0)
+    await expect(result).resolves.toEqual({ ok: false, reason: 'too-large' })
+  })
+
+  it('counts actual bytes even when a smaller size is declared', async () => {
+    const req = fakeRequest({ url: '/', headers: { 'content-length': '1' }, body: '🐋' })
+    await expect(readBoundedBody(req, 3)).resolves.toEqual({ ok: false, reason: 'too-large' })
+  })
+
   it('reads a body within the limit', async () => {
     const req = Readable.from([Buffer.from('{"a":1}')]) as unknown as IncomingMessage
     await expect(readBoundedBody(req, 64)).resolves.toEqual({ ok: true, text: '{"a":1}' })

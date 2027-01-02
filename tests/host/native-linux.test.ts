@@ -45,6 +45,22 @@ afterEach(() => {
 })
 
 describe('Linux D-Bus backend', () => {
+  it('checks display eligibility after capabilities arrive and before Notify', async () => {
+    const h = createHarness()
+    const refresh = vi.fn((): string | null => 'outdated')
+    const showing = h.backend.show(ITEM, refresh)
+    const fake = await fakeAt(h, 0)
+    await pumpHandshake(fake)
+    expect(refresh).not.toHaveBeenCalled()
+    refresh.mockReturnValue(null)
+    await fake.capabilities()
+    await expect(showing).resolves.toEqual({ ok: false, reason: 'delivery-withdrawn' })
+    expect(fake.frames).toHaveLength(0)
+    const accepted = h.backend.show(ITEM, () => 'current')
+    expect((await fake.notify(42)).body[4]).toBe('current')
+    await expect(accepted).resolves.toEqual({ ok: true })
+  })
+
   it('returns false without an address and never opens a transport', async () => {
     let connects = 0
     const backend = createLinuxDbusBackend({

@@ -49,12 +49,14 @@ if (desktopNotify.capabilities.includes('click.session')) {
 | `title` | `string` | 是 | 标题；空标题使整个载荷无效。按 160 个 Unicode 码点截断。 |
 | `message` | `string` | 否 | 正文；按 400 个 Unicode 码点截断。 |
 | `urgency` | `'low' \| 'normal' \| 'critical'` | 否 | v2 兼容字段；当前接受但不改变通道或系统优先级。 |
-| `sessionId` | `NotifySessionRef` | 否 | 只参与聚焦门控；最多取前 16 个 id，超出部分忽略；单个 id 超过 200 字符使载荷无效。 |
-| `click` | `NotifyClick \| null` | 否 | 点击目标；不传或 `null` 表示不可点击。 |
-| `url` | `string` | 否 | 旧字段；仅在 `click` 缺失或为 `null` 时等价于 URL 点击目标。 |
+| `sessionId` | `NotifySessionRef` | 否 | 只参与聚焦门控。取前 16 个不同的非空 id。读取到超过 200 字符的 id 时拒绝载荷。 |
+| `click` | `NotifyClick \| null` | 否 | 点击目标。显式传入 `{ type: 'none' }` 可关闭点击。 |
+| `url` | `string` | 否 | 旧字段。仅在 `click` 缺失或为 `null` 时读取。 |
 | `v` / `apiVersion` | `string` | 否 | 调用方声明的协议版本；`v` 优先。只比较主版本，回带值最多 32 字符。 |
 
-未知字段忽略。文本中的控制字符和连续空白折叠为一个空格。标题与正文都是纯文本，不解释 HTML 或 Markdown。
+未知字段忽略。标题和正文按纯文本处理。先把连续的控制字符和空白折叠成一个空格，去掉首尾空白，再按码点截断。超长文本的末尾省略号计入长度限制。恰好达到上限时保留最后一个码点。
+
+读取 `sessionId` 时最多访问 64 个值，包含根值、数组空位和对象的 `id`，最大嵌套深度为 4。收齐 16 个不同的 id 或用完访问次数就停止读取，后面的内容不再参与校验。
 
 `sessionId` 与 `click` 是两件事：前者只决定“用户正在看对应会话时是否静默”，后者只决定“点击后打开什么”。两者可以指向不同会话；省略 `click` 时，通知仍然可以带 `sessionId` 做门控。静默按浏览器接收端评估；若一个接收端静默而另一个可投递，同一事件仍只选一个页面。
 
@@ -108,7 +110,7 @@ interface NotifyApiOutcome {
 | `origin-unavailable` | 无法取得宿主 origin 或生成点击令牌。 |
 | `internal` | 适配器自身异常；服务不会把异常抛给调用方。 |
 | `unloaded` | 插件已卸载，持有旧服务引用的调用方不能再投递。 |
-| `dropped` | 未归类的投递失败，包括浏览器接收队列已满、交付帧超限，或没有合格浏览器且因远程访问、非回环或未知入口而阻止原生后备。 |
+| `dropped` | 包括浏览器接收队列已满、交付帧超限、原生请求达到每实例 32 条的并发上限，或没有合格浏览器且因远程访问、非回环或未知入口而阻止原生后备。 |
 
 错误码是稳定契约。后端返回的 `registration-failed`、`timeout`、D-Bus 错误等文本不会直接暴露给调用方。
 
@@ -116,9 +118,12 @@ interface NotifyApiOutcome {
 
 下表描述目标语义，不保证系统一定提供点击动作或授予前台焦点。Desktop 内部跳转要求当前实例有本机桌面连接，不需要浏览器通知权限。Linux 通知服务需支持 `actions`；Windows Desktop 原生 Toast 仅为会话和内置页按需提供独立按钮，正文只能请求抬窗，外部 URL 不通过该按钮转发。需要页面点击时保留浏览器管线。`/status` 的 `dispatched` 表示宿主已向页面发出导航命令，不是页面切换成功的回执。
 
+浏览器点击回执记录在 `/dnotify/status`。`browser-page` 或 `browser-sw` 的内部目标返回 `navigated`，只表示页面已将目标交给相应服务。工作线程的 `no-window` 表示未选到已有页面且成功取得新窗口。`open-unconfirmed` 表示打开超时或跨源打开返回空值，无法确认最终结果。回执不证明操作系统已经授予前台权，不应据此重发。
+
 | `click` | 点击后 |
 | --- | --- |
-| 不传 / `null` / `{ type: 'none' }` | 不跳转；原生通知不注册点击动作。 |
+| 不传 / `null` | 有合法旧字段 `url` 时打开该地址，否则不跳转。 |
+| `{ type: 'none' }` | 不跳转，原生通知不注册点击动作。 |
 | `{ type: 'session', sessionId }` | 跳到该会话。 |
 | `{ type: 'page', page: 'plugins' }` | 打开侧边栏插件页。 |
 | `{ type: 'url', url: 'https://…' }` | 用系统默认浏览器打开外部地址。 |

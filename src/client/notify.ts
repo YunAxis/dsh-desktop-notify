@@ -56,14 +56,13 @@ export function closeNotification(notification: Pick<Notification, 'close'>): vo
 }
 
 export function notificationPermission(): Permission {
-  if (typeof Notification === 'undefined') return 'unsupported'
-  switch (Notification.permission) {
-    case 'granted':
-      return 'granted'
-    case 'denied':
-      return 'denied'
-    default:
-      return 'default'
+  try {
+    if (typeof Notification === 'undefined') return 'unsupported'
+    const permission = Notification.permission
+    return permission === 'granted' || permission === 'denied' ? permission : 'default'
+  } catch {
+    // Storage or embedding policy can deny the getter itself. Do not prompt.
+    return 'unsupported'
   }
 }
 

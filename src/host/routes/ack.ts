@@ -4,54 +4,37 @@
 /**
  * `POST /dnotify/ack`: the click result the browser line reports.
  *
- * The route is idempotent by `clickId`: a retry after a lost response, or the
- * page and the worker both reporting the same click, is answered 204 without a
- * second ledger row. The in-memory set is bounded and only suppresses
- * duplicates for the current process life, which is the lifetime a click can
- * span.
+ * The host's outstanding delivery records own receipt deduplication.
+ * No browser field can override the original recipient or target kind.
  */
 
-import { type AckReport, LIMITS } from '../../shared/contract.ts'
+import { LIMITS } from '../../shared/contract.ts'
 import type { LoggerLike, PeerScope, WebRouteLike } from '../dsh.ts'
+import type { IssuedDeliveries } from '../issued-deliveries.ts'
+import type { ClickRecord } from '../ledger.ts'
 import type { RateLimiter } from '../rate-limit.ts'
 import { parseAck } from '../validation.ts'
 import { isJsonContentType, parseJson, readBoundedBody, sendEmpty, sendProblem } from './http.ts'
-
-/** How many click ids are remembered for idempotency. */
-const DEDUPE_LIMIT = 256
 
 /** Dependencies of the ack route. */
 export interface AckDeps {
   readonly limiter: RateLimiter
   readonly now: () => number
   readonly logger: LoggerLike
-  readonly onAck: (ack: AckReport, peer: PeerScope | undefined, receivedAtMs: number) => void
+  readonly onAck: (row: ClickRecord) => void
+  readonly issued: Pick<IssuedDeliveries, 'acknowledge'>
   readonly maxBodyBytes?: number
-  /** Whether the host issued this delivery id; omitted skips the check. */
-  readonly isIssuedDelivery?: (deliveryId: string) => boolean
 }
 
 /** Build the acknowledgement handler. */
 export function createAckHandler(deps: AckDeps): WebRouteLike['handler'] {
-  const seen = new Set<string>()
   const maxBytes = deps.maxBodyBytes ?? LIMITS.requestBodyBytes
-
-  const remember = (clickId: string): boolean => {
-    if (seen.has(clickId)) return false
-    seen.add(clickId)
-    if (seen.size > DEDUPE_LIMIT) {
-      const oldest = seen.values().next()
-      if (!oldest.done) seen.delete(oldest.value)
-    }
-    return true
-  }
-
   return async (req, res, peer?: PeerScope) => {
     if (!isJsonContentType(req)) {
       sendProblem(res, 'body-invalid', '请求体必须是 application/json。', '/dnotify/ack')
       return
     }
-    const body = await readBoundedBody(req, maxBytes)
+    const body = await readBoundedBody(req, maxBytes, peer?.signal)
     if (peer?.signal?.aborted === true) {
       sendProblem(res, 'forbidden', '当前所有者会话已失效。', '/dnotify/ack')
       return
@@ -76,22 +59,16 @@ export function createAckHandler(deps: AckDeps): WebRouteLike['handler'] {
       return
     }
 
-    const decision = deps.limiter.take(peer?.id ?? 'anonymous', deps.now())
+    const now = deps.now()
+    const decision = deps.limiter.take(peer?.id ?? 'anonymous', now)
     if (!decision.allowed) {
       res.setHeader('retry-after', String(decision.retryAfterSec))
       sendProblem(res, 'rate-limited', '回报过于频繁。', '/dnotify/ack')
       return
     }
-    if (deps.isIssuedDelivery !== undefined && !deps.isIssuedDelivery(parsed.value.deliveryId)) {
-      deps.logger.debug({ route: 'ack', reason: 'delivery-unknown' }, 'ack.ignored')
-      sendEmpty(res, 204)
-      return
-    }
-    if (!remember(parsed.value.clickId)) {
-      sendEmpty(res, 204)
-      return
-    }
-    deps.onAck(parsed.value, peer, deps.now())
+    const row = deps.issued.acknowledge(parsed.value, now)
+    if (row) deps.onAck(row)
+    else deps.logger.debug({ route: 'ack', reason: 'unknown-or-duplicate' }, 'ack.ignored')
     sendEmpty(res, 204)
   }
 }

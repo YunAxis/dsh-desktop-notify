@@ -43,10 +43,15 @@ function tokenService() {
   })
 }
 
-function clickSetup(runtime: Runtime = 'web') {
+function localClick(options: Parameters<typeof fakeRequest>[0]) {
+  return fakeRequest({ ...options, headers: { host: '127.0.0.1:3080', ...options.headers } })
+}
+
+function clickSetup(runtime: Runtime = 'web', blocked = () => false) {
   const token = tokenService()
   const clicks: ClickRecord[] = []
   const handler = createClickHandler({
+    blocked,
     token,
     deepLink,
     limiter: createRateLimiter({ windowMs: 60_000, limit: 2 }),
@@ -59,11 +64,51 @@ function clickSetup(runtime: Runtime = 'web') {
 }
 
 describe('createClickHandler', () => {
+  it('refuses an indirect, preloaded or revoked OS link without spending it', async () => {
+    let disabled = false
+    const test = clickSetup('web', () => disabled)
+    const raw = test.token.issue({ kind: 'session', sessionId: 'local' }, NOW, 'windows-web')
+    const url = `/dnotify/click?t=${raw}`
+    for (const options of [
+      { remoteAddress: '192.0.2.7' },
+      { headers: { host: 'external.example' } },
+      { headers: { 'x-forwarded-for': '192.0.2.7' } },
+      { headers: { 'sec-fetch-site': 'cross-site' } },
+      { headers: { 'sec-purpose': 'prefetch' } },
+      { headers: { 'sec-fetch-dest': 'image' } },
+    ] as const) {
+      const response = new FakeResponse()
+      await test.handler(localClick({ url, ...options }), response.asResponse())
+      expect(response.statusCode).toBe(403)
+    }
+    disabled = true
+    const stopped = new FakeResponse()
+    await test.handler(localClick({ url }), stopped.asResponse())
+    expect(stopped.statusCode).toBe(403)
+    disabled = false
+    const response = new FakeResponse()
+    await test.handler(
+      localClick({ url, headers: { 'sec-fetch-mode': 'navigate', 'sec-fetch-dest': 'document' } }),
+      response.asResponse(),
+    )
+    expect(response.statusCode).toBe(302)
+    expect(test.clicks).toHaveLength(1)
+  })
+
+  it('rejects a signed native button at the browser redirect without reserving it', async () => {
+    const test = clickSetup()
+    const raw = test.token.issue({ kind: 'session', sessionId: 'local' }, NOW, 'windows-desktop')
+    const response = new FakeResponse()
+    await test.handler(localClick({ url: `/dnotify/click?t=${raw}` }), response.asResponse())
+    expect(response.statusCode).toBe(403)
+    expect(test.token.consume(raw).ok).toBe(true)
+  })
+
   it('redirects to the deep link when no page is attached', async () => {
     const test = clickSetup()
     const raw = test.token.issue({ kind: 'session', sessionId: 'session-a' })
     const response = new FakeResponse()
-    await test.handler(fakeRequest({ url: `/dnotify/click?t=${raw}` }), response.asResponse())
+    await test.handler(localClick({ url: `/dnotify/click?t=${raw}` }), response.asResponse())
     expect(response.statusCode).toBe(302)
     expect(response.headers.get('location')).toBe(`${ORIGIN}/#dsh-notify=session%3Asession-a`)
     expect(response.headers.get('cache-control')).toBe('no-store')
@@ -76,7 +121,7 @@ describe('createClickHandler', () => {
     const test = clickSetup()
     const raw = test.token.issue({ kind: 'url', url: 'https://example.com/你好' })
     const response = new FakeResponse()
-    await test.handler(fakeRequest({ url: `/dnotify/click?t=${raw}` }), response.asResponse())
+    await test.handler(localClick({ url: `/dnotify/click?t=${raw}` }), response.asResponse())
     expect(response.statusCode).toBe(302)
     expect(response.headers.get('location')).toBe('https://example.com/%E4%BD%A0%E5%A5%BD')
     expect(test.clicks).toMatchObject([{ entry: 'http', result: 'navigated', targetKind: 'url' }])
@@ -85,7 +130,7 @@ describe('createClickHandler', () => {
   it('rejects a missing token, an expired token, and a desktop runtime', async () => {
     const test = clickSetup()
     const missing = new FakeResponse()
-    await test.handler(fakeRequest({ url: '/dnotify/click' }), missing.asResponse())
+    await test.handler(localClick({ url: '/dnotify/click' }), missing.asResponse())
     expect(missing.statusCode).toBe(403)
 
     const expired = createTokenService({
@@ -96,7 +141,7 @@ describe('createClickHandler', () => {
     }).issue({ kind: 'none' })
     const expiredResponse = new FakeResponse()
     await test.handler(
-      fakeRequest({ url: `/dnotify/click?t=${expired}` }),
+      localClick({ url: `/dnotify/click?t=${expired}` }),
       expiredResponse.asResponse(),
     )
     expect(expiredResponse.statusCode).toBe(410)
@@ -105,7 +150,7 @@ describe('createClickHandler', () => {
     const raw = desktop.token.issue({ kind: 'none' })
     const desktopResponse = new FakeResponse()
     await desktop.handler(
-      fakeRequest({ url: `/dnotify/click?t=${raw}` }),
+      localClick({ url: `/dnotify/click?t=${raw}` }),
       desktopResponse.asResponse(),
     )
     expect(desktopResponse.statusCode).toBe(410)
@@ -116,10 +161,7 @@ describe('createClickHandler', () => {
     const test = clickSetup()
     for (const expected of [403, 403, 429]) {
       const response = new FakeResponse()
-      await test.handler(
-        fakeRequest({ url: '/dnotify/click?t=placeholder' }),
-        response.asResponse(),
-      )
+      await test.handler(localClick({ url: '/dnotify/click?t=placeholder' }), response.asResponse())
       expect(response.statusCode).toBe(expected)
     }
   })
@@ -128,16 +170,13 @@ describe('createClickHandler', () => {
     const test = clickSetup()
     for (const expected of [403, 403, 429]) {
       const rejected = new FakeResponse()
-      await test.handler(
-        fakeRequest({ url: '/dnotify/click?t=placeholder' }),
-        rejected.asResponse(),
-      )
+      await test.handler(localClick({ url: '/dnotify/click?t=placeholder' }), rejected.asResponse())
       expect(rejected.statusCode).toBe(expected)
     }
     const raw = test.token.issue({ kind: 'none' })
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const response = new FakeResponse()
-      await test.handler(fakeRequest({ url: `/dnotify/click?t=${raw}` }), response.asResponse())
+      await test.handler(localClick({ url: `/dnotify/click?t=${raw}` }), response.asResponse())
       expect(response.statusCode).toBe(204)
     }
   })
@@ -146,11 +185,11 @@ describe('createClickHandler', () => {
     const test = clickSetup()
     const raw = test.token.issue({ kind: 'session', sessionId: 'session-a' })
     const first = new FakeResponse()
-    await test.handler(fakeRequest({ url: `/dnotify/click?t=${raw}` }), first.asResponse())
+    await test.handler(localClick({ url: `/dnotify/click?t=${raw}` }), first.asResponse())
     expect(first.statusCode).toBe(302)
     for (const expected of [409, 429]) {
       const replay = new FakeResponse()
-      await test.handler(fakeRequest({ url: `/dnotify/click?t=${raw}` }), replay.asResponse())
+      await test.handler(localClick({ url: `/dnotify/click?t=${raw}` }), replay.asResponse())
       expect(replay.statusCode).toBe(expected)
     }
   })
@@ -162,7 +201,7 @@ describe('createClickHandler', () => {
     const release = vi.spyOn(test.token, 'release')
     for (const expected of [204, 204, 429]) {
       const response = new FakeResponse()
-      await test.handler(fakeRequest({ url: `/dnotify/click?t=${raw}` }), response.asResponse())
+      await test.handler(localClick({ url: `/dnotify/click?t=${raw}` }), response.asResponse())
       expect(response.statusCode).toBe(expected)
     }
     // The rate-limited attempt was rejected before any journal write, so
@@ -171,7 +210,7 @@ describe('createClickHandler', () => {
     expect(release).toHaveBeenCalledTimes(2)
     const other = test.token.issue({ kind: 'none' })
     const response = new FakeResponse()
-    await test.handler(fakeRequest({ url: `/dnotify/click?t=${other}` }), response.asResponse())
+    await test.handler(localClick({ url: `/dnotify/click?t=${other}` }), response.asResponse())
     expect(response.statusCode).toBe(204)
   })
 
@@ -179,12 +218,12 @@ describe('createClickHandler', () => {
     const test = clickSetup()
     const raw = test.token.issue({ kind: 'session', sessionId: 'session-a' })
     const first = new FakeResponse()
-    await test.handler(fakeRequest({ url: `/dnotify/click?t=${raw}` }), first.asResponse())
+    await test.handler(localClick({ url: `/dnotify/click?t=${raw}` }), first.asResponse())
     expect(first.statusCode).toBe(302)
     expect(first.headers.get('location')).toBe(`${ORIGIN}/#dsh-notify=session%3Asession-a`)
     expect(test.clicks).toMatchObject([{ entry: 'http', result: 'navigated', pageId: null }])
     const replay = new FakeResponse()
-    await test.handler(fakeRequest({ url: `/dnotify/click?t=${raw}` }), replay.asResponse())
+    await test.handler(localClick({ url: `/dnotify/click?t=${raw}` }), replay.asResponse())
     expect(replay.statusCode).toBe(409)
     expect(replay.body).toContain('/token-reused')
   })
@@ -226,6 +265,27 @@ function activateSetup(runtime: Runtime = 'web', limit = 10) {
 }
 
 describe('createActivateHandler', () => {
+  it('accepts a new desktop capability only behind its own ticket, never as a raw bearer', async () => {
+    const test = activateSetup('desktop')
+    const ticket = `ddnw1.${'a'.repeat(32)}`
+    for (const purpose of [
+      'windows-web',
+      'linux-web',
+      'linux-desktop',
+      'windows-desktop',
+    ] as const) {
+      const raw = test.token.issue({ kind: 'session', sessionId: 'test' }, NOW, purpose)
+      test.tickets.set(ticket, raw)
+      const forged = new FakeResponse()
+      await test.handler(activationRequest(raw), forged.asResponse())
+      expect(forged.statusCode).toBe(403)
+      const mapped = new FakeResponse()
+      await test.handler(activationRequest(ticket), mapped.asResponse())
+      expect(mapped.statusCode).toBe(purpose === 'windows-desktop' ? 200 : 403)
+    }
+    expect(test.launcher.open).toHaveBeenCalledOnce()
+  })
+
   it('uses one retry budget for a desktop action and its signed capability', async () => {
     const test = activateSetup('desktop', 2)
     const raw = test.token.issue({ kind: 'none' })

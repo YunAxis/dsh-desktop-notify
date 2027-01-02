@@ -3,6 +3,7 @@
 
 import { describe, expect, it, vi } from 'vitest'
 import type { WebRouteLike } from '../../src/host/dsh.ts'
+import { IssuedDeliveries } from '../../src/host/issued-deliveries.ts'
 import { createAckHandler } from '../../src/host/routes/ack.ts'
 import { createChatGptReloginReportHandler } from '../../src/host/routes/chatgpt-relogin-report.ts'
 import { createStartupReportHandler } from '../../src/host/routes/startup-report.ts'
@@ -43,10 +44,29 @@ async function revokeDuringRead(handle: WebRouteLike['handler'], url: string, bo
 }
 
 describe('owner scope revoked while reading a JSON request', () => {
+  it('releases the POST before the client finishes sending its body', async () => {
+    const lifetime = new AbortController()
+    const unregister = vi.fn(async () => true)
+    const handle = createUninstallWindowsHandler({ unregister })
+    const req = post('/dnotify/uninstall-windows', { confirm: true })
+    const res = new FakeResponse()
+    const pending = handle(req, res.asResponse(), { ...owner, signal: lifetime.signal })
+    expect(req.listenerCount('data')).toBe(1)
+    lifetime.abort()
+    await Promise.resolve()
+    expect(req.listenerCount('data')).toBe(0)
+    expect(res.statusCode).toBe(403)
+    await pending
+    expect(unregister).not.toHaveBeenCalled()
+  })
+
   it('does not record an acknowledgement or consume its quota or click id', async () => {
     const onAck = vi.fn()
     const take = vi.fn(() => ({ allowed: true, retryAfterSec: 0 }))
+    const issued = new IssuedDeliveries()
+    issued.add('d_0123456789abcdef', { pageId: 'p_0123456789abcdef', targetKind: 'session' })
     const handle = createAckHandler({
+      issued,
       limiter: { take, size: 0 },
       now: () => 100,
       logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
@@ -65,7 +85,14 @@ describe('owner scope revoked while reading a JSON request', () => {
     const response = new FakeResponse()
     await handle(post('/dnotify/ack', ack), response.asResponse(), owner)
     expect(response.statusCode).toBe(204)
-    expect(onAck).toHaveBeenCalledExactlyOnceWith(ack, owner, 100)
+    expect(onAck).toHaveBeenCalledExactlyOnceWith({
+      clickId: ack.clickId,
+      entry: ack.entry,
+      result: ack.result,
+      pageId: 'p_0123456789abcdef',
+      targetKind: 'session',
+      atMs: 100,
+    })
   })
 
   it('does not unregister the Windows click protocol even when confirmed', async () => {

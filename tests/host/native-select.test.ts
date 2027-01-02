@@ -22,7 +22,13 @@ describe('selectBackend', () => {
     await backend?.dispose()
   })
 
-  it('selects nothing on an unsupported platform', () => {
+  it('limits the display-only macOS backend to a confirmed desktop profile', async () => {
+    const backend = selectBackend({ platform: 'darwin', profile: 'desktop' })
+    expect(backend?.kind).toBe('macos-osascript')
+    expect(backend?.clickStatus?.()).toBe('unsupported')
+    await backend?.dispose()
+    expect(selectBackend({ platform: 'darwin', profile: 'web' })).toBeNull()
     expect(selectBackend({ platform: 'darwin' })).toBeNull()
+    expect(selectBackend({ platform: 'aix', profile: 'desktop' })).toBeNull()
   })
 })

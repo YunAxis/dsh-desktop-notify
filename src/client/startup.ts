@@ -10,7 +10,7 @@
  */
 
 import { CLIENT_HEADER, CLIENT_HEADER_VALUE, type HelloData } from '../shared/contract.ts'
-import { SAME_ORIGIN } from './request-policy.ts'
+import { boundedRequest, SAME_ORIGIN, waitForRetry } from './request-policy.ts'
 
 const MARKET_SUMMARY = '/dsh-market/api/v1/updates/summary'
 const MARKET_NOTIFICATIONS = '/dsh-market/update-notifications'
@@ -34,96 +34,57 @@ const REPORT_TIMEOUT_MS = 3_000
 /** How long the optional never-remind snapshot may take. */
 const NOTIFICATION_STATE_TIMEOUT_MS = 1_500
 
-function delay(ms: number): Promise<void> {
-  return new Promise<void>((resolve) => {
-    setTimeout(resolve, ms)
+function readMarketData(path: string, signal: AbortSignal, timeoutMs: number) {
+  return boundedRequest(signal, timeoutMs, async (requestSignal) => {
+    const response = await fetch(path, { ...SAME_ORIGIN, signal: requestSignal })
+    if (requestSignal.aborted || !response.ok || response.redirected) return null
+    const value: unknown = await response.json()
+    return value
   })
 }
 
-/**
- * Names the market will not remind about.
- *
- * The public v1 summary deliberately counts every available update; the
- * per-profile "never remind" list is only visible through the market's own
- * notification snapshot. Read it best-effort so the brief does not announce an
- * update the user muted. An absent, malformed, or slow snapshot leaves the
- * public count untouched.
- */
-async function readQuietUpdates(timeoutMs: number): Promise<ReadonlySet<string> | undefined> {
-  try {
-    const response = await fetch(MARKET_NOTIFICATIONS, {
-      ...SAME_ORIGIN,
-      signal: AbortSignal.timeout(timeoutMs),
-    })
-    if (!response.ok || response.redirected) return
-    const value: unknown = await response.json()
-    if (typeof value !== 'object' || value === null) return
-    const exempt = (value as { updateExempt?: unknown }).updateExempt
-    if (!Array.isArray(exempt)) return
-    const names = new Set<string>()
-    for (const name of exempt) {
-      if (typeof name === 'string') names.add(name)
-    }
-    return names
-  } catch {
-    return undefined
+/** Only a complete list can be adjusted for packages marked "never remind". */
+async function readMarket(signal: AbortSignal, deadline: number): Promise<number | null> {
+  const value = await readMarketData(MARKET_SUMMARY, signal, deadline - Date.now())
+  if (typeof value !== 'object' || value === null) return null
+  const { updatable: count, packages } = value as { updatable?: unknown; packages?: unknown }
+  if (typeof count !== 'number' || !Number.isSafeInteger(count) || count < 0) return null
+  if (count === 0 || !Array.isArray(packages) || packages.length !== count) return count
+  const remaining = deadline - Date.now()
+  if (remaining < 100) return count
+  const snapshot = await readMarketData(
+    MARKET_NOTIFICATIONS,
+    signal,
+    Math.min(NOTIFICATION_STATE_TIMEOUT_MS, remaining),
+  )
+  if (typeof snapshot !== 'object' || snapshot === null) return count
+  const exempt = (snapshot as { updateExempt?: unknown }).updateExempt
+  if (!Array.isArray(exempt) || exempt.length === 0) return count
+  const quiet = new Set<unknown>(exempt)
+  let muted = 0
+  for (const row of packages) {
+    if (typeof row !== 'object' || row === null) return count
+    const name = (row as { name?: unknown }).name
+    if (typeof name !== 'string') return count
+    if (quiet.has(name)) muted += 1
   }
-}
-
-/** One attempt; `null` when the market cannot answer within the budget. */
-async function readMarket(timeoutMs: number): Promise<number | null> {
-  const startedAt = Date.now()
-  try {
-    const response = await fetch(MARKET_SUMMARY, {
-      ...SAME_ORIGIN,
-      signal: AbortSignal.timeout(timeoutMs),
-    })
-    if (!response.ok || response.redirected) return null
-    const value: unknown = await response.json()
-    if (typeof value !== 'object' || value === null) return null
-    const { updatable: count, packages } = value as { updatable?: unknown; packages?: unknown }
-    if (typeof count !== 'number' || !Number.isSafeInteger(count) || count < 0) return null
-    // Muted updates can only be deducted from a complete, matching list.
-    if (count === 0 || !Array.isArray(packages) || packages.length !== count) return count
-    const remaining = timeoutMs - (Date.now() - startedAt)
-    if (remaining < 100) return count
-    const quiet = await readQuietUpdates(
-      Math.min(NOTIFICATION_STATE_TIMEOUT_MS, Math.floor(remaining)),
-    )
-    if (quiet === undefined || quiet.size === 0) return count
-    let muted = 0
-    for (const row of packages) {
-      if (typeof row !== 'object' || row === null) return count
-      const name = (row as { name?: unknown }).name
-      if (typeof name !== 'string') return count
-      if (quiet.has(name)) muted += 1
-    }
-    return count - muted
-  } catch {
-    return null
-  }
+  return count - muted
 }
 
 /** Read the count, retrying a fast failure once. */
-async function marketUpdatable(): Promise<number | null> {
+async function marketUpdatable(signal: AbortSignal): Promise<number | null> {
   const deadline = Date.now() + MARKET_BUDGET_MS
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    const remaining = deadline - Date.now()
-    if (remaining <= 0) return null
-    const count = await readMarket(remaining)
-    if (count !== null) return count
-    if (attempt === 0) {
-      const wait = Math.min(RETRY_DELAY_MS, deadline - Date.now())
-      if (wait > 0) await delay(wait)
-    }
-  }
-  return null
+  const count = await readMarket(signal, deadline)
+  if (signal.aborted || count !== null) return count
+  const wait = Math.min(RETRY_DELAY_MS, deadline - Date.now())
+  if (wait <= 0) return null
+  await waitForRetry(signal, wait)
+  return signal.aborted || Date.now() >= deadline ? null : readMarket(signal, deadline)
 }
 
-/** Send one startup report; failures are intentionally silent. */
-async function sendReport(): Promise<void> {
-  const updatable = await marketUpdatable()
-  try {
+async function sendReport(signal: AbortSignal): Promise<void> {
+  const updatable = await marketUpdatable(signal)
+  await boundedRequest(signal, REPORT_TIMEOUT_MS, async (requestSignal) => {
     await fetch(STARTUP_REPORT, {
       method: 'POST',
       headers: {
@@ -132,20 +93,33 @@ async function sendReport(): Promise<void> {
       },
       ...SAME_ORIGIN,
       body: JSON.stringify({ updatable }),
-      signal: AbortSignal.timeout(REPORT_TIMEOUT_MS),
+      signal: requestSignal,
     })
-  } catch {
-    // The host may be an older version without the route; nothing to retry.
-  }
+  })
 }
 
-let pending: Promise<void> | null = null
-
-/** Ignore legacy greetings and share a pending read across reconnects. */
-export function reportStartup(hello: Pick<HelloData, 'startupMarket'>): Promise<void> {
-  if (hello.startupMarket !== true) return Promise.resolve()
-  pending ??= sendReport().finally(() => {
-    pending = null
-  })
-  return pending
+/** Share one read across reconnects within a mount, never across host shutdowns. */
+export function createStartupReporter() {
+  let pending: { controller: AbortController; promise: Promise<void> } | undefined
+  const cancel = (): void => {
+    const current = pending
+    pending = undefined
+    current?.controller.abort()
+  }
+  return {
+    cancel,
+    report(hello: Pick<HelloData, 'startupMarket'>): Promise<void> {
+      if (hello.startupMarket !== true) {
+        cancel()
+        return Promise.resolve()
+      }
+      if (pending) return pending.promise
+      const controller = new AbortController()
+      const promise = sendReport(controller.signal).finally(() => {
+        if (pending?.controller === controller) pending = undefined
+      })
+      pending = { controller, promise }
+      return promise
+    },
+  }
 }

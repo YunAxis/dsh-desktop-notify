@@ -2,6 +2,7 @@
 // Copyright (C) 2026 苏拾柒 and 沐云Mvyvn
 
 import type { NativePipelineState } from '../shared/contract.ts'
+import { desktopClickHint } from '../shared/desktop-click.ts'
 import type { LocalizedText } from './dsh-ctx.ts'
 import type { PagePipelineSnapshot } from './page-pipeline.ts'
 import type { PermissionState } from './permission-state.ts'
@@ -27,6 +28,7 @@ const BROWSER_LIMITS = {
     en: 'The connection is not secure enough for browser notifications',
   },
   unsupported: { zh: '当前浏览器不支持通知', en: 'This browser does not support notifications' },
+  'home-screen': { zh: '请从主屏幕打开 DSH', en: 'Open DSH from the Home Screen' },
   checking: { zh: '正在连接浏览器通知管线', en: 'Connecting the browser notification pipeline' },
   offline: { zh: '浏览器通知连接中断', en: 'The browser notification stream is disconnected' },
   unconfirmed: {
@@ -229,14 +231,9 @@ function deliveryIndicator(state: PipelineIndicatorInput): Indicator {
 
   const limit = browserLimit(state, switches.browserOn)
   const host = page.host
-  if (
-    switches.nativeOn &&
-    host?.access === 'local' &&
-    page.connection === 'online' &&
-    host.desktopClick &&
-    (host.native === 'ready' || (host.native === 'unchecked' && host.desktopClick === 'button'))
-  ) {
-    return desktopIndicator(limit, host.desktopClick, host.native === 'ready')
+  if (switches.nativeOn && host?.access === 'local' && page.connection === 'online') {
+    const hint = desktopClickHint(host.native, host.desktopClick)
+    if (hint) return desktopIndicator(limit, hint, host.native === 'ready')
   }
   const indicator =
     page.host?.access === 'remote'

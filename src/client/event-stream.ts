@@ -7,6 +7,7 @@
  */
 
 import {
+  BIND_REPORTS_QUERY,
   CHATGPT_CHECK_ID_PATTERN,
   CHATGPT_CHECK_QUERY,
   type ChatGptCheck,
@@ -14,7 +15,11 @@ import {
   CLIENT_HEADER_VALUE,
   type Delivery,
   type HelloData,
+  type JumpBrowser,
+  NATIVE_JUMP_QUERY,
+  type NativeJumpMessage,
   type NavigateCommand,
+  PROBLEM_BASE,
   REPORT_AFTER_QUERY,
 } from '../shared/contract.ts'
 import { isClickId, isDeliveryId } from '../shared/ids.ts'
@@ -24,6 +29,7 @@ import {
   isValidUrlTarget,
   SESSION_ID_PATTERN,
 } from '../shared/target.ts'
+import { createIdGuard } from './recent-ids.ts'
 import { SAME_ORIGIN } from './request-policy.ts'
 import { createSseParser, type SseMessage } from './sse-parser.ts'
 
@@ -109,11 +115,12 @@ export function parseNavigate(
   return { clickId: value.clickId, target, deepLink: value.deepLink, atMs: value.atMs }
 }
 
-function parseHello(value: unknown, expectedPageId: string): HelloData | null {
+function parseHello(value: unknown, expectedPageId: string, expectedSeq: number): HelloData | null {
   if (!isRecord(value)) return null
-  const { pageId, serverTimeMs, deliverySeq } = value
+  const { pageId, serverTimeMs, deliverySeq, streamSeq } = value
   if (
     pageId !== expectedPageId ||
+    (streamSeq !== undefined && streamSeq !== expectedSeq) ||
     typeof serverTimeMs !== 'number' ||
     !Number.isFinite(serverTimeMs)
   ) {
@@ -124,6 +131,7 @@ function parseHello(value: unknown, expectedPageId: string): HelloData | null {
   }
   return {
     pageId,
+    ...(streamSeq === undefined ? {} : { streamSeq }),
     serverTimeMs,
     deliverySeq,
     ...(value.startupMarket === true ? { startupMarket: true } : {}),
@@ -132,6 +140,12 @@ function parseHello(value: unknown, expectedPageId: string): HelloData | null {
 
 /** Options for one page's stream. */
 export interface EventStreamOptions {
+  readonly nativeJump?:
+    | {
+        readonly browser: JumpBrowser
+        receive(message: NativeJumpMessage, signal: AbortSignal): void
+      }
+    | undefined
   readonly pageId: string
   /** Highest report sequence already sent when a new stream is requested. */
   readonly getReportSeq?: () => number
@@ -143,6 +157,7 @@ export interface EventStreamOptions {
   readonly onNavigate?: (command: NavigateCommand) => void
   readonly onChatGptCheck?: (check: ChatGptCheck, signal: AbortSignal) => void
   readonly onHello?: (hello: HelloData) => void
+  readonly onDenied?: () => void
   readonly onBye?: (reason: 'replaced' | 'shutdown') => void
   /** `closed` also reports an initial failed connection attempt. */
   readonly onState?: (state: 'open' | 'closed') => void
@@ -159,8 +174,11 @@ export interface EventStream {
 }
 
 interface Connection {
+  readonly claim: (id: string) => boolean
+  readonly seq: number
   greeted: boolean
   rebuild: boolean
+  deadlineMs: number
   readonly controller: AbortController
   body: ReadableStream<Uint8Array> | null
   reader: ReadableStreamDefaultReader<Uint8Array> | null
@@ -179,6 +197,7 @@ function stopConnection(run: Connection): void {
 
 function resetTimeout(run: Connection, delay: number): void {
   if (run.timer !== undefined) clearTimeout(run.timer)
+  run.deadlineMs = Date.now() + delay
   run.timer = setTimeout(() => stopConnection(run), delay)
 }
 
@@ -193,7 +212,6 @@ function eventPayload(message: SseMessage): unknown {
 function connectionParser(run: Connection, options: EventStreamOptions, onTraffic: () => void) {
   const signal = run.controller.signal
   let ended = false
-  let lastChatGptCheck: string | undefined
   const parser = createSseParser(
     (message) => {
       if (ended || signal.aborted) return
@@ -201,7 +219,7 @@ function connectionParser(run: Connection, options: EventStreamOptions, onTraffi
       switch (message.event) {
         case 'hello': {
           if (run.greeted) return
-          const hello = parseHello(eventPayload(message), options.pageId)
+          const hello = parseHello(eventPayload(message), options.pageId, run.seq)
           if (hello === null) return
           run.greeted = true
           options.onState?.('open')
@@ -218,7 +236,7 @@ function connectionParser(run: Connection, options: EventStreamOptions, onTraffi
         }
         case 'deliver': {
           const delivery = parseDelivery(eventPayload(message))
-          if (delivery === null) return
+          if (delivery === null || !run.claim(delivery.deliveryId)) return
           onTraffic()
           options.onDelivery(delivery)
           return
@@ -230,16 +248,42 @@ function connectionParser(run: Connection, options: EventStreamOptions, onTraffi
             !isRecord(value) ||
             typeof value.checkId !== 'string' ||
             !CHATGPT_CHECK_ID_PATTERN.test(value.checkId) ||
-            lastChatGptCheck === value.checkId
+            !run.claim(value.checkId)
           )
             return
-          lastChatGptCheck = value.checkId
+          onTraffic()
           options.onChatGptCheck({ checkId: value.checkId }, signal)
+          return
+        }
+        case 'native-jump': {
+          const value = eventPayload(message)
+          if (
+            !options.nativeJump ||
+            !isRecord(value) ||
+            typeof value.marker !== 'string' ||
+            !/^[0-9a-f]{32}$/.test(value.marker) ||
+            typeof value.atMs !== 'number' ||
+            !Number.isSafeInteger(value.atMs)
+          )
+            return
+          const { marker, atMs, step } = value
+          if (step === 'mark' || step === 'cancel') {
+            if (step === 'mark' && !run.claim(`jump:${marker}`)) return
+            options.nativeJump.receive({ marker, atMs, step }, signal)
+          } else if (step === 'open') {
+            const target = parseTarget(value.target)
+            if (
+              target?.kind === 'session' ||
+              (target?.kind === 'page' && target.page !== 'settings-plugins')
+            ) {
+              options.nativeJump.receive({ marker, atMs, step, target }, signal)
+            }
+          }
           return
         }
         case 'navigate': {
           const command = parseNavigate(eventPayload(message))
-          if (command === null) return
+          if (command === null || !run.claim(command.clickId)) return
           onTraffic()
           options.onNavigate?.(command)
           return
@@ -247,7 +291,9 @@ function connectionParser(run: Connection, options: EventStreamOptions, onTraffi
       }
     },
     () => {
-      if (run.greeted && !ended && !signal.aborted) options.onPing?.()
+      if (!run.greeted || ended || signal.aborted) return
+      onTraffic()
+      options.onPing?.()
     },
   )
   return {
@@ -262,15 +308,22 @@ async function readConnection(run: Connection, options: EventStreamOptions, onTr
   if (run.body === null) return
   const reader = run.body.getReader()
   run.reader = reader
-  const frames = connectionParser(run, options, onTraffic)
+  let traffic = false
+  const frames = connectionParser(run, options, () => {
+    traffic = true
+  })
   while (!run.controller.signal.aborted && !frames.ended) {
     const chunk = await reader.read()
     if (chunk.done || run.controller.signal.aborted) break
     if (chunk.value.length === 0) continue
+    const greeted = run.greeted
+    traffic = false
     frames.parser.push(chunk.value)
-    if (run.greeted && !frames.ended && !run.controller.signal.aborted) {
-      resetTimeout(run, STREAM_IDLE_TIMEOUT_MS)
-    }
+    if (frames.ended || run.controller.signal.aborted) break
+    // Only a matching hello or a complete, accepted frame proves liveness.
+    // Arm once per batch, even if the network split a frame into many reads.
+    if (traffic) onTraffic()
+    if (traffic || (!greeted && run.greeted)) resetTimeout(run, STREAM_IDLE_TIMEOUT_MS)
   }
 }
 
@@ -288,6 +341,9 @@ export function createEventStream(options: EventStreamOptions): EventStream {
   const fetchImpl = options.fetchImpl ?? ((input, init) => fetch(input, init))
   const retryDelayMs = options.retryDelayMs ?? 1_000
   const retryLadder = options.retryDelaysMs ?? [retryDelayMs, ...RETRY_DELAYS_MS]
+  // Delivery, click and check ids have disjoint formats. Retain the guard
+  // across reconnects, but never let a duplicate renew stream liveness.
+  const claim = createIdGuard(128)
   let active: Connection | null = null
   let retryTimer: ReturnType<typeof setTimeout> | undefined
   let started = false
@@ -325,24 +381,28 @@ export function createEventStream(options: EventStreamOptions): EventStream {
   const connect = async (): Promise<void> => {
     if (disposed || stopped || active !== null) return
     clearRetry()
+    connectSeq += 1
     const run: Connection = {
+      claim,
+      seq: connectSeq,
       greeted: false,
       rebuild: false,
+      deadlineMs: 0,
       controller: new AbortController(),
       body: null,
       reader: null,
       timer: undefined,
     }
     active = run
-    connectSeq += 1
     resetTimeout(run, STREAM_START_TIMEOUT_MS)
     try {
       const optIn = options.onChatGptCheck === undefined ? '' : `&${CHATGPT_CHECK_QUERY}=1`
       const reportAfter =
         options.getReportSeq === undefined
           ? ''
-          : `&${REPORT_AFTER_QUERY}=${String(options.getReportSeq())}`
-      const url = `${endpoint}?pageId=${encodeURIComponent(options.pageId)}&seq=${String(connectSeq)}${optIn}${reportAfter}`
+          : `&${REPORT_AFTER_QUERY}=${String(options.getReportSeq())}&${BIND_REPORTS_QUERY}=1`
+      const jump = options.nativeJump ? `&${NATIVE_JUMP_QUERY}=${options.nativeJump.browser}` : ''
+      const url = `${endpoint}?pageId=${encodeURIComponent(options.pageId)}&seq=${String(run.seq)}${optIn}${reportAfter}${jump}`
       const response = await fetchImpl(url, {
         method: 'GET',
         headers: { [CLIENT_HEADER]: CLIENT_HEADER_VALUE, accept: SSE_MEDIA_TYPE },
@@ -351,7 +411,28 @@ export function createEventStream(options: EventStreamOptions): EventStream {
       })
       run.body = response.body
       if (run.controller.signal.aborted) return
-      if (response.status === 401 || response.status === 403) stopped = true
+      if (response.status === 401 || response.status === 403) {
+        stopped = true
+        options.onDenied?.()
+        return
+      }
+      // A blocked socket cannot receive bye. A retry by its old page must
+      // stop here, before increasing seq past the replacement's connection.
+      if (
+        response.status === 409 &&
+        !response.redirected &&
+        response.headers.get('content-type')?.split(';', 1)[0]?.trim().toLowerCase() ===
+          'application/problem+json'
+      ) {
+        const problem: unknown = await response.json()
+        if (
+          !run.controller.signal.aborted &&
+          isRecord(problem) &&
+          problem.type === `${PROBLEM_BASE}stream-replaced`
+        )
+          onBye('replaced')
+        return
+      }
       if (!isEventResponse(response) || run.body === null) return
       await readConnection(run, readOptions, onTraffic)
     } catch {
@@ -371,8 +452,25 @@ export function createEventStream(options: EventStreamOptions): EventStream {
     failures = 0
     void connect()
   }
+  const reconnect = (): void => {
+    if (active === null) {
+      retryIfIdle()
+      return
+    }
+    if (disposed || stopped || active.controller.signal.aborted) return
+    // Leave an unexpired handshake in flight when two restore events coincide.
+    if (!active.greeted && Date.now() < active.deadlineMs) return
+    failures = 0
+    active.rebuild = true
+    stopConnection(active)
+  }
   const onVisibility = (): void => {
-    if (options.document.visibilityState === 'visible') retryIfIdle()
+    if (options.document.visibilityState !== 'visible') return
+    // A suspended mobile browser can resume before its idle timeout runs.
+    if (active === null || Date.now() >= active.deadlineMs) reconnect()
+  }
+  const onPageShow = (event: PageTransitionEvent): void => {
+    if (event.persisted) reconnect()
   }
 
   return {
@@ -380,18 +478,11 @@ export function createEventStream(options: EventStreamOptions): EventStream {
       if (disposed || started) return
       started = true
       options.window.addEventListener('online', retryIfIdle)
+      options.window.addEventListener('pageshow', onPageShow)
       options.document.addEventListener('visibilitychange', onVisibility)
       void connect()
     },
-    reconnect() {
-      // A current report can prove the host lost a stream that still looks
-      // open here. A new handshake may already be in flight; leave it alone.
-      if (!active?.greeted) return retryIfIdle()
-      if (disposed || stopped || active.controller.signal.aborted) return
-      failures = 0
-      active.rebuild = true
-      stopConnection(active)
-    },
+    reconnect,
     dispose() {
       if (disposed) return
       disposed = true
@@ -399,6 +490,7 @@ export function createEventStream(options: EventStreamOptions): EventStream {
       if (active !== null) stopConnection(active)
       if (started) {
         options.window.removeEventListener('online', retryIfIdle)
+        options.window.removeEventListener('pageshow', onPageShow)
         options.document.removeEventListener('visibilitychange', onVisibility)
       }
     },

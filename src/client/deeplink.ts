@@ -30,9 +30,19 @@ export function readDeepLink(hash: string): ClickTarget | null {
 /** Remove only the plugin key, keeping the rest of the fragment. */
 export function withoutDeepLink(hash: string): string {
   const raw = hash.startsWith('#') ? hash.slice(1) : hash
-  const params = new URLSearchParams(raw)
-  if (!params.has(DEEP_LINK_KEY)) return hash
-  params.delete(DEEP_LINK_KEY)
-  const rest = params.toString()
-  return rest.length === 0 ? '' : `#${rest}`
+  // Reserializing URLSearchParams rewrites route slashes, escapes and bare flags.
+  const prefix = raw.startsWith('?') ? '?' : ''
+  const fields = raw.slice(prefix.length).split('&')
+  const kept = fields.filter((field) => {
+    const key = field.split('=', 1)[0] ?? ''
+    if (!key.includes('%')) return key !== DEEP_LINK_KEY
+    try {
+      return decodeURIComponent(key) !== DEEP_LINK_KEY
+    } catch {
+      return true
+    }
+  })
+  if (fields.length === kept.length) return hash
+  const rest = kept.join('&')
+  return rest.length === 0 ? '' : `#${prefix}${rest}`
 }

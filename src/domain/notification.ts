@@ -81,7 +81,8 @@ const TEMPLATES: Record<NotificationKind, Template> = {
     defaultTitle: '🖥️ DSH 持久终端已终止',
     titles: {
       success: '🖥️ DSH 持久终端已启动',
-      failure: '🖥️ DSH 持久终端已终止',
+      failure: '🖥️ DSH 持久终端关闭失败',
+      pending: '🖥️ DSH 持久终端正在关闭',
     },
     fallback: '持久终端状态已变化',
   },
@@ -137,10 +138,32 @@ const TEMPLATES: Record<NotificationKind, Template> = {
   },
 }
 
+// biome-ignore lint/suspicious/noControlCharactersInRegex: control characters are part of the run to collapse
+const SPACE_RUN = /[\s\u0000-\u001f\u007f]+/g
+
 /** Collapse every whitespace/control run to one space and trim the ends. */
 export function normalizeText(value: string): string {
-  // biome-ignore lint/suspicious/noControlCharactersInRegex: control characters are part of the run to collapse
-  return value.replace(/[\s\u0000-\u001f\u007f]+/g, ' ').trim()
+  return value.replace(SPACE_RUN, ' ').trim()
+}
+
+/** Keep enough normalized text to distinguish a full preview from a truncated one. */
+function normalizedHead(value: string, max: number): string {
+  // Two UTF-16 units per point, including one lookahead. Trimming can
+  // remove at most one final space, leaving more than max code points.
+  const width = (max + 1) * 2
+  if (value.length <= width) return normalizeText(value)
+  let head = ''
+  for (let start = 0; start < value.length && head.length < width; start += width) {
+    const chunk = value.slice(start, start + width).replace(SPACE_RUN, ' ')
+    head += head === '' || head.endsWith(' ') ? chunk.trimStart() : chunk
+  }
+  return head.trimEnd()
+}
+
+/** Normalize a preview without transforming an entire long log first. */
+export function normalizedPreview(value: string, max: number): string {
+  if (max < 1) return ''
+  return truncateCodePoints(normalizedHead(value, max), max)
 }
 
 function countCodePointsUpTo(value: string, limit: number): number {
@@ -176,9 +199,13 @@ export function truncateCodePoints(value: string, max: number): string {
  * The workspace is the short name of the directory the session runs in; the
  * session title comes from DSH's own title service. Either may be absent.
  */
-export function locationPrefix(workspace: string | null, sessionTitle: string | null): string {
-  const root = workspace === null ? '' : normalizeText(workspace)
-  const title = sessionTitle === null ? '' : normalizeText(sessionTitle)
+export function locationPrefix(
+  workspace: string | null,
+  sessionTitle: string | null,
+  max = Infinity,
+): string {
+  const root = workspace === null ? '' : normalizedHead(workspace, max)
+  const title = sessionTitle === null ? '' : normalizedHead(sessionTitle, max)
   if (root.length > 0 && title.length > 0) return `${root}/${title}`
   return root.length > 0 ? root : title
 }
@@ -251,10 +278,10 @@ export function buildMcpFailureNotice(
 export function buildNotification(event: NotificationEvent): NotificationIntent {
   const template = TEMPLATES[event.kind]
   const variant = event.variant ?? 'neutral'
-  const detail = normalizeText(event.detail ?? '')
-  const message = detail.length === 0 ? template.fallback : detail
-  let prefix = locationPrefix(event.workspace ?? null, event.sessionTitle)
   const limit = LIMITS.bodyCodePoints
+  const detail = normalizedHead(event.detail ?? '', limit)
+  const message = detail.length === 0 ? template.fallback : detail
+  let prefix = locationPrefix(event.workspace ?? null, event.sessionTitle, limit)
   // Reserve up to half the body for the message, even with a very long location.
   if (prefix.length + 1 + message.length > limit && prefix.length >= limit / 2) {
     const reserve = countCodePointsUpTo(message, Math.floor(limit / 2))

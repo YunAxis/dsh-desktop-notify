@@ -42,15 +42,19 @@ interface TestWindow extends SwWindowClient {
   readonly messages: unknown[]
 }
 
-function makeWindow(url: string, focused = false): TestWindow {
+function makeWindow(url: string, focused = false, response: string | null = 'ready'): TestWindow {
   const messages: unknown[] = []
   return {
     url,
     focused,
     messages,
     focus: async () => undefined,
-    postMessage: (message) => {
+    postMessage: (message, ports) => {
       messages.push(message)
+      const channel = ports?.[0]
+      if (!channel) return
+      if (response !== null) channel.postMessage(response)
+      channel.close()
     },
   }
 }
@@ -82,7 +86,7 @@ function makePort(options: {
       focused.push(window)
       return await (options.focus ?? (async () => true))(window)
     },
-    postMessage: (window, message) => {
+    postMessage: ({ window }, message) => {
       posted.push({ window, message })
       options.post?.(window, message)
     },
@@ -110,6 +114,7 @@ function clickEvent(
   let closed = false
   return {
     event: {
+      isTrusted: true,
       notification: {
         tag,
         data,
@@ -124,6 +129,146 @@ function clickEvent(
 }
 
 describe('notification click orchestration', () => {
+  it('skips a focused root without a receiver and sends no target in a probe', async () => {
+    const login = makeWindow(`${ORIGIN}/?login`, true, null)
+    const app = makeWindow(ORIGIN)
+    const frame = { ...makeWindow(ORIGIN, true), frameType: 'nested' as const }
+    const t = makePort({ windows: [frame, login, app] })
+    await handleNotificationClick(t.port, clickEvent(clickData('c_0ff1000000000001')).event)
+    expect(t.focused).toEqual([app])
+    expect(t.posted.map((item) => item.window)).toEqual([app])
+    expect(frame.messages).toEqual([])
+    expect(login.messages).toEqual(['ddn:probe'])
+    expect(app.messages).toEqual(['ddn:probe'])
+    expect(t.acks).toEqual([])
+    expect(t.opened).toEqual([])
+  })
+
+  it('does not reopen a link when the app explicitly declines browser clicks', async () => {
+    const t = makePort({ windows: [makeWindow(ORIGIN, true, 'blocked')] })
+    await handleNotificationClick(t.port, clickEvent(clickData('c_0ff1000000000002')).event)
+    expect(t.posted).toEqual([])
+    expect(t.focused).toEqual([])
+    expect(t.opened).toEqual([])
+  })
+
+  it('uses one deadline for silent tabs, including a late focused tab in the probe budget', async () => {
+    vi.useFakeTimers()
+    try {
+      const tabs = Array.from({ length: 64 }, () => makeWindow(ORIGIN, false, null))
+      const last = makeWindow(ORIGIN, true, null)
+      const t = makePort({ windows: [...tabs, last] })
+      const clicked = handleNotificationClick(
+        t.port,
+        clickEvent(clickData('c_0ff1000000000005')).event,
+      )
+      await vi.advanceTimersByTimeAsync(249)
+      expect(tabs.flatMap((tab) => tab.messages)).toHaveLength(7)
+      expect(last.messages).toEqual(['ddn:probe'])
+      expect(t.opened).toEqual([])
+      await vi.advanceTimersByTimeAsync(1)
+      await clicked
+      expect(t.opened).toEqual([DEEP_LINK])
+      expect(t.posted).toEqual([])
+      expect(t.acks).toMatchObject([{ result: 'no-window' }])
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('continues past a detached window and ignores non-protocol replies', async () => {
+    const gone = {
+      ...makeWindow(ORIGIN, true),
+      postMessage() {
+        throw new Error('detached')
+      },
+    }
+    const other = makeWindow(ORIGIN, false, 'ddn:navigate')
+    const app = makeWindow(ORIGIN)
+    const t = makePort({ windows: [gone, other, app] })
+    await handleNotificationClick(t.port, clickEvent(clickData('c_0ff1000000000006')).event)
+    expect(t.focused).toEqual([app])
+    expect(t.posted).toHaveLength(1)
+    expect(t.opened).toEqual([])
+  })
+
+  it('rechecks worker permission even after a positive page reply', async () => {
+    let allowed = true
+    const app = makeWindow(ORIGIN)
+    const t = makePort({
+      windows: [
+        {
+          ...app,
+          postMessage(message, ports) {
+            app.postMessage(message, ports)
+            allowed = false
+          },
+        },
+      ],
+    })
+    await handleNotificationClick(
+      { ...t.port, allowed: () => allowed },
+      clickEvent(clickData('c_0ff1000000000007')).event,
+    )
+    expect(app.messages).toEqual(['ddn:probe'])
+    expect(t.posted).toEqual([])
+    expect(t.focused).toEqual([])
+    expect(t.opened).toEqual([])
+  })
+
+  it('aborts a pending probe when a newer click opens an external link', async () => {
+    const probe = Promise.withResolvers<MessagePort>()
+    const t = makePort({
+      windows: [
+        {
+          ...makeWindow(ORIGIN),
+          postMessage(_, ports) {
+            if (ports[0]) probe.resolve(ports[0])
+          },
+        },
+      ],
+    })
+    const pending = handleNotificationClick(
+      t.port,
+      clickEvent(clickData('c_0ff1000000000008')).event,
+    )
+    const channel = await probe.promise
+    const url = 'https://example.com/'
+    const target = `url:${encodeURIComponent(url)}`
+    await handleNotificationClick(
+      t.port,
+      clickEvent({
+        ...clickData('c_0ff1000000000009'),
+        target,
+        deepLink: `${ORIGIN}/#dsh-notify=${encodeURIComponent(target)}`,
+      }).event,
+    )
+    channel.postMessage('ready')
+    channel.close()
+    await pending
+    expect(t.focused).toEqual([])
+    expect(t.posted).toEqual([])
+    expect(t.opened).toEqual([url])
+    expect(t.acks).toMatchObject([{ targetKind: 'url' }])
+  })
+
+  it('never lets an out-of-order lookup displace the newer click', async () => {
+    const lookup = Promise.withResolvers<SwWindowClient[]>()
+    const app = makeWindow(ORIGIN)
+    const t = makePort({ windows: [app] })
+    const older = handleNotificationClick(
+      { ...t.port, matchAllWindows: () => lookup.promise },
+      clickEvent(clickData('c_0ff1000000000003')).event,
+    )
+    await handleNotificationClick(t.port, clickEvent(clickData('c_0ff1000000000004')).event)
+    lookup.resolve([app])
+    await older
+    expect(t.posted.map(({ message }) => message.clickId)).toEqual(['c_0ff1000000000004'])
+    expect(t.focused).toEqual([app])
+    expect(t.opened).toEqual([])
+  })
+
   it('given a same-origin window when clicked then it focuses that window and posts the target', async () => {
     const otherOrigin = makeWindow('http://127.0.0.1:9999/#/session/abc-1')
     const target = makeWindow(`${ORIGIN}/#/session/abc-1`)
@@ -207,9 +352,11 @@ describe('notification click orchestration', () => {
   it('given a URL target when clicked then it opens the external URL directly', async () => {
     const existingPage = makeWindow(`${ORIGIN}/#/session/other`)
     const harness = makePort({ windows: [existingPage] })
+    const target = `url:${encodeURIComponent('https://example.com/runbook')}`
     const data = {
       ...clickData('c_000000000000000e'),
-      target: `url:${encodeURIComponent('https://example.com/runbook')}`,
+      target,
+      deepLink: `${ORIGIN}/#dsh-notify=${encodeURIComponent(target)}`,
     }
     await handleNotificationClick(harness.port, clickEvent(data).event)
 
@@ -226,6 +373,62 @@ describe('notification click orchestration', () => {
         targetKind: 'url',
       },
     ])
+  })
+
+  it('does not report an opaque cross-origin window as failed or confirmed', async () => {
+    const t = makePort({ open: async () => null })
+    const target = `url:${encodeURIComponent('https://other.example.com/path')}`
+    const base = { ...clickData('c_a12f000000000001'), target }
+    const data = { ...base, deepLink: `${ORIGIN}/#dsh-notify=${encodeURIComponent(target)}` }
+    await handleNotificationClick(t.port, clickEvent(base).event)
+    await handleNotificationClick(t.port, { ...clickEvent(data).event, isTrusted: false })
+    expect(t.opened).toEqual([])
+    await handleNotificationClick(t.port, clickEvent(data).event)
+    expect(t.opened).toEqual(['https://other.example.com/path'])
+    expect(t.acks).toMatchObject([{ result: 'open-unconfirmed', targetKind: 'url' }])
+  })
+
+  it('handles a synchronous window enumeration failure like a rejected lookup', async () => {
+    const t = makePort({})
+    await handleNotificationClick(
+      {
+        ...t.port,
+        matchAllWindows: () => {
+          throw new Error('denied')
+        },
+      },
+      clickEvent(clickData('c_b000000000000001')).event,
+    )
+    expect(t.opened).toEqual([DEEP_LINK])
+  })
+
+  it('ends a stalled lookup, open and acknowledgement without replaying late results', async () => {
+    vi.useFakeTimers()
+    try {
+      const lookup = Promise.withResolvers<SwWindowClient[]>()
+      const open = Promise.withResolvers<SwWindowClient>()
+      const ack = Promise.withResolvers<void>()
+      const t = makePort({ open: () => open.promise, ack: () => ack.promise })
+      const done = vi.fn()
+      const pending = handleNotificationClick(
+        { ...t.port, matchAllWindows: () => lookup.promise },
+        clickEvent(clickData('c_a000000000000002')).event,
+      ).then(done)
+      await vi.advanceTimersByTimeAsync(9000)
+      expect(done).toHaveBeenCalledOnce()
+      expect(t.opened).toEqual([DEEP_LINK])
+      expect(t.acks).toMatchObject([{ result: 'open-unconfirmed' }])
+      const late = makeWindow(ORIGIN)
+      lookup.resolve([late])
+      open.resolve(late)
+      ack.resolve()
+      await pending
+      expect(t.posted).toHaveLength(0)
+      expect(t.acks).toHaveLength(1)
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('given the browser returns no client for openWindow then it acks open-failed', async () => {
@@ -259,6 +462,55 @@ describe('notification click orchestration', () => {
     expect(wasClosed()).toBe(false)
     expect(harness.acks).toEqual([])
     expect(harness.opened).toEqual([])
+  })
+
+  it.each([true, false])(
+    'does not navigate after notification permission is withdrawn during window lookup (attached %s)',
+    async (attached) => {
+      const t = makePort({})
+      const event = clickEvent(
+        clickData(attached ? 'c_8888123400000001' : 'c_8888123400000002'),
+      ).event
+      let permitted = true
+      await handleNotificationClick(
+        {
+          ...t.port,
+          allowed: () => permitted,
+          matchAllWindows: async () => {
+            permitted = false
+            return attached ? [makeWindow(ORIGIN)] : []
+          },
+        },
+        event,
+      )
+      expect(t.focused).toEqual([])
+      expect(t.posted).toEqual([])
+      expect(t.opened).toEqual([])
+    },
+  )
+
+  it('delivers once even if a mobile window never settles its focus request', async () => {
+    vi.useFakeTimers()
+    try {
+      const target = makeWindow(`${ORIGIN}/`)
+      const stalled = Promise.withResolvers<boolean>()
+      const harness = makePort({ windows: [target], focus: () => stalled.promise })
+      const click = handleNotificationClick(
+        harness.port,
+        clickEvent(clickData('c_9374567800000001')).event,
+      )
+      // Let the real MessagePort run before advancing the mocked focus deadline.
+      await vi.waitFor(() => expect(harness.posted).toHaveLength(1), { interval: 1 })
+      await vi.advanceTimersByTimeAsync(1500)
+      expect(harness.posted).toHaveLength(1)
+      await click
+      stalled.resolve(true)
+      expect(vi.getTimerCount()).toBe(0)
+      expect(harness.opened).toHaveLength(0)
+      expect(harness.acks).toHaveLength(0)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('given the browser refuses focus when clicked then it still posts the target without an ack', async () => {
@@ -549,6 +801,18 @@ describe('target execution', () => {
     expect(calls).toEqual([
       { url: 'https://example.com/a?b=1', target: '_blank', features: 'noopener' },
     ])
+  })
+
+  it('reports a blocked external launch without losing the click outcome', () => {
+    vi.stubGlobal('window', {
+      open() {
+        throw new Error('refused')
+      },
+    })
+    expect(openTarget(clientContext({}), { kind: 'url', url: 'https://example.com/' })).toEqual({
+      ok: false,
+      reason: 'no-window',
+    })
   })
 
   it('given no browser window then an external url target reports no-window', () => {

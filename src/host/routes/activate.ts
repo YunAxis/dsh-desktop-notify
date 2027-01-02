@@ -16,7 +16,7 @@ import type { WebRouteLike } from '../dsh.ts'
 import type { ClickRecord } from '../ledger.ts'
 import type { RateLimiter } from '../rate-limit.ts'
 import type { TokenService } from '../token.ts'
-import { readToken, rejectRateLimited, rejectToken, remoteKey } from './admission.ts'
+import { claimClick, readToken } from './admission.ts'
 import { isDirectHostRequest, isSameOrigin, sendJson, sendProblem } from './http.ts'
 
 /** Dependencies of the activate route. */
@@ -49,34 +49,14 @@ export function createActivateHandler(deps: ActivateRouteDeps): WebRouteLike['ha
     }
     // A desktop action is only a lookup key. The signed capability owns the
     // retry budget and reservation; an unknown ticket is an invalid request.
-    const capability = raw.startsWith('ddnw1.')
+    // Only tokens issued before purpose binding can arrive as raw capabilities.
+    const ticket = raw.startsWith('ddnw1.')
+    const entrance = ticket ? 'windows-desktop' : 'legacy'
+    const capability = ticket
       ? (deps.runtime() === 'desktop' && deps.lookupAction?.(raw)) || ''
       : raw
-    const verified = deps.token.verify(capability)
-    if (!verified.ok) {
-      const decision = deps.limiter.take(remoteKey(req), deps.now())
-      if (!decision.allowed) {
-        rejectRateLimited(res, decision, '/dnotify/activate')
-        return
-      }
-      rejectToken(res, verified, '/dnotify/activate')
-      return
-    }
-    // A no-effect attempt returns the reservation, so the same capability can
-    // be presented again. Cap that retry loop per token without sharing the
-    // address bucket that failed attempts use.
-    const tokenBudget = deps.limiter.take(`token:${verified.claims.jti}`, deps.now())
-    if (!tokenBudget.allowed) {
-      rejectRateLimited(res, tokenBudget, '/dnotify/activate')
-      return
-    }
-    // Verification and reservation happen atomically here; a lost race or a
-    // full journal is rejected without writing anything back.
-    const claimed = deps.token.consume(capability)
-    if (!claimed.ok) {
-      rejectToken(res, claimed, '/dnotify/activate')
-      return
-    }
+    const claimed = claimClick(req, res, deps, '/dnotify/activate', capability, entrance)
+    if (!claimed) return
     // Single-use: reserve the token before the forwarder can cause a launch or
     // a delivery, and return the reservation when nothing was reached.
     const release = (): void => {

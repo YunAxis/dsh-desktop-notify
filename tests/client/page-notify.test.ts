@@ -21,7 +21,7 @@ const delivery: Delivery = {
 
 class FakeNotification {
   static readonly instances: FakeNotification[] = []
-  onclick: (() => void) | null = null
+  onclick: ((event: Pick<Event, 'isTrusted'>) => void) | null = null
   onclose: (() => void) | null = null
   onerror: (() => void) | null = null
   onshow: (() => void) | null = null
@@ -44,7 +44,7 @@ class FakeNotification {
   }
 
   click(): void {
-    this.onclick?.()
+    this.onclick?.({ isTrusted: true })
   }
 }
 
@@ -73,6 +73,33 @@ function notifierWithFailingClose(maxActive = 2) {
 }
 
 describe('createPageNotifier', () => {
+  it.each(['shown', 'clicked', 'closed', 'revoked', 'disposed'])(
+    'ignores a late presentation error after the item was %s',
+    (outcome) => {
+      let granted = true
+      const onShowError = vi.fn()
+      const notifier = createPageNotifier({
+        ctor: ctor(),
+        permission: () => (granted ? 'granted' : 'denied'),
+        focus: vi.fn(),
+        onActivate: vi.fn(),
+        onShowError,
+      })
+      expect(notifier.show(delivery).shown).toBe(true)
+      const item = FakeNotification.instances.at(-1)
+      if (!item?.onerror) throw new Error('missing error handler')
+      const fail = item.onerror
+      if (outcome === 'shown') item.onshow?.()
+      if (outcome === 'clicked') item.click()
+      if (outcome === 'closed') item.close()
+      if (outcome === 'revoked') granted = false
+      if (outcome === 'disposed') notifier.closeAll()
+      fail()
+      expect(onShowError).not.toHaveBeenCalled()
+      expect(notifier.active).toBe(0)
+    },
+  )
+
   it.each([false, null, undefined, 'throws'])(
     'skips the preset when silent reads as %s',
     (value) => {
@@ -114,18 +141,30 @@ describe('createPageNotifier', () => {
     const first = FakeNotification.instances.at(-1)
     expect(first?.options.silent).toBe(true)
     expect(onShown).not.toHaveBeenCalled()
-    first?.onshow?.()
-    first?.onshow?.()
+    const show = first?.onshow
+    show?.()
+    show?.()
     expect(onShown).toHaveBeenCalledOnce()
     notifier.show(delivery)
     const failed = FakeNotification.instances.at(-1)
+    const afterError = failed?.onshow
     failed?.onerror?.()
-    failed?.onshow?.()
+    afterError?.()
     notifier.show(delivery)
     const closing = FakeNotification.instances.at(-1)
+    const afterClose = closing?.onshow
     notifier.closeAll()
-    closing?.onshow?.()
+    afterClose?.()
     expect(onShown).toHaveBeenCalledOnce()
+  })
+
+  it('selects the session once when a foreground API throws', () => {
+    const { first, focus, onActivate } = notifierWithFailingClose()
+    focus.mockImplementation(() => {
+      throw new Error('focus denied')
+    })
+    expect(() => first.click()).not.toThrow()
+    expect(onActivate).toHaveBeenCalledOnce()
   })
 
   it('shows a page notification and routes its click through focus and activation', () => {
@@ -154,6 +193,24 @@ describe('createPageNotifier', () => {
     expect(onActivate).toHaveBeenCalledWith(delivery, (result as { clickId: string }).clickId)
     expect(notification?.closed).toBe(true)
     expect(notifier.active).toBe(0)
+  })
+
+  it('rechecks permission if the click beats the browser revocation event', () => {
+    let allowed = true
+    const onActivate = vi.fn()
+    const focus = vi.fn()
+    const notifier = createPageNotifier({
+      ctor: ctor(),
+      permission: () => (allowed ? 'granted' : 'denied'),
+      focus,
+      onActivate,
+    })
+    expect(notifier.show(delivery).shown).toBe(true)
+    allowed = false
+    FakeNotification.instances.at(-1)?.click()
+    expect(notifier.active).toBe(0)
+    expect(focus).not.toHaveBeenCalled()
+    expect(onActivate).not.toHaveBeenCalled()
   })
 
   it('reports permission states without constructing a notification', () => {

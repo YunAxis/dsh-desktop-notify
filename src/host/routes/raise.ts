@@ -18,12 +18,15 @@ import type { Runtime } from '../../shared/contract.ts'
 import type { PeerScope, WebRouteLike } from '../dsh.ts'
 import type { RateLimiter } from '../rate-limit.ts'
 import { remoteKey } from './admission.ts'
-import { isDirectHostRequest, sendEmpty, sendProblem } from './http.ts'
+import { isDirectHostRequest, sendEmpty, sendJson, sendProblem } from './http.ts'
 
 /** Dependencies of the raise route. */
 export interface RaiseRouteDeps {
-  readonly raiseWindow: () => Promise<{ readonly ok: boolean }>
+  readonly raiseWindow: (
+    eligible: () => boolean,
+  ) => Promise<{ readonly ok: boolean; readonly reason?: string }>
   readonly runtime: () => Runtime
+  readonly enabled?: () => boolean
   readonly limiter: RateLimiter
   readonly now: () => number
 }
@@ -33,7 +36,7 @@ export function createRaiseHandler(deps: RaiseRouteDeps): WebRouteLike['handler'
   return async (req, res, peer?: PeerScope) => {
     // The page sends no body; drain it so the socket can be reused.
     req.resume()
-    if (peer?.principal.kind !== 'owner') {
+    if (peer?.principal.kind !== 'owner' || peer.signal?.aborted || deps.enabled?.() === false) {
       sendProblem(res, 'forbidden', '仅本机所有者可唤起桌面窗口。', '/dnotify/raise')
       return
     }
@@ -51,7 +54,17 @@ export function createRaiseHandler(deps: RaiseRouteDeps): WebRouteLike['handler'
       sendProblem(res, 'rate-limited', '请求过于频繁。', '/dnotify/raise')
       return
     }
-    const result = await deps.raiseWindow()
+    const result = await deps.raiseWindow(
+      () =>
+        !res.destroyed &&
+        !peer.signal?.aborted &&
+        deps.enabled?.() !== false &&
+        deps.runtime() === 'desktop',
+    )
+    if (!result.ok && result.reason === 'foreground-unconfirmed') {
+      sendJson(res, 202, { focused: false, reason: result.reason })
+      return
+    }
     if (!result.ok) {
       sendProblem(res, 'server-busy', '桌面窗口暂不可唤起，请从任务栏打开。', '/dnotify/raise')
       return

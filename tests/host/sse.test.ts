@@ -223,6 +223,19 @@ describe('SseHub', () => {
     }
   })
 
+  it('counts the frame being flushed as well as the tail when drain hits a broken socket', () => {
+    const hub = new SseHub()
+    const res = response()
+    res.shouldBlock = true
+    hub.open(pageId, res)
+    hub.send(pageId, delivery(1))
+    hub.send(pageId, delivery(2))
+    res.failWrites = true
+    res.emit('drain')
+    expect(hub.size).toBe(0)
+    expect(hub.dropped).toBe(2)
+  })
+
   it('buffers bounded frames under backpressure and refuses the overflow', () => {
     const hub = new SseHub({ pingMs: 60_000, queueDepth: 2 })
     const res = response()

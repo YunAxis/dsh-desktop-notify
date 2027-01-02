@@ -11,10 +11,14 @@
  * one backend and the notifier calls it at most once per intent.
  */
 
+import type { NativeBackendKind } from '../../shared/contract.ts'
 import type { TargetKind } from '../../shared/target.ts'
+import type { NativeJump } from '../native-jump.ts'
 
 /** Everything a native backend may render or carry into an activation. */
 export interface NotificationItem {
+  /** In-process capability only. Never serialize this or pass it to the OS. */
+  readonly nativeJump?: NativeJump
   readonly deliveryId: string
   readonly title: string
   readonly body: string
@@ -68,10 +72,26 @@ export interface BackendFailure {
 /** A backend success. */
 export interface BackendSuccess {
   readonly ok: true
+  /** This specific toast carried the issued Desktop button in its XML. */
+  readonly actionAttached?: true
 }
 
 /** Result of showing one notification. */
 export type BackendResult = BackendSuccess | BackendFailure
+
+/** The host can withdraw a pending item or refresh its text until OS handoff. */
+export type RefreshBody = () => string | null
+export const WITHDRAWN = { ok: false, reason: 'delivery-withdrawn' } as const
+
+/** Call synchronously after the last await and before sending any display text. */
+export function currentBody(item: NotificationItem, refresh?: RefreshBody): string | null {
+  if (!refresh) return item.body
+  try {
+    return refresh()
+  } catch {
+    return null
+  }
+}
 
 /**
  * One platform notification service.
@@ -81,7 +101,7 @@ export type BackendResult = BackendSuccess | BackendFailure
  * is treated as a dropped native delivery.
  */
 export interface NotificationBackend {
-  readonly kind: 'win32-toast' | 'linux-dbus'
+  readonly kind: NativeBackendKind
   /**
    * Whether a click can still reach the host. Registration is best-effort and
    * never gates display: a missing handler costs the click, not the toast.
@@ -96,7 +116,7 @@ export interface NotificationBackend {
   /** Why the last availability probe failed, when the backend knows. */
   unavailable?(): string | null
   probe(): Promise<boolean>
-  show(item: NotificationItem): Promise<BackendResult>
+  show(item: NotificationItem, refresh?: RefreshBody): Promise<BackendResult>
   /**
    * Remove this app's notifications from the OS history, when the platform
    * exposes one. Absent means the platform has no such control.

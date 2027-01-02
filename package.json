@@ -22,11 +22,12 @@
     "build": "node scripts/clean.mjs && tsc -p tsconfig.host.json && node scripts/build-client.mjs",
     "check": "biome check . && tsc -p tsconfig.host.json --noEmit && tsc -p tsconfig.client.json && tsc -p tsconfig.test.json",
     "check:arch": "node scripts/check-layers.mjs src",
+    "check:bundles": "node scripts/check-bundles.mjs",
     "check:budget": "node scripts/check-budget.mjs",
     "test": "vitest run",
     "test:coverage": "vitest run --coverage",
     "audit": "npm audit --omit=dev --audit-level=high",
-    "verify": "npm run check && npm run check:arch && npm run test:coverage && npm run build && npm run check:budget",
+    "verify": "npm run check && npm run check:arch && npm run test:coverage && npm run build && npm run check:bundles && npm run check:budget",
     "prepare": "npm run build"
   },
   "dsh": {
@@ -43,7 +44,7 @@
   },
   "engines": {
     "node": "^24.9.0 || >=26.0.0",
-    "dsh": ">=0.2.2-rc.2 <=0.3.1"
+    "dsh": ">=0.2.2-rc.2 <=0.5.0"
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.12",

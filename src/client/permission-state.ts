@@ -2,8 +2,10 @@
 // Copyright (C) 2026 苏拾柒 and 沐云Mvyvn
 
 import type { PagePermission } from '../shared/contract.ts'
+import { notificationPermission } from './notify.ts'
+import { isHomeScreenApp, mobilePlatform, workerContainer } from './web-notifications.ts'
 
-export type PermissionState = PagePermission
+export type PermissionState = PagePermission | 'home-screen'
 
 type Listener = (state: PermissionState) => void
 
@@ -18,9 +20,16 @@ const pendingRequests = new WeakMap<Document, Promise<PermissionState>>()
 /** `Notification` can be present but misleading on insecure HTTP origins. */
 export function readPermissionState(): PermissionState {
   if (typeof window !== 'undefined' && window.isSecureContext === false) return 'insecure'
-  if (typeof Notification === 'undefined') return 'unsupported'
-  const { permission } = Notification
-  return permission === 'granted' || permission === 'denied' ? permission : 'default'
+  const mobile = mobilePlatform()
+  if (mobile === 'ios' && !isHomeScreenApp()) return 'home-screen'
+  if (mobile && !workerContainer()) return 'unsupported'
+  return notificationPermission()
+}
+
+/** Keep platform-specific installation guidance out of page reports. */
+export function readPagePermission(): PagePermission {
+  const state = readPermissionState()
+  return state === 'home-screen' ? 'unsupported' : state
 }
 
 function notify(listener: Listener, state: PermissionState): void {
@@ -66,7 +75,8 @@ function createWatcher(win: Window, doc: Document): PermissionWatcher {
   win.addEventListener('focus', refresh)
   win.addEventListener('pageshow', refresh)
   doc.addEventListener('visibilitychange', refresh)
-  if (current !== 'insecure' && current !== 'unsupported') void bindPermissionStatus()
+  if (current !== 'insecure' && current !== 'unsupported' && current !== 'home-screen')
+    void bindPermissionStatus()
 
   return {
     refresh,
@@ -111,15 +121,13 @@ function requestForPage(doc: Document): Promise<PermissionState> {
     pendingRequests.delete(doc)
     return watchers.get(doc)?.refresh() ?? readPermissionState()
   }
-  try {
-    // Start synchronously within the user's gesture. The eventual result can
-    // be older than the current permission, so it only wakes the watcher.
-    const request = Notification.requestPermission().then(settle, settle)
-    pendingRequests.set(doc, request)
-    return request
-  } catch {
-    return Promise.resolve(settle())
-  }
+  // Older Safari uses only the callback. Invoke once, within the gesture, and
+  // let either completion wake the same live permission check.
+  const request = new Promise<NotificationPermission>((resolve, reject) => {
+    Notification.requestPermission(resolve)?.then(resolve, reject)
+  }).then(settle, settle)
+  pendingRequests.set(doc, request)
+  return request
 }
 
 /** Only user-gesture handlers call this; settled/blocked states never ask again. */

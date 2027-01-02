@@ -15,6 +15,7 @@ import { buildNotification } from '../domain/notification.ts'
 import type { HostContext, LoggerLike } from './dsh.ts'
 import { mcpServers } from './mcp-manager.ts'
 import type { Notifier } from './notifier.ts'
+import { MAX_PAGE_WAIT_MS, MAX_SAMPLE_MS, type StartupTiming } from './startup-history.ts'
 
 const STARTUP_FLAG = Symbol.for('dsh-desktop-notify.startup-brief.v1')
 const MARKET_NAMES = new Set(['dshmarket', 'dsh-market'])
@@ -57,6 +58,9 @@ export interface StartupReporterOptions {
   readonly browserEnabled?: () => boolean
   /** A live stream with a report confirming it can receive browser notifications. */
   readonly browserPageReady?: () => boolean
+  /** Learn from the first usable local Web page, even if it arrived after fallback. */
+  readonly pageTiming?: StartupTiming
+  readonly learnablePage?: () => boolean
   /** Read live: active integrations are allowed and the brief is enabled. */
   readonly integrationsEnabled?: () => boolean
   /** Whether at least one page currently holds a stream. */
@@ -210,6 +214,8 @@ export function createStartupReporter(options: StartupReporterOptions): StartupR
   let updatable: number | null = null
   let marketPending = true
   let startedAt = 0
+  let learningSince: number | undefined
+  let preparing = false
   let pageSeenAt = 0
   let timer: NodeJS.Timeout | null = null
 
@@ -222,11 +228,15 @@ export function createStartupReporter(options: StartupReporterOptions): StartupR
   }
 
   const send = async (): Promise<void> => {
-    if (disposed || finished || summary === null) return
-    finished = true
+    if (disposed || finished || preparing || summary === null) return
+    preparing = true
     clearTimer()
     const resumable = integrationsEnabled() ? await optionalRead(500, resumableSessions) : 0
+    preparing = false
     if (disposed) return
+    // A stream may close while awaiting the optional session snapshot.
+    if (verdict().kind !== 'send') return maybeSend()
+    finished = true
     const linked = integrationsEnabled()
     const unlinkedBody = startupBody(summary, null)
     const intent = buildNotification({
@@ -267,13 +277,30 @@ export function createStartupReporter(options: StartupReporterOptions): StartupR
     const needsMarket = wantsMarketReport()
     const browserReady = options.browserPageReady?.() ?? pageSeenAt !== 0
     if (!needsMarket && (!browserEnabled() || browserReady)) return { kind: 'send' }
-    const atMs =
-      needsMarket && pageSeenAt !== 0 ? pageSeenAt + marketWaitMs : startedAt + updateWaitMs
+    // An early market response (or its timeout) cannot shorten the page wait.
+    const marketDeadline = !needsMarket
+      ? 0
+      : pageSeenAt !== 0
+        ? pageSeenAt + marketWaitMs
+        : startedAt + updateWaitMs
+    let pageDeadline = 0
+    if (browserEnabled() && !browserReady) {
+      const budget = options.pageTiming?.waitMs() ?? updateWaitMs
+      pageDeadline = startedAt + budget
+      if (options.pageTiming && pageSeenAt !== 0) {
+        // Allow a late first handshake to report permission. Reconnects never renew it.
+        pageDeadline = Math.max(
+          pageDeadline,
+          Math.min(startedAt + MAX_PAGE_WAIT_MS, pageSeenAt + 3_000),
+        )
+      }
+    }
+    const atMs = Math.max(pageDeadline, marketDeadline)
     return Date.now() >= atMs ? { kind: 'send' } : { kind: 'wait-until', atMs }
   }
 
   const maybeSend = (): void => {
-    if (disposed || finished) return
+    if (disposed || finished || preparing) return
     observePage()
     const decision = verdict()
     if (decision.kind === 'send') {
@@ -374,6 +401,7 @@ export function createStartupReporter(options: StartupReporterOptions): StartupR
         }
         g[STARTUP_FLAG] = true
       }
+      if (options.pageTiming && browserEnabled()) learningSince = Date.now()
       void (async () => {
         await settle()
         if (disposed) return
@@ -400,7 +428,19 @@ export function createStartupReporter(options: StartupReporterOptions): StartupR
       if (pageSeenAt === 0) pageSeenAt = Date.now()
       maybeSend()
     },
-    pageReported: maybeSend,
+    pageReported() {
+      if (disposed) return
+      if (learningSince !== undefined) {
+        const elapsed = Date.now() - learningSince
+        if (elapsed < 0 || elapsed > MAX_SAMPLE_MS || !browserEnabled()) {
+          learningSince = undefined
+        } else if (options.browserPageReady?.() && options.learnablePage?.()) {
+          learningSince = undefined
+          options.pageTiming?.observe(elapsed)
+        }
+      }
+      maybeSend()
+    },
     reportUpdatable(value) {
       if (wantsMarketReport()) {
         marketPending = false

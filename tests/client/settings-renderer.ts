@@ -273,6 +273,7 @@ export function setupPermissionSettings(options: {
   readonly mutate?: PageFormLike['mutate']
 }) {
   const window = Object.assign(new EventTarget(), { isSecureContext: options.isSecureContext })
+  Object.assign(window, { top: window })
   vi.stubGlobal('window', window)
   vi.stubGlobal('document', Object.assign(new EventTarget(), { getElementById: () => null }))
   const notification = { permission: options.permission ?? 'default', requestPermission: vi.fn() }

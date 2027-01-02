@@ -44,13 +44,15 @@ export function firefoxStatus(firefox: FirefoxPrefSnapshot | null): {
       return { label: '符号链接，无法自动写入', tone: 'warn' }
     case 'user-js-unreadable':
       return { label: '配置不可安全读取', tone: 'error' }
+    case 'user-js-conflict':
+      return { label: 'user.js 存在自定义设置，请手动检查', tone: 'warn' }
     case null:
       break
   }
   if (firefox.available && firefox.writable) {
     return firefox.configured
-      ? { label: '宿主配置已设', tone: 'ok' }
-      : { label: '宿主配置未设', tone: 'warn' }
+      ? { label: '宿主配置使用兼容模式，可能影响前台切换', tone: 'warn' }
+      : { label: '宿主配置使用默认模式（推荐）', tone: 'ok' }
   }
   return { label: '不可用', tone: 'error' }
 }
@@ -66,10 +68,13 @@ function firefoxToggleAction(options: {
     const active = options.lifetime.current
     if (!active?.ready || active.pending) return
     const action = options.firefox.configured ? 'revert' : 'set'
-    const verb = action === 'set' ? '设置' : '撤回设置'
+    const verb = action === 'set' ? '启用兼容模式（false）' : '恢复默认模式（true）'
     const confirmText = [
-      `将${verb}宿主选定的 Firefox 配置（通常是默认配置，不一定是当前配置）。`,
-      '将关闭 DSH 宿主设备上的所有 Firefox 窗口并尝试重启，不影响其他浏览器；Firefox 中未保存的内容可能丢失。',
+      action === 'set'
+        ? '仅在点击没有触发会话跳转时尝试。兼容模式可能导致窗口只在任务栏闪烁。'
+        : '恢复 Firefox 通知服务的前台授权传递。',
+      `将在宿主选定的 Firefox 配置中通过 user.js ${verb}。该配置可能和当前页面使用的配置不同。`,
+      '将关闭 DSH 宿主设备上的所有 Firefox 窗口并尝试重启，未保存的内容可能丢失。',
       '插件只尝试重新打开一个 DSH 入口。其他网页能否恢复由 Firefox 自身设置决定。继续？',
     ].join('\n')
     if (!window.confirm(confirmText) || options.lifetime.current !== active) return

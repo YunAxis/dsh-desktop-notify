@@ -10,26 +10,57 @@
  * injected so the order can be tested without a worker.
  */
 
-import type { AckReport, AckResult, ClickEntry } from '../shared/contract.ts'
+import type { AckReport, AckResult } from '../shared/contract.ts'
 import type { ClickTarget } from '../shared/target.ts'
 import { notificationLink } from './deeplink.ts'
 import { closeNotification } from './notify.ts'
+import { boundedRequest } from './request-policy.ts'
 import { parseClickData } from './sw-message.ts'
 import type { NavigateMessage, SwNotificationClickEvent, SwWindowClient } from './sw-types.ts'
+import { type ReadyWindow, selectWindow } from './sw-window.ts'
 
 /** Browser surface the worker binds; `service-worker.ts` is the only consumer. */
 export interface NotificationClickPort {
   readonly origin: string
+  allowed?(): boolean
   matchAllWindows(): Promise<readonly SwWindowClient[]>
-  focusWindow(window: SwWindowClient): Promise<boolean>
-  postMessage(window: SwWindowClient, message: NavigateMessage): void
+  focusWindow(window: SwWindowClient): Promise<unknown>
+  postMessage(recipient: ReadyWindow, message: NavigateMessage): void
   openWindow(url: string): Promise<SwWindowClient | null>
   postAck(report: AckReport): Promise<void>
   now(): number
 }
 
 /** Entrance recorded for every ack this module sends. */
-const ENTRY: ClickEntry = 'browser-sw'
+const ENTRY = 'browser-sw'
+const CLIENT_TIMEOUT_MS = 1_000
+const OPEN_TIMEOUT_MS = 4_000
+const ACK_TIMEOUT_MS = 1_500
+
+// These browser calls have no abort parameter. Start in the current click task,
+// then stop observing on timeout. A late result never triggers a second action.
+async function within<T>(ms: number, start: () => Promise<T>): Promise<T | undefined> {
+  let timeout: ReturnType<typeof setTimeout> | undefined
+  try {
+    return await Promise.race([
+      start(),
+      new Promise<undefined>((resolve) => {
+        timeout = setTimeout(() => resolve(undefined), ms)
+      }),
+    ])
+  } finally {
+    clearTimeout(timeout)
+  }
+}
+
+/** Keep the worker alive briefly for focus, without blocking the message on it. */
+async function requestFocus(port: NotificationClickPort, window: SwWindowClient): Promise<void> {
+  try {
+    await within(CLIENT_TIMEOUT_MS, () => port.focusWindow(window))
+  } catch {
+    // A refused or stale window can still accept a session target.
+  }
+}
 
 /**
  * How long a click id stays remembered. A notification can only be clicked
@@ -63,33 +94,32 @@ function claimClick(clickId: string, nowMs: number): boolean {
   return true
 }
 
-function isDshWindow(window: SwWindowClient, origin: string): boolean {
-  try {
-    const url = new URL(window.url)
-    return url.origin === origin && url.pathname === '/'
-  } catch {
-    return false
-  }
-}
-
-/** Treat clients outside the worker's own DSH page as absent. */
-async function pickWindow(port: NotificationClickPort): Promise<SwWindowClient | undefined> {
-  const windows = await port.matchAllWindows().catch((): readonly SwWindowClient[] => [])
-  let first: SwWindowClient | undefined
-  for (const window of windows) {
-    if (!isDshWindow(window, port.origin)) continue
-    if (window.focused) return window
-    first ??= window
-  }
-  return first
-}
+/** Only pre-dispatch selection can be superseded. Never replay a committed handoff. */
+let selecting: AbortController | undefined
 
 /** Ack is diagnostic: a failed POST must not undo a click that already reached the user. */
 async function reportClick(port: NotificationClickPort, report: AckReport): Promise<void> {
   try {
-    await port.postAck(report)
+    await within(ACK_TIMEOUT_MS, () => port.postAck(report))
   } catch {
     return
+  }
+}
+
+async function openOnce(
+  port: NotificationClickPort,
+  url: string,
+  success: 'no-window' | 'navigated',
+): Promise<AckResult> {
+  try {
+    const opened = await within(OPEN_TIMEOUT_MS, () => port.openWindow(url))
+    if (opened === undefined) return 'open-unconfirmed'
+    // Even a successful cross-origin open resolves with no WindowClient.
+    if (opened === null)
+      return new URL(url).origin === port.origin ? 'open-failed' : 'open-unconfirmed'
+    return success
+  } catch {
+    return 'open-failed'
   }
 }
 
@@ -120,35 +150,44 @@ export async function handleNotificationClick(
   port: NotificationClickPort,
   event: SwNotificationClickEvent,
 ): Promise<void> {
+  if (!event.isTrusted) return
   const data = parseClickData(event.notification.data, event.notification.tag)
   if (data === null) return
   const deepLink = notificationLink(port.origin, data.wireTarget)
-  if (data.target.kind !== 'url' && data.target.kind !== 'none' && data.deepLink !== deepLink)
-    return
+  if (data.deepLink !== deepLink) return
   closeNotification(event.notification)
   if (!claimClick(data.clickId, port.now())) return
-  if (data.target.kind === 'none') return
+  if (data.target.kind === 'none' || port.allowed?.() === false) return
+  selecting?.abort()
+  selecting = undefined
 
   // URL targets never become a DSH page. Open them directly in this click's
   // user activation instead of handing a later task to a page whose
   // `window.open` would be a blocked popup.
   if (data.target.kind === 'url') {
-    try {
-      const opened = await port.openWindow(data.target.url)
-      await reportClick(port, ackReport(data, opened === null ? 'open-failed' : 'navigated'))
-    } catch {
-      await reportClick(port, ackReport(data, 'open-failed'))
-    }
+    const result = await openOnce(port, data.target.url, 'navigated')
+    await reportClick(port, ackReport(data, result))
     return
   }
 
-  const window = await pickWindow(port)
-  if (window !== undefined) {
-    await port.focusWindow(window).catch(() => false)
+  const current = new AbortController()
+  selecting = current
+  const windows = await boundedRequest(current.signal, CLIENT_TIMEOUT_MS, () =>
+    port.matchAllWindows(),
+  )
+  const recipient = await selectWindow(windows ?? [], port.origin, current.signal)
+  if (selecting === current) selecting = undefined
+  if (recipient === 'blocked') return
+  if (current.signal.aborted || port.allowed?.() === false) {
+    recipient?.channel.close()
+    return
+  }
+  if (recipient) {
+    const focus = requestFocus(port, recipient.window)
     // The page must still learn the target when focus was refused: the click
     // already happened, and the page can at least select the session.
     try {
-      port.postMessage(window, {
+      port.postMessage(recipient, {
         type: 'ddn:navigate',
         clickId: data.clickId,
         deliveryId: data.deliveryId,
@@ -156,14 +195,13 @@ export async function handleNotificationClick(
       })
     } catch {
       await reportClick(port, ackReport(data, 'focus-failed'))
+    } finally {
+      recipient.channel.close()
     }
+    await focus
     return
   }
 
-  try {
-    const opened = await port.openWindow(deepLink)
-    await reportClick(port, ackReport(data, opened === null ? 'open-failed' : 'no-window'))
-  } catch {
-    await reportClick(port, ackReport(data, 'open-failed'))
-  }
+  const result = await openOnce(port, deepLink, 'no-window')
+  await reportClick(port, ackReport(data, result))
 }

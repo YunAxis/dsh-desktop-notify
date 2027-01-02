@@ -4,6 +4,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { BrowserSound } from '../../src/client/browser-preferences.ts'
 import { createNotificationSounds } from '../../src/client/notification-sound.ts'
+import { PRESETS, renderPreset } from '../../src/client/sound-presets.ts'
 
 function fixture(sound: BrowserSound = 'bell', suspended = false) {
   vi.useFakeTimers()
@@ -19,23 +20,21 @@ function fixture(sound: BrowserSound = 'bell', suspended = false) {
       this.state = 'closed'
     })
     source = {
-      frequency: { setValueAtTime: vi.fn(), exponentialRampToValueAtTime: vi.fn() },
-      connect: vi.fn(),
-      start: vi.fn(),
-      stop: vi.fn(),
-      onended: null as (() => void) | null,
-    }
-    gain = {
+      buffer: null as AudioBuffer | null,
       connect: vi.fn(),
       disconnect: vi.fn(),
-      gain: {
-        setValueAtTime: vi.fn(),
-        linearRampToValueAtTime: vi.fn(),
-        exponentialRampToValueAtTime: vi.fn(),
-      },
+      start: vi.fn(),
+      onended: null as (() => void) | null,
     }
-    createOscillator = () => this.source
-    createGain = () => this.gain
+    createBuffer(channels: number, length: number, rate: number) {
+      const data = Array.from({ length: channels }, () => new Float32Array(length))
+      return {
+        duration: length / rate,
+        numberOfChannels: channels,
+        getChannelData: (i: number) => data[i],
+      }
+    }
+    createBufferSource = () => this.source
     constructor() {
       contexts.push(this)
     }
@@ -50,6 +49,24 @@ afterEach(() => {
 })
 
 describe('page-local notification sound', () => {
+  it('plays the same stereo samples as the exporter and keeps file imports mono', async () => {
+    const { contexts, sounds } = fixture()
+    const clip = `pcm1:${btoa('ab'.repeat(480))}` as const
+    expect(await sounds.preview(clip)).toBe(true)
+    expect(contexts[0]?.source.buffer?.numberOfChannels).toBe(1)
+    for (const preset of PRESETS) {
+      expect(await sounds.preview(preset)).toBe(true)
+      const buffer = contexts.at(-1)?.source.buffer
+      expect(buffer?.numberOfChannels).toBe(2)
+      for (const [index, expected] of renderPreset(preset).entries()) {
+        const channel = buffer?.getChannelData(index)
+        expect(channel).toHaveLength(expected.length)
+        expect(channel?.every((sample, i) => sample === expected[i])).toBe(true)
+      }
+    }
+    sounds.dispose()
+  })
+
   it('never touches audio for silent or system and skips stale display events', async () => {
     const { contexts, preferences, sounds } = fixture()
     const first = sounds.notification()
@@ -75,7 +92,7 @@ describe('page-local notification sound', () => {
     const { contexts, sounds } = fixture()
     await sounds.preview('bell')
     const earlier = sounds.notification()
-    expect(contexts[0]?.gain.disconnect).toHaveBeenCalledOnce()
+    expect(contexts[0]?.source.disconnect).toHaveBeenCalledOnce()
     const latest = sounds.notification()
     earlier.onShown?.()
     expect(contexts).toHaveLength(1)
@@ -98,16 +115,14 @@ describe('page-local notification sound', () => {
     expect(contexts[1]?.close).toHaveBeenCalledOnce()
     const current = contexts[2]
     if (!current) throw new Error('missing audio context')
-    expect(contexts[1]?.gain.disconnect).toHaveBeenCalledBefore(current.source.start)
-    expect(
-      new Set(contexts.map((ctx) => ctx.source.frequency.setValueAtTime.mock.calls[0]?.[0])).size,
-    ).toBe(3)
+    expect(contexts[1]?.source.disconnect).toHaveBeenCalledBefore(current.source.start)
+    expect(new Set(contexts.map((ctx) => ctx.source.buffer?.duration)).size).toBe(3)
     for (const ctx of contexts) {
-      expect(ctx.source.stop.mock.calls[0]?.[0]).toBeLessThan(ctx.currentTime + 0.6)
-      expect(ctx.gain.connect).toHaveBeenCalledWith(ctx.destination)
+      expect(ctx.source.buffer?.duration).toBeLessThan(0.8)
+      expect(ctx.source.connect).toHaveBeenCalledWith(ctx.destination)
     }
     sounds.dispose()
-    expect(contexts[2]?.gain.disconnect).toHaveBeenCalledOnce()
+    expect(contexts[2]?.source.disconnect).toHaveBeenCalledOnce()
     expect(contexts[2]?.close).toHaveBeenCalledOnce()
     expect(vi.getTimerCount()).toBe(0)
   })

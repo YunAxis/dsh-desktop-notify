@@ -2,6 +2,7 @@
 // Copyright (C) 2026 苏拾柒 and 沐云Mvyvn
 
 import { describe, expect, it, vi } from 'vitest'
+import * as soundFile from '../../src/client/custom-sound.ts'
 import type { ConfigFormSnapshotLike } from '../../src/client/dsh-ctx.ts'
 import type { PageFormLike } from '../../src/client/settings-ui-types.ts'
 import { NOTIFICATION_KINDS, normalizeKindSettings } from '../../src/shared/kinds.ts'
@@ -45,9 +46,16 @@ describe('settings form rendering', () => {
     expect(
       collect(tree, (element) => /ddn-(?:row__|card__)?hint/.test(String(element.props.className))),
     ).toEqual([])
+    expect(rowLabels(host).slice(1, 4)).toEqual([
+      '原生通知管线总开关',
+      '实验性原生通知精确跳转',
+      '聚焦门控默认开关',
+    ])
+    expect(setting(host, 'experimentalNativeJump')?.props['aria-checked']).toBe('false')
     expect(switchFields(host)).toEqual([
       'browser',
       'native',
+      'experimentalNativeJump',
       'defaultFocusGateEnabled',
       'debug',
       'api',
@@ -62,6 +70,41 @@ describe('settings form rendering', () => {
     expect(switchFields(browser)).toEqual(['browserEnabled', 'focusGateEnabled'])
     expect(switchFields(kinds)[0]).toBe('types.startup.enabled')
     expect(switchFields(kinds)).not.toContain('focusGateEnabled')
+  })
+
+  it.each([
+    ['dsh-app:', 'localhost', 'Windows Chrome/158.0'],
+    ['http:', 'localhost', 'Windows Chrome/158.0 Electron/41.0'],
+    ['https:', 'remote.example', 'Windows Firefox/156.0'],
+    ['http:', '127.0.0.1', 'Macintosh Chrome/158.0'],
+  ])('always displays the saved host toggle on %s//%s in %s', (protocol, hostname, userAgent) => {
+    vi.stubGlobal('location', { protocol, hostname })
+    vi.stubGlobal('navigator', { userAgent })
+    const view = setupPermissionSettings({
+      isSecureContext: true,
+      permission: 'granted',
+      snapshot: {
+        status: 'ready',
+        writable: true,
+        revision: 1,
+        value: { experimentalNativeJump: true },
+      },
+    })
+    view.pipeline.receive(2, accepted({ access: 'remote', native: 'blocked' }))
+    const tree = view.rerender()
+    expect(setting(tree, 'sound')).toBeUndefined()
+    expect(switchFields(tree).slice(0, 4)).toEqual([
+      'browser',
+      'native',
+      'experimentalNativeJump',
+      'defaultFocusGateEnabled',
+    ])
+    view.pipeline.close(2)
+    const toggle = setting(view.rerender(), 'experimentalNativeJump')?.props
+    expect(toggle?.['aria-checked']).toBe('true')
+    if (typeof toggle?.onClick !== 'function') throw new Error('missing toggle')
+    toggle.onClick()
+    expect(view.set).toHaveBeenCalledExactlyOnceWith('experimentalNativeJump', false)
   })
 
   it('selects and previews a local sound without requiring host writes or permission', async () => {
@@ -82,7 +125,7 @@ describe('settings form rendering', () => {
     press(trigger()?.props.onClick)
     expect(
       collect(test.rerender(), (node) => node.props.className === 'ddn-menu__label').map(childText),
-    ).toEqual(['静音', '跟随系统', '清铃', '水滴', '轻敲'])
+    ).toEqual(['静音', '跟随系统', '叮咚', '水珠', '轻叩', '星落', '雀跃', '月光'])
     expect(options()[1]?.props['aria-selected']).toBe('true')
     const keyDown = collect(test.rerender(), (node) => node.props.role === 'listbox')[0]?.props
       .onKeyDown
@@ -114,6 +157,54 @@ describe('settings form rendering', () => {
     expect(test.notification.requestPermission).not.toHaveBeenCalled()
   })
 
+  it.each(['finish', 'failure', 'preset', 'remote', 'summary'])(
+    'handles a pending local file import followed by %s',
+    async (next) => {
+      const view = setupPermissionSettings({ isSecureContext: true, permission: 'granted' })
+      const pending = Promise.withResolvers<soundFile.CustomSound>()
+      const read = vi.spyOn(soundFile, 'importSound').mockReturnValue(pending.promise)
+      try {
+        const input = collect(view.tree, (el) => el.type === 'input' && el.props.type === 'file')[0]
+          ?.props
+        if (typeof input?.onChange !== 'function') throw new Error('missing local file picker')
+        const currentTarget = { files: [new File(['x'], 'private.wav')], value: 'private.wav' }
+        input.onChange({ currentTarget })
+        expect(currentTarget.value).toBe('')
+        expect(read).toHaveBeenCalledOnce()
+        view.rerender()
+        if (next === 'preset') view.preferences.store.set('sound', 'drop')
+        if (next === 'remote')
+          view.pipeline.receive(2, accepted({ access: 'remote', native: 'blocked' }))
+        const tree = view.rerender(next === 'summary' ? 'summary' : 'page')
+        if (next === 'remote')
+          expect(collect(tree, (node) => node.props.type === 'file')).toHaveLength(0)
+        const clip = `pcm1:${'A'.repeat(1280)}` as const
+        if (next === 'failure') pending.reject(new Error('decode'))
+        else pending.resolve(clip)
+        await Promise.resolve()
+        expect(view.preferences.store.get().sound).toBe(
+          next === 'finish' ? clip : next === 'preset' ? 'drop' : 'system',
+        )
+        expect(view.set).not.toHaveBeenCalled()
+        if (next === 'failure')
+          expect(
+            collect(view.rerender(), (node) => node.props.role === 'alert')
+              .map(childText)
+              .join(''),
+          ).toContain('无法读取')
+        if (next === 'finish') {
+          const text = collect(view.rerender(), () => true)
+            .map(childText)
+            .join('')
+          expect(text).toContain('自定义铃声')
+          expect(text).not.toContain('pcm1:')
+        }
+      } finally {
+        read.mockRestore()
+      }
+    },
+  )
+
   it('resolves sound choices through the current locale', () => {
     const test = setupPermissionSettings({
       isSecureContext: true,
@@ -123,12 +214,21 @@ describe('settings form rendering', () => {
     const trigger = setting(test.tree, 'sound')
     expect(trigger?.props['aria-label']).toBe('Browser notification sound')
     const description = collect(test.tree, (node) => node.props.id === 'ddn-sound-description')
-    expect(description.map(childText).join('')).toContain('Preview only plays the preset')
+    expect(description.map(childText).join('')).toContain('Plays after the browser confirms')
     const click = trigger?.props.onClick
     if (typeof click === 'function') click()
     expect(
       collect(test.rerender(), (node) => node.props.className === 'ddn-menu__label').map(childText),
-    ).toEqual(['Silent', 'System default', 'Chime', 'Droplet', 'Soft knock'])
+    ).toEqual([
+      'Silent',
+      'System default',
+      'Ding Dong',
+      'Droplets',
+      'Soft Tap',
+      'Stardust',
+      'Skip',
+      'Moonlight',
+    ])
   })
 
   it('places preview next in keyboard order and describes browser sound limitations', () => {
@@ -137,9 +237,9 @@ describe('settings form rendering', () => {
     const tree = test.rerender()
     const buttons = collect(tree, (node) => node.type === 'button')
     const index = buttons.findIndex((node) => node.props['data-ddn-setting'] === 'sound')
-    expect(buttons[index + 1]?.props['aria-label']).toBe('试听 水滴')
+    expect(buttons[index + 1]?.props['aria-label']).toBe('试听 水珠')
     expect(buttons[index + 1]?.props['aria-describedby']).toBe('ddn-sound-description')
-    expect(buttons[index + 1]?.props.title).toContain('试听只播放预设音')
+    expect(buttons[index + 1]?.props.title).toContain('播放所选声音')
     const description = collect(tree, (node) => node.props.id === 'ddn-sound-description')
     expect(description.map(childText).join('')).toContain('自动播放')
     expect(description.map(childText).join('')).toContain('确认系统提示音已静音')
@@ -535,6 +635,28 @@ describe('settings form rendering', () => {
       (element) => element.props['data-ddn-setting'] === 'browser',
     )[0]
     expect(browserSwitch?.props).toMatchObject({ 'aria-checked': 'true', disabled: false })
+  })
+
+  it('separates Electron permission from macOS system settings on the DSH Desktop origin', () => {
+    vi.stubGlobal('location', { protocol: 'dsh-app:' })
+    const test = setupPermissionSettings({ isSecureContext: true, permission: 'granted' })
+    Object.assign(document, { documentElement: { dataset: { platform: 'darwin' } } })
+    const tree = test.reopen()
+    expect(permissionStatus(tree)?.props.title).toContain('系统设置 → 通知')
+    expect(buttonLabels(tree)).toContain('系统权限说明')
+    vi.stubGlobal('location', { protocol: 'https:' })
+    expect(buttonLabels(test.reopen())).not.toContain('系统权限说明')
+  })
+
+  it('offers Home Screen instructions for a remote iOS tab without a notification API', () => {
+    vi.stubGlobal('navigator', { userAgent: 'iPad' })
+    const test = setupPermissionSettings({ isSecureContext: true, permission: null })
+    test.pipeline.receive(2, accepted({ access: 'remote', native: 'blocked' }))
+    const tree = test.reopen()
+    expect(buttonLabels(tree)).not.toContain('申请授权')
+    expect(buttonLabels(tree)).toContain('处理方法')
+    expect(permissionStatus(tree)?.props.title).toContain('添加到主屏幕')
+    expect(statusTexts(tree)).toContain('识别为远程访问，请从主屏幕打开 DSH')
   })
 
   it('distinguishes an unsupported browser from an insecure context', () => {
@@ -937,6 +1059,8 @@ describe('settings form rendering', () => {
     expect(click).toBeTypeOf('function')
     if (typeof click === 'function') click()
     expect(alert).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('about:config'))
+    expect(alert).toHaveBeenCalledWith(expect.stringContaining('默认值 true'))
+    expect(alert).toHaveBeenCalledWith(expect.stringContaining('前台'))
     expect(fetch).toHaveBeenCalledTimes(1)
   })
 

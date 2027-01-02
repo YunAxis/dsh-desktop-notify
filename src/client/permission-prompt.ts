@@ -9,6 +9,7 @@ import {
   requestNotificationPermission,
   watchPermission,
 } from './permission-state.ts'
+import { PERMISSION_STATUS } from './settings-ui-copy.ts'
 import { ensureStyles } from './styles.ts'
 
 export {
@@ -28,24 +29,15 @@ type PromptState = Exclude<PermissionState, 'granted' | 'unsupported'>
 const DISMISSAL_KEY = 'dsh-desktop-notify:permission-prompt:v1'
 const DISMISSAL_TTL_MS = 24 * 60 * 60 * 1_000
 
-const PROMPT_COPY: Record<PromptState, { readonly title: string; readonly detail: string }> = {
-  default: {
-    title: '允许当前浏览器通知',
-    detail: '授权只影响当前浏览器和此站点。你也可以稍后在桌面通知设置中申请。',
-  },
-  denied: {
-    title: '当前浏览器已拒绝通知',
-    detail: '如需接收通知，请在地址栏的站点权限中允许通知，再回到此页面。',
-  },
-  insecure: {
-    title: '当前页面不是安全上下文',
-    detail:
-      '局域网 HTTP 页面无法申请通知。请改用受信任的 HTTPS，或通过 SSH 隧道从本机 localhost 访问。修改站点权限不会生效。',
-  },
+const PROMPT_TITLES: Record<PromptState, string> = {
+  default: '允许当前浏览器通知',
+  denied: '当前浏览器已拒绝通知',
+  'home-screen': '从主屏幕打开 DSH 以接收通知',
+  insecure: '当前页面不是安全上下文',
 }
 
 function isPromptState(state: PermissionState): state is PromptState {
-  return state === 'default' || state === 'denied' || state === 'insecure'
+  return state !== 'granted' && state !== 'unsupported'
 }
 
 function isCurrentDismissal(value: unknown, state: PermissionState, now: number): boolean {
@@ -193,9 +185,11 @@ function createDialog(doc: Document, onAction: (action: PromptAction) => void) {
       if (!stateChanged && asking === renderedAsking) return
       const focused = doc.activeElement
       if (stateChanged) {
-        const copy = PROMPT_COPY[state]
-        title.textContent = copy.title
-        detail.textContent = copy.detail
+        title.textContent = PROMPT_TITLES[state]
+        detail.textContent =
+          state === 'default'
+            ? '授权只影响当前浏览器和此站点。你也可以稍后在桌面通知设置中申请。'
+            : PERMISSION_STATUS[state].hint
       }
       accept.textContent = asking ? '等待浏览器授权…' : state === 'default' ? '申请授权' : '知道了'
       accept.disabled = asking

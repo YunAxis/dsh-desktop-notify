@@ -19,6 +19,8 @@ export interface SnapshotStore<T> {
 /** The session list snapshot; newer DSH builds project retention onto each row. */
 export interface SessionListStateLike {
   readonly ids: readonly string[]
+  /** DSH exposes the service before the initial session catalog has arrived. */
+  readonly phase?: 'pending' | 'ready'
   /** `ids` rows by id; `retainedBy` is absent when the row has no owner. */
   readonly byId?: Readonly<
     Record<string, { readonly retainedBy?: Readonly<Record<string, number>> } | undefined>
@@ -103,12 +105,20 @@ export interface ClientContext {
   readonly configForms?: ConfigFormsLike
 }
 
-/** Read a named service from `ctx.get` or the context property. */
+/** Read a named service from the live registry or a plain context's own property. */
 export function serviceOf<T>(ctx: ClientContext, name: string): T | undefined {
-  const viaGet = ctx.get(name)
-  if (viaGet !== undefined && viaGet !== null) return viaGet as T
-  const viaProperty = (ctx as unknown as Record<string, unknown>)[name]
-  return viaProperty === undefined || viaProperty === null ? undefined : (viaProperty as T)
+  try {
+    const viaGet = ctx.get(name)
+    if (viaGet !== undefined && viaGet !== null) return viaGet as T
+    // During withdrawal Cordis can still resolve a retired provider through
+    // its property proxy for cleanup, even after ctx.get has gone empty.
+    if (!Object.hasOwn(ctx, name)) return undefined
+    const viaProperty = (ctx as unknown as Record<string, unknown>)[name]
+    return viaProperty === undefined || viaProperty === null ? undefined : (viaProperty as T)
+  } catch {
+    // An optional service can be guarded or temporarily unavailable during remount.
+    return undefined
+  }
 }
 
 /** Validate the Cordis client context before touching the DOM. */

@@ -33,7 +33,7 @@ export function createChatGptReloginReportHandler(
       )
       return
     }
-    const body = await readBoundedBody(req, 512)
+    const body = await readBoundedBody(req, 512, peer?.signal)
     if (peer?.principal.kind !== 'owner' || peer.signal?.aborted === true) {
       sendProblem(res, 'forbidden', '需要已认证的 DSH 所有者会话。', CHATGPT_RELOGIN_REPORT_PATH)
       return

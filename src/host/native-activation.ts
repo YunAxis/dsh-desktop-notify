@@ -9,6 +9,7 @@
  * capability token, then run the same activator the HTTP routes use.
  */
 
+import type { Runtime } from '../shared/contract.ts'
 import type { ActivationOutcome, Activator } from './activator.ts'
 import type { LoggerLike } from './dsh.ts'
 import type { ClickRecord } from './ledger.ts'
@@ -17,6 +18,7 @@ import type { TokenService } from './token.ts'
 /** Dependencies of the native activation callback. */
 export interface NativeActivationDeps {
   readonly token: TokenService
+  readonly runtime?: () => Runtime
   readonly activator: Activator
   readonly log: LoggerLike
   /** Diagnostic ledger sink; a native click is still a click. */
@@ -69,7 +71,15 @@ export function createNativeActivation(
       deps.log.warn({ reason: 'token-missing' }, 'click.native-rejected')
       return false
     }
-    const verified = deps.token.consume(token)
+    if (raw !== `${deps.token.audience}/dnotify/activate?t=${encodeURIComponent(token)}`) {
+      deps.log.warn({ reason: 'url-invalid' }, 'click.native-rejected')
+      return false
+    }
+    const verified = deps.token.consume(
+      token,
+      undefined,
+      deps.runtime?.() === 'desktop' ? 'linux-desktop' : 'linux-web',
+    )
     if (!verified.ok) {
       deps.log.warn({ reason: verified.reason }, 'click.native-rejected')
       // A journal that is temporarily unavailable consumed nothing; the same

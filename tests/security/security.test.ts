@@ -41,7 +41,10 @@ describe('click fallback page', () => {
     const raw = test.token.issue({ kind: 'session', sessionId: 'session-a' })
     const response = new FakeResponse()
     await test.handler(
-      fakeRequest({ url: `/dnotify/click?t=${encodeURIComponent(raw)}` }),
+      fakeRequest({
+        headers: { host: '127.0.0.1:3080' },
+        url: `/dnotify/click?t=${encodeURIComponent(raw)}`,
+      }),
       response.asResponse(),
     )
     // The OS-opened tab is sent into DSH; the capability token that authorized
@@ -67,7 +70,10 @@ describe('click fallback page', () => {
     }).issue({ kind: 'session', sessionId: 'session-a' })
     const response = new FakeResponse()
     await test.handler(
-      fakeRequest({ url: `/dnotify/click?t=${encodeURIComponent(foreign)}` }),
+      fakeRequest({
+        headers: { host: '127.0.0.1:3080' },
+        url: `/dnotify/click?t=${encodeURIComponent(foreign)}`,
+      }),
       response.asResponse(),
     )
     expect(response.statusCode).toBe(403)

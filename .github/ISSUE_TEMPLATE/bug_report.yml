@@ -18,14 +18,14 @@ body:
     id: version
     attributes:
       label: Plugin and DSH versions
-      placeholder: "plugin 3.0.0-rc.10, DSH 0.3.0-rc.4"
+      placeholder: "plugin 3.0.0-rc.10, DSH 0.4.0-rc.2"
     validations:
       required: true
   - type: input
     id: platform
     attributes:
       label: Platform
-      placeholder: "Windows 11, Firefox 140; or Linux, DSH Desktop"
+      placeholder: "Windows 11 with Firefox, Linux DSH Desktop, macOS Safari on localhost, or iOS Home Screen app over remote HTTPS"
     validations:
       required: true
   - type: textarea

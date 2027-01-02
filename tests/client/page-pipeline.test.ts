@@ -19,6 +19,17 @@ const failed = { status: 'failed', reconnect: false } as const satisfies ReportR
 const stale = { status: 'stale', reconnect: false } as const satisfies ReportResult
 
 describe('one page’s notification snapshot', () => {
+  it('ignores late reconnect orders once another ordinary presence report is in flight', () => {
+    const pipeline = createPagePipeline()
+    pipeline.hello(0)
+    pipeline.receive(1, local)
+    pipeline.sent({ seq: 2, permission: 'granted' })
+    pipeline.sent({ seq: 3, permission: 'granted' })
+    expect(pipeline.receive(2, { ...stale, reconnect: true })).toBe(false)
+    expect(pipeline.get().connection).toBe('online')
+    expect(pipeline.receive(3, { ...local, reconnect: true })).toBe(true)
+  })
+
   it('requires an accepted report sent after hello and emits only visible changes', () => {
     const pipeline = createPagePipeline()
     const onChange = vi.fn()

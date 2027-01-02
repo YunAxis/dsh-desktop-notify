@@ -8,6 +8,7 @@
  * body reader refuses anything past the protocol ceiling before parsing it.
  */
 
+import { isUtf8 } from 'node:buffer'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import {
   CLIENT_HEADER,
@@ -22,6 +23,12 @@ import { isLoopbackHttpOrigin } from '../advertised-origin.ts'
 
 /** Apply the headers every dynamic response carries. */
 export function applyCommonHeaders(res: ServerResponse): void {
+  // Send the response before closing a partial upload. Keeping this socket
+  // alive would still leave the HTTP parser waiting for the remaining bytes.
+  const req = res.req
+  if (req?.httpVersionMajor === 1 && req.method === 'POST' && !req.complete) {
+    res.shouldKeepAlive = false
+  }
   res.setHeader('cache-control', 'no-store')
   res.setHeader('x-content-type-options', 'nosniff')
   res.setHeader('referrer-policy', 'no-referrer')
@@ -177,92 +184,81 @@ export type BodyRead =
   | { readonly ok: true; readonly text: string }
   | { readonly ok: false; readonly reason: 'too-large' | 'unreadable' }
 
-/**
- * Collect a bounded UTF-8 body. The stream is drained after an overflow so the
- * refusal is a readable response instead of a socket reset.
- */
+const BODY_READ_TIMEOUT_MS = 10_000
+const UNREADABLE = { ok: false, reason: 'unreadable' } as const
+
+/** Keep transport errors handled until close, without retaining the reader or its buffers. */
+function drainRequest(req: IncomingMessage): void {
+  const ignore = (): void => undefined
+  const done = (): void => {
+    req.off('error', ignore)
+    req.off('end', done)
+    req.off('close', done)
+  }
+  req.on('error', ignore)
+  req.once('end', done)
+  req.once('close', done)
+  if (!req.destroyed && !req.aborted) req.resume()
+}
+
+/** Cap the whole read, including partial uploads that never end. */
 export function readBoundedBody(
   req: IncomingMessage,
   maxBytes: number = LIMITS.requestBodyBytes,
+  signal?: AbortSignal,
 ): Promise<BodyRead> {
+  if (req.aborted || req.destroyed || req.readableEnded) return Promise.resolve(UNREADABLE)
+  if (signal?.aborted) {
+    drainRequest(req)
+    return Promise.resolve(UNREADABLE)
+  }
+  const declared = req.headers?.['content-length']
+  if (declared !== undefined && /^\d+$/.test(declared) && Number(declared) > maxBytes) {
+    drainRequest(req)
+    return Promise.resolve({ ok: false, reason: 'too-large' })
+  }
   return new Promise<BodyRead>((resolve) => {
-    // aborted/destroyed/close may already have fired before this function is
-    // called (a dropped client, a connection closed while the handler was
-    // busy). No later event will arrive on such a stream, so waiting for one
-    // would hang the response forever.
-    if (req.aborted || req.destroyed || req.readableEnded) {
-      resolve({ ok: false, reason: 'unreadable' })
-      return
-    }
-    const chunks: Buffer[] = []
+    const chunks: Uint8Array[] = []
     let size = 0
     let settled = false
-    const cleanup = (): void => {
-      req.off('data', onData)
-      req.off('end', onEnd)
-      req.off('error', onError)
-      req.off('aborted', onAborted)
-      req.off('close', onClose)
-    }
-    const settle = (value: BodyRead): void => {
+    const settle = (value: BodyRead, drain = false): void => {
       if (settled) return
       settled = true
-      cleanup()
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', stop)
+      req.off('data', onData)
+      req.off('end', onEnd)
+      req.off('error', onFailure)
+      req.off('aborted', stop)
+      req.off('close', onFailure)
+      if (drain) drainRequest(req)
       resolve(value)
     }
-    const releaseDrained = (): void => {
-      if (!settled) return
-      cleanup()
-    }
-    const onData = (chunk: Buffer): void => {
+    const onData = (chunk: Uint8Array | string): void => {
       if (settled) return
-      size += chunk.byteLength
+      const bytes = typeof chunk === 'string' ? Buffer.byteLength(chunk) : chunk.byteLength
+      if (bytes === 0) return
+      size += bytes
       if (size > maxBytes) {
-        // Resolve now so the 413 can be written, but keep the error and
-        // lifecycle listeners attached until the remaining body ends or the
-        // connection closes. Removing them at the moment of refusal would
-        // leave an actively draining request with no error listener.
-        settled = true
-        req.off('data', onData)
-        resolve({ ok: false, reason: 'too-large' })
-        req.resume()
+        settle({ ok: false, reason: 'too-large' }, true)
         return
       }
-      chunks.push(chunk)
+      chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk)
     }
     const onEnd = (): void => {
-      if (settled) {
-        releaseDrained()
-        return
-      }
-      settle({ ok: true, text: Buffer.concat(chunks, size).toString('utf8') })
+      const body = Buffer.concat(chunks, size)
+      settle(isUtf8(body) ? { ok: true, text: body.toString('utf8') } : UNREADABLE)
     }
-    const onError = (): void => {
-      if (settled) {
-        releaseDrained()
-        return
-      }
-      settle({ ok: false, reason: 'unreadable' })
-    }
-    const onAborted = (): void => {
-      if (settled) {
-        releaseDrained()
-        return
-      }
-      settle({ ok: false, reason: 'unreadable' })
-    }
-    const onClose = (): void => {
-      if (settled) {
-        releaseDrained()
-        return
-      }
-      settle({ ok: false, reason: 'unreadable' })
-    }
-    req.on('data', onData)
+    const onFailure = (): void => settle(UNREADABLE)
+    const stop = (): void => settle(UNREADABLE, true)
+    const timer = setTimeout(stop, BODY_READ_TIMEOUT_MS)
+    timer.unref?.()
+    signal?.addEventListener('abort', stop, { once: true })
     req.on('end', onEnd)
-    req.on('error', onError)
-    req.on('aborted', onAborted)
-    req.on('close', onClose)
+    req.on('error', onFailure)
+    req.on('aborted', stop)
+    req.on('close', onFailure)
+    req.on('data', onData)
   })
 }
 

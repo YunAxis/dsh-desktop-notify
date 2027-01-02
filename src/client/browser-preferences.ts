@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 苏拾柒 and 沐云Mvyvn
 
-export const BROWSER_SOUNDS = ['silent', 'system', 'bell', 'drop', 'knock'] as const
-export type BrowserSound = (typeof BROWSER_SOUNDS)[number]
+import { type CustomSound, isCustomSound } from './custom-sound.ts'
+import { PRESETS } from './sound-presets.ts'
+
+export const BROWSER_SOUNDS = ['silent', 'system', ...PRESETS] as const
+export type BrowserSound = (typeof BROWSER_SOUNDS)[number] | CustomSound
 export type BrowserSwitch = 'browserEnabled' | 'focusGateEnabled'
 
 /** Notification choices owned by this browser profile and origin. */
@@ -44,6 +47,7 @@ function storedBoolean(value: string | null): boolean | undefined {
 }
 
 function storedSound(value: string | null): BrowserSound {
+  if (isCustomSound(value)) return value
   return BROWSER_SOUNDS.find((sound) => sound === value) ?? 'system'
 }
 
@@ -63,7 +67,9 @@ function initialPreferences(window: PreferenceWindow): BrowserPreferences {
 }
 
 /** Same-origin tabs read committed values; unavailable storage leaves a page-local choice. */
-export function createBrowserPreferences(window: PreferenceWindow): BrowserPreferencesStore {
+export function createBrowserPreferences(
+  window: PreferenceWindow,
+): BrowserPreferencesStore & { allowsNotifications(): boolean } {
   const listeners = new Set<(value: BrowserPreferences) => void>()
   let value = initialPreferences(window)
   let pageOnly = SAVED
@@ -125,6 +131,17 @@ export function createBrowserPreferences(window: PreferenceWindow): BrowserPrefe
   return {
     get: () => value,
     getPageOnly: () => pageOnly,
+    // A queued storage event can trail a click or a display. Check only the
+    // consent key at the side effect, without turning an unseen opt-in into
+    // permission or overriding an explicit page-only choice.
+    allowsNotifications() {
+      if (!value.browserEnabled || pageOnly.browserEnabled) return value.browserEnabled
+      try {
+        return window.localStorage.getItem(KEYS.browserEnabled) !== 'false'
+      } catch {
+        return value.browserEnabled
+      }
+    },
     set: save,
     resetFocusGate: () => save('focusGateEnabled', undefined),
     subscribe(listener) {

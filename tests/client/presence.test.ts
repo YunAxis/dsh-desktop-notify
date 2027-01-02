@@ -285,6 +285,14 @@ describe('runtime and deep links', () => {
     })
     expect(readDeepLink('#dsh-notify=page%3Aunknown')).toBeNull()
   })
+
+  it('preserves the exact fragment route, flags and encoding when consuming a click', () => {
+    const keep = '/workspace/main&tab=a%20b&flag&raw=~%2f+%xx'
+    expect(withoutDeepLink(`#${keep}&dsh%2Dnotify=none&dsh-notify=none`)).toBe(`#${keep}`)
+    expect(withoutDeepLink(`#?dsh-notify=none&${keep}`)).toBe(`#?${keep}`)
+    expect(withoutDeepLink('#?dsh-notify=none')).toBe('')
+    expect(withoutDeepLink('no-hash&%zz')).toBe('no-hash&%zz')
+  })
 })
 
 describe('presence report shape', () => {
@@ -340,6 +348,18 @@ describe('input attention', () => {
       },
     }
   }
+
+  it('resumes throttled beats immediately on clock rollback, including time zero', () => {
+    const test = beatFixture()
+    test.presence.reportNow()
+    test.advance(-1_000_000)
+    test.presence.pulse()
+    test.presence.pulse()
+    test.advance(60_000)
+    test.presence.pulse()
+    expect(test.sent.map((report) => report.beat === true)).toEqual([false, true, true])
+    test.presence.dispose()
+  })
 
   it('turns the next keepalive into an event report after input', () => {
     const test = beatFixture()

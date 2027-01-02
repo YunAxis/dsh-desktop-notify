@@ -65,7 +65,7 @@ export function createUninstallWindowsHandler(deps: UninstallWindowsDeps): WebRo
       )
       return
     }
-    const body = await readBoundedBody(req, BODY_MAX_BYTES)
+    const body = await readBoundedBody(req, BODY_MAX_BYTES, peer?.signal)
     if (peer.signal?.aborted === true) {
       sendProblem(res, 'forbidden', '当前所有者会话已失效。', '/dnotify/uninstall-windows')
       return

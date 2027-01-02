@@ -2,7 +2,7 @@
 // Copyright (C) 2026 苏拾柒 and 沐云Mvyvn
 
 import { describe, expect, it, vi } from 'vitest'
-import { createActivator } from '../../src/host/activator.ts'
+import { type ActivatorDeps, createActivator } from '../../src/host/activator.ts'
 import type { LoggerLike } from '../../src/host/dsh.ts'
 import { buildDeepLink } from '../../src/host/entry-url.ts'
 import type { Launcher } from '../../src/host/launcher.ts'
@@ -22,7 +22,10 @@ const logger: LoggerLike = {
   error: () => undefined,
 }
 
-function setup(runtime: Runtime = 'web') {
+function setup(
+  runtime: Runtime = 'web',
+  overrides: Pick<ActivatorDeps, 'raiseWindow' | 'waitForDesktop'> = {},
+) {
   let current: Runtime = runtime
   const registry = new PageRegistry({ now: () => NOW })
   const commands: NavigateCommand[] = []
@@ -36,6 +39,7 @@ function setup(runtime: Runtime = 'web') {
     open: ReturnType<typeof vi.fn>
   }
   const activator = createActivator({
+    ...overrides,
     registry,
     hub,
     deepLink: (target) => buildDeepLink(ORIGIN, target),
@@ -76,6 +80,35 @@ const session = { kind: 'session', sessionId: 'session-a' } as const
 const entry: ClickEntry = 'protocol'
 
 describe('createActivator', () => {
+  it('withdraws only the older native selection when a page click joins a restore', async () => {
+    const slow = Promise.withResolvers<{ ok: true }>()
+    const raiseWindow = vi.fn((_eligible: () => boolean) => slow.promise)
+    const test = setup('desktop', { raiseWindow })
+    attachPage(test.registry, 'desktop')
+    const pending = test.activator.activate(session, entry)
+    const eligible = raiseWindow.mock.calls[0]?.[0]
+    expect(eligible?.()).toBe(true)
+    test.activator.cancelPending()
+    expect(eligible?.()).toBe(false)
+    slow.resolve({ ok: true })
+    expect((await pending).kind).toBe('focused')
+    expect(test.hub.sendNavigate).not.toHaveBeenCalled()
+    expect((await test.activator.activate(session, entry)).kind).toBe('delivered')
+    expect(test.hub.sendNavigate).toHaveBeenCalledOnce()
+  })
+
+  it('cancels a pending Desktop selection when a newer click opens a URL', async () => {
+    const test = setup('desktop')
+    attachPage(test.registry, 'desktop')
+    const slow = Promise.withResolvers<{ ok: true }>()
+    test.launcher.open.mockReturnValueOnce(slow.promise)
+    const first = test.activator.activate(session, entry)
+    await test.activator.activate({ kind: 'url', url: 'https://example.com/' }, entry)
+    slow.resolve({ ok: true })
+    expect((await first).kind).toBe('focused')
+    expect(test.hub.sendNavigate).not.toHaveBeenCalled()
+  })
+
   it('ignores a none target without launching anything', async () => {
     const test = setup()
     const outcome = await test.activator.activate({ kind: 'none' }, entry)
@@ -120,6 +153,30 @@ describe('createActivator', () => {
     )
     expect(outcome.kind).toBe('opened')
     expect(test.launcher.open).toHaveBeenCalledWith('https://example.com/')
+    expect(test.hub.sendNavigate).not.toHaveBeenCalled()
+  })
+
+  it('waits for a desktop even with unconfirmed focus and never certifies it from delivery', async () => {
+    const test = setup('desktop', {
+      raiseWindow: async () => ({ ok: false, reason: 'foreground-unconfirmed' }),
+      waitForDesktop: async () => attachPage(test.registry, 'desktop'),
+    })
+    expect(await test.activator.activate(session, entry)).toMatchObject({
+      kind: 'delivered',
+      focused: false,
+    })
+    expect(test.hub.sendNavigate).toHaveBeenCalledOnce()
+    expect(test.launcher.open).not.toHaveBeenCalled()
+  })
+
+  it('keeps a click spent if foreground was not confirmed and the renderer stayed offline', async () => {
+    const test = setup('desktop', {
+      raiseWindow: async () => ({ ok: false, reason: 'foreground-unconfirmed' }),
+    })
+    expect(await test.activator.activate(session, entry)).toMatchObject({
+      kind: 'failed',
+      effective: true,
+    })
     expect(test.hub.sendNavigate).not.toHaveBeenCalled()
   })
 

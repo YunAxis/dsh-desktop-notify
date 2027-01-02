@@ -14,6 +14,7 @@ import { windowsRundll32Path } from '../../src/host/native/system-paths.ts'
 
 class FakeChild extends EventEmitter {
   readonly kill = vi.fn()
+  readonly unref = vi.fn()
 }
 
 function spawnHarness(outcome: 'exit0' | 'exit1' | 'error' | 'hang') {
@@ -44,12 +45,30 @@ describe('isLaunchableUrl', () => {
     expect(isLaunchableUrl('file:///etc/passwd')).toBe(false)
     expect(isLaunchableUrl('dsh://sessions/1')).toBe(false)
     expect(isLaunchableUrl('dsh://open?target=1')).toBe(false)
+    expect(isLaunchableUrl('dsh://open:1234')).toBe(false)
+    expect(isLaunchableUrl('dsh://open?#')).toBe(false)
+    expect(isLaunchableUrl('dsh://open/../')).toBe(false)
     expect(isLaunchableUrl('https://user:pass@example.com/')).toBe(false)
     expect(isLaunchableUrl('not a url')).toBe(false)
   })
 })
 
 describe('createLauncher', () => {
+  it('does not pass the host Node-mode flag to a desktop app or change the host environment', async () => {
+    const { spawn } = spawnHarness('exit0')
+    vi.stubEnv('ELECTRON_RUN_AS_NODE', '1')
+    try {
+      await createLauncher({ platform: 'win32', spawn }).open('dsh://open')
+      const env = spawn.mock.calls[0]?.[2].env
+      expect(env).toBeDefined()
+      expect(env).not.toHaveProperty('ELECTRON_RUN_AS_NODE')
+      expect(env?.PATH).toBe(process.env.PATH)
+      expect(process.env.ELECTRON_RUN_AS_NODE).toBe('1')
+    } finally {
+      vi.unstubAllEnvs()
+    }
+  })
+
   it('passes the URL as one argument without a shell', async () => {
     const { spawn } = spawnHarness('exit0')
     const launcher = createLauncher({ platform: 'win32', spawn })
@@ -65,6 +84,29 @@ describe('createLauncher', () => {
     const { spawn } = spawnHarness('exit0')
     await createLauncher({ platform: 'linux', spawn }).open('dsh://open')
     expect(spawn).toHaveBeenCalledWith('xdg-open', ['dsh://open'], {
+      stdio: 'ignore',
+      windowsHide: true,
+    })
+  })
+
+  it.each([
+    [
+      '/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness',
+      'dsh://open',
+      ['-a', '/Applications/DeepSeek Harness.app', 'dsh://open'],
+    ],
+    [
+      '/Users/test/DSH Beta.app/Contents/MacOS/DSH',
+      'https://example.com/',
+      ['https://example.com/'],
+    ],
+    ['/usr/local/bin/node', 'dsh://open', ['dsh://open']],
+    ['Relative.app/Contents/MacOS/DSH', 'dsh://open', ['dsh://open']],
+  ] as const)('launches %s with macOS Launch Services for %s', async (execPath, url, args) => {
+    const { spawn } = spawnHarness('exit0')
+    const launcher = createLauncher({ platform: 'darwin', execPath, spawn })
+    await expect(launcher.open(url)).resolves.toEqual({ ok: true })
+    expect(spawn).toHaveBeenCalledExactlyOnceWith('/usr/bin/open', args, {
       stdio: 'ignore',
       windowsHide: true,
     })
@@ -111,6 +153,19 @@ describe('createLauncher', () => {
     expect(spawn).not.toHaveBeenCalled()
   })
 
+  it('applies the shared raw HTTP URL limits before handing the argument to the OS', async () => {
+    const spawn = vi.fn<SpawnLike>()
+    const launcher = createLauncher({ platform: 'darwin', spawn })
+    for (const url of [
+      'https://example.org/\npath',
+      'https://example.org/\u007f',
+      `https://example.org/${'a'.repeat(2048)}`,
+    ]) {
+      await expect(launcher.open(url)).resolves.toEqual({ ok: false, reason: 'invalid-url' })
+    }
+    expect(spawn).not.toHaveBeenCalled()
+  })
+
   it('classifies a post-spawn error as an uncertain launch, not a spawn failure', async () => {
     const child = new FakeChild()
     const spawn = vi.fn<SpawnLike>(() => child as unknown as ChildProcess)
@@ -118,6 +173,7 @@ describe('createLauncher', () => {
     child.emit('spawn')
     child.emit('error', new Error('exec format error'))
     await expect(pending).resolves.toEqual({ ok: false, reason: 'launch-error' })
+    expect(child.unref).toHaveBeenCalledOnce()
     expect(launchMayHaveEffect({ ok: false, reason: 'spawn-failed' })).toBe(false)
     expect(launchMayHaveEffect({ ok: false, reason: 'launch-error' })).toBe(true)
     expect(launchMayHaveEffect({ ok: false, reason: 'timeout' })).toBe(true)
@@ -139,5 +195,10 @@ describe('createLauncher', () => {
     )
     await vi.advanceTimersByTimeAsync(100)
     await expect(pending).resolves.toEqual({ ok: false, reason: 'timeout' })
+    expect(child.unref).toHaveBeenCalledOnce()
+    expect(child.listenerCount('exit')).toBe(0)
+    expect(child.listenerCount('spawn')).toBe(0)
+    expect(() => child.emit('error', new Error('late failure'))).not.toThrow()
+    expect(vi.getTimerCount()).toBe(0)
   })
 })

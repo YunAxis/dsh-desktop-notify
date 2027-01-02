@@ -16,6 +16,7 @@ import {
   type PagePipelineDiagnostics,
   type PageReport,
 } from '../shared/contract.ts'
+import { desktopClickHint } from '../shared/desktop-click.ts'
 import { SAME_ORIGIN } from './request-policy.ts'
 
 const ACK_TIMEOUT_MS = 1_500
@@ -51,6 +52,7 @@ export type ReportResult =
       readonly diagnostics?: PagePipelineDiagnostics
     }
   | { readonly status: 'stale'; readonly reconnect: boolean }
+  | { readonly status: 'denied'; readonly reconnect: false }
   | { readonly status: 'failed'; readonly reconnect: false }
 
 const UNCONFIRMED = { status: 'failed', reconnect: false } as const satisfies ReportResult
@@ -75,19 +77,11 @@ function diagnosticsOf(value: unknown, desktop: boolean): PagePipelineDiagnostic
       native !== 'blocked')
   )
     return undefined
+  const hint = desktop && access === 'local' ? desktopClickHint(native, desktopClick) : undefined
   return {
     access,
     native,
-    ...(desktop &&
-    access === 'local' &&
-    ((native === 'unchecked' && desktopClick === 'button') ||
-      (native === 'ready' &&
-        (desktopClick === 'action' ||
-          desktopClick === 'button' ||
-          desktopClick === 'window' ||
-          desktopClick === 'display')))
-      ? { desktopClick }
-      : {}),
+    ...(hint === undefined ? {} : { desktopClick: hint }),
     ...(typeof defaultFocusGateEnabled === 'boolean' ? { defaultFocusGateEnabled } : {}),
   }
 }
@@ -121,7 +115,10 @@ export async function postPageReport(
     return UNCONFIRMED
   }
   // An unload report has no page left to reconnect, so its body is not read.
-  if (!response.ok || response.redirected || keepalive) return UNCONFIRMED
+  if (response.redirected || keepalive) return UNCONFIRMED
+  if (response.status === 401 || response.status === 403)
+    return { status: 'denied', reconnect: false }
+  if (!response.ok) return UNCONFIRMED
   try {
     const body: unknown = await response.json()
     if (typeof body !== 'object' || body === null) return UNCONFIRMED
@@ -140,14 +137,14 @@ export async function postPageReport(
       accepted !== true ||
       reason !== undefined ||
       (stream !== undefined && !reconnect) ||
-      (desktop && hostBrowserDisabled !== undefined && hostBrowserDisabled !== true)
+      (hostBrowserDisabled !== undefined && hostBrowserDisabled !== true)
     )
       return UNCONFIRMED
     const diagnostics = diagnosticsOf(rawDiagnostics, desktop)
     return {
       status: 'accepted',
       reconnect,
-      ...(desktop && hostBrowserDisabled === true ? { hostBrowserDisabled: true } : {}),
+      ...(hostBrowserDisabled === true ? { hostBrowserDisabled: true } : {}),
       ...(diagnostics === undefined ? {} : { diagnostics }),
     }
   } catch {

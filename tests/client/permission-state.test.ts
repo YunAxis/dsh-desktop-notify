@@ -3,12 +3,31 @@
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
+  readPagePermission,
   readPermissionState,
   requestNotificationPermission,
   watchPermission,
 } from '../../src/client/permission-state.ts'
 
 const cleanups: (() => void)[] = []
+
+it('reports a blocked permission getter as unavailable and recovers on a live event', async () => {
+  const { notification, subscribe, window } = stubPage()
+  Object.defineProperty(notification, 'permission', {
+    configurable: true,
+    get() {
+      throw new Error('SecurityError')
+    },
+  })
+  expect(readPagePermission()).toBe('unsupported')
+  const listener = vi.fn()
+  subscribe(listener)
+  await expect(requestNotificationPermission()).resolves.toBe('unsupported')
+  expect(notification.requestPermission).not.toHaveBeenCalled()
+  Object.defineProperty(notification, 'permission', { value: 'granted' })
+  window.dispatchEvent(new Event('focus'))
+  expect(listener).toHaveBeenLastCalledWith('granted')
+})
 
 function stubPage(
   options: {
@@ -41,6 +60,70 @@ afterEach(() => {
 })
 
 describe('notification permission state', () => {
+  it('keeps a macOS Desktop renderer out of iPad Home Screen detection', () => {
+    stubPage({ permission: 'granted' })
+    vi.stubGlobal('location', { protocol: 'dsh-app:' })
+    vi.stubGlobal('navigator', {
+      userAgent: 'Macintosh Electron',
+      platform: 'MacIntel',
+      maxTouchPoints: 5,
+    })
+    expect(readPermissionState()).toBe('granted')
+  })
+
+  it.each([
+    { userAgent: 'iPhone', platform: 'iPhone', maxTouchPoints: 5 },
+    { userAgent: 'Macintosh', platform: 'MacIntel', maxTouchPoints: 5 },
+    { userAgent: 'Macintosh', maxTouchPoints: 5 },
+  ])('keeps the Home Screen requirement local to the iOS UI (%j)', async (device) => {
+    const { notification, window } = stubPage()
+    const serviceWorker = { register: vi.fn(), getRegistration: vi.fn() }
+    const navigator = { ...device, standalone: false, serviceWorker }
+    vi.stubGlobal('navigator', navigator)
+    expect(readPermissionState()).toBe('home-screen')
+    expect(readPagePermission()).toBe('unsupported')
+    await requestNotificationPermission()
+    expect(notification.requestPermission).not.toHaveBeenCalled()
+    navigator.standalone = true
+    expect(readPermissionState()).toBe('default')
+    notification.permission = 'granted'
+    expect(readPagePermission()).toBe('granted')
+    navigator.standalone = false
+    Object.assign(window, { matchMedia: () => ({ matches: true }) })
+    expect(readPagePermission()).toBe('granted')
+    window.isSecureContext = false
+    expect(readPermissionState()).toBe('insecure')
+  })
+
+  it('skips the permission prompt on Android without service workers', async () => {
+    const { notification } = stubPage()
+    vi.stubGlobal('navigator', { userAgent: 'Android' })
+    expect(await requestNotificationPermission()).toBe('unsupported')
+    vi.stubGlobal('navigator', {
+      userAgent: 'Android',
+      get serviceWorker() {
+        throw new Error('storage blocked')
+      },
+    })
+    expect(await requestNotificationPermission()).toBe('unsupported')
+    expect(notification.requestPermission).not.toHaveBeenCalled()
+  })
+
+  it('handles callback-only Safari permission requests without prompting twice', async () => {
+    const { notification } = stubPage()
+    vi.stubGlobal('navigator', { userAgent: 'Macintosh', platform: 'MacIntel', maxTouchPoints: 0 })
+    notification.requestPermission.mockImplementation((done: NotificationPermissionCallback) => {
+      queueMicrotask(() => {
+        notification.permission = 'granted'
+        done('granted')
+      })
+    })
+    const pending = requestNotificationPermission()
+    expect(requestNotificationPermission()).toBe(pending)
+    expect(notification.requestPermission).toHaveBeenCalledOnce()
+    await expect(pending).resolves.toBe('granted')
+  })
+
   it('reports only the live API, with insecure context taking precedence', () => {
     const { notification, query, subscribe } = stubPage({ secure: false })
     notification.permission = 'granted'

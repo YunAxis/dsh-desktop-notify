@@ -4,9 +4,8 @@
 /**
  * The browser half of the plugin.
  *
- * A page owns one presence reporter and delivery stream. Page notifications
- * keep their click handler in the page; web browsers without that surface
- * can use the plugin's dedicated service worker.
+ * A page owns one presence reporter and delivery stream. The dedicated web
+ * worker displays mobile notifications and handles desktop browser failures.
  */
 
 import type { AckResult, Delivery, Runtime } from '../shared/contract.ts'
@@ -17,9 +16,11 @@ import { readDeepLink, withoutDeepLink } from './deeplink.ts'
 import { asClientContext, type SessionsLike, serviceOf } from './dsh-ctx.ts'
 import { createEventStream } from './event-stream.ts'
 import { isFirefoxOnWindows } from './firefox-pref.ts'
+import { createNativeJumpClient, jumpBrowser } from './native-jump.ts'
 import type { NavigateOutcome } from './navigate.ts'
 import { createNavigationQueue } from './navigation-queue.ts'
 import { createNotificationSounds } from './notification-sound.ts'
+import { notificationPermission } from './notify.ts'
 import {
   createPageNotifier,
   type PageNotificationFailure,
@@ -29,19 +30,21 @@ import {
 import { createPagePipeline } from './page-pipeline.ts'
 import { installPermissionPrompt } from './permission-prompt.ts'
 import {
+  readPagePermission,
   readPermissionState,
   requestNotificationPermission,
   watchPermission,
 } from './permission-state.ts'
 import { createPresence, type Presence } from './presence.ts'
-import { raiseDesktopWindow } from './raise.ts'
+import { createClickFocus } from './raise.ts'
 import { createReceiver } from './receiver.ts'
 import { postAck, postPageReport } from './report.ts'
 import { detectRuntime } from './runtime.ts'
 import { createSessionTracker } from './session-tracker.ts'
 import { type ReactLike, registerSettingsUi } from './settings-ui.ts'
-import { reportStartup } from './startup.ts'
+import { createStartupReporter } from './startup.ts'
 import { createNotificationWorker, type NotificationWorker } from './sw-client.ts'
+import { mobilePlatform, workerContainer } from './web-notifications.ts'
 
 /** How long the desktop page lane steps aside after a failed show. */
 const PAGE_LANE_RETRY_MS = 60_000
@@ -60,29 +63,59 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
   const ctx = asClientContext(rawCtx)
   const runtime = detectRuntime(location)
   const pageId = makePageId()
-  const sessions = serviceOf<SessionsLike>(ctx, 'sessions')
+  const sessions = () => serviceOf<SessionsLike>(ctx, 'sessions')
   const navigation = createNavigationQueue(ctx)
 
   const firefoxWindows = runtime === 'web' && isFirefoxOnWindows()
   let refreshPresence: () => void = () => undefined
-  const receiver = createReceiver(window, () => refreshPresence())
   const browserPreferences = createBrowserPreferences(window)
-  const sounds = createNotificationSounds(browserPreferences.get)
   const pipeline = createPagePipeline()
+  const localSound = () => pipeline.get().host?.access === 'local'
+  const sounds = createNotificationSounds(browserPreferences.get, localSound)
+  const stopSoundScope = pipeline.subscribe(() => {
+    if (!localSound()) sounds.reset()
+  })
+  const workerOnly = runtime === 'web' && mobilePlatform() !== null
+  let displayAvailable = !workerOnly
+  pipeline.setBrowserReady(displayAvailable)
   let pageLaneTimer: ReturnType<typeof setTimeout> | null = null
   let disposed = false
-  const dispatch: typeof navigation.dispatch = (target, onOutcome) => {
+  let accessEnded = false
+  let away = false
+  let browserWithdrawn = false
+  const pageActive = () => !disposed && !accessEnded && !away
+  const browserEnabled = () =>
+    pageActive() && !browserWithdrawn && browserPreferences.allowsNotifications()
+  const browserAllowed = () =>
+    browserEnabled() &&
+    (runtime === 'web' ? readPagePermission() : notificationPermission()) === 'granted'
+  const dispatch: typeof navigation.dispatch = (target, onOutcome, allowed = pageActive) => {
     const finish = pipeline.beginNavigation()
-    navigation.dispatch(target, (outcome) => {
-      if (!disposed) finish(outcome.ok)
-      onOutcome?.(outcome)
-    })
+    navigation.dispatch(
+      target,
+      (outcome) => {
+        if (!allowed()) return
+        finish(outcome.ok)
+        onOutcome?.(outcome)
+      },
+      allowed,
+    )
   }
+  const browser = runtime === 'web' && !workerOnly ? jumpBrowser() : undefined
+  const nativeJump = browser && createNativeJumpClient(browser, pageActive, dispatch)
+  const receiver = createReceiver(window, () => {
+    nativeJump?.clear()
+    refreshPresence()
+  })
   /** Connections this page has held; the first one is the load-time report. */
   let helloCount = 0
+  let activeStreamSeq: number | undefined
   const tracker = createSessionTracker({
-    sessions,
+    sessions: sessions(),
     onChange: () => refreshPresence(),
+  })
+  const stopTracking = ctx.on('internal/service', (name) => {
+    if (name === 'sessions') tracker.bind(sessions())
   })
 
   // Set once the stream exists: a report response can ask for a rebuild.
@@ -96,22 +129,35 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
     location,
     getSessionId: () => tracker.current(),
     getReceiverId: receiver.current,
-    ...(runtime === 'web' ? { getPermission: readPermissionState } : {}),
+    ...(runtime === 'web' ? { getPermission: readPagePermission } : {}),
     getBrowserReady: () => pipeline.get().browserReady,
     getBrowserEnabled: () => browserPreferences.get().browserEnabled,
     getFocusGateEnabled: () => browserPreferences.get().focusGateEnabled,
     // The host's default profile is not proof of this browser's click path.
-    getClickReady: () => !firefoxWindows,
+    getClickReady: () => !firefoxWindows || pipeline.get().pageClickConfirmed === true,
     // A page that already streamed is not a fresh visitor after a host
     // restart; the bit lets the report ask for a rebuild.
     getResume: () => helloCount > 0,
+    getStreamSeq: () => activeStreamSeq,
     // The beat keeps the delivery window open on the web host and carries
     // input for the silence decision in both runtimes.
     send: (report, keepalive) => {
       if (!keepalive) pipeline.sent(report)
       void postPageReport(report, { keepalive }).then((result) => {
-        if (disposed || keepalive) return
+        if (disposed || accessEnded || keepalive) return
+        if (result.status === 'denied') {
+          if (report.seq === presence.seq) endAccess(false)
+          return
+        }
         if (pipeline.receive(report.seq, result)) requestReconnect()
+        if (result.status === 'accepted' && !result.reconnect && report.seq === presence.seq) {
+          // A grant in flight during shutdown cannot restore worker clicks.
+          // Wait for a report accepted after the next hello.
+          if (browserWithdrawn && pipeline.get().connection !== 'online') return
+          const wasWithdrawn = browserWithdrawn
+          browserWithdrawn = result.hostBrowserDisabled === true
+          if (browserWithdrawn && !wasWithdrawn) withdrawBrowser()
+        }
         // Hello re-announces presence. A pre-handshake or disconnected report
         // cannot authorize an Electron prompt for an unusable stream.
         if (
@@ -131,7 +177,7 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
     if (
       runtime !== 'desktop' ||
       desktopPermissionRequested ||
-      !browserPreferences.get().browserEnabled ||
+      !browserEnabled() ||
       readPermissionState() !== 'default'
     ) {
       return
@@ -140,15 +186,12 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
     desktopPermissionRequested = true
     void requestNotificationPermission().then(presence.refresh, presence.refresh)
   }
-  let previous = browserPreferences.get()
-  const stopPreferenceReporting = browserPreferences.subscribe((next) => {
-    const enabledChanged = next.browserEnabled !== previous.browserEnabled
-    const gateChanged = next.focusGateEnabled !== previous.focusGateEnabled
-    if (enabledChanged || next.sound !== previous.sound) sounds.reset()
-    previous = next
-    if (enabledChanged || gateChanged) presence.refresh()
-  })
-
+  const updateReadiness = (): void => {
+    const ready = displayAvailable && pageLaneTimer === null
+    if (disposed || pipeline.get().browserReady === ready) return
+    pipeline.setBrowserReady(ready)
+    presence.refresh()
+  }
   const retirePageLane = (reason: PageNotificationFailure): void => {
     // A surface that cannot construct a notification would swallow every
     // delivery without a trace. Once the web worker fallback is unavailable
@@ -156,58 +199,86 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
     // window. A later event can choose a usable receiver, but this failed
     // delivery is never transferred to the host's native backend.
     if (disposed || !pageLaneUnavailable(reason) || !pipeline.get().browserReady) return
-    pipeline.setBrowserReady(false)
-    refreshPresence()
-    if (pageLaneTimer !== null) clearTimeout(pageLaneTimer)
     pageLaneTimer = setTimeout(() => {
       pageLaneTimer = null
-      pipeline.setBrowserReady(true)
-      refreshPresence()
+      updateReadiness()
     }, PAGE_LANE_RETRY_MS)
+    updateReadiness()
   }
 
-  const pageNotifier: PageNotifier = createPageNotifier({
-    sound: sounds.notification,
-    ...(runtime === 'web'
-      ? {
-          permission: () => {
-            const state = readPermissionState()
-            return state === 'insecure' ? 'unsupported' : state
-          },
+  const present = (delivery: Delivery, page: PageNotifier | null): void => {
+    void presentDelivery(runtime, delivery, page, retirePageLane, worker, browserEnabled)
+  }
+
+  const clickFocus = createClickFocus(runtime)
+  const dispatchBrowser = (
+    entry: 'browser-page' | 'browser-sw',
+    target: Delivery['target'],
+    deliveryId: string,
+    clickId: string,
+  ): void => {
+    dispatch(
+      target,
+      (outcome) => {
+        // A worker handoff, startup link or external popup says nothing about
+        // the active Firefox profile's page notification callback.
+        if (
+          firefoxWindows &&
+          entry === 'browser-page' &&
+          (target.kind === 'session' || target.kind === 'page') &&
+          outcome.ok !== Boolean(pipeline.get().pageClickConfirmed)
+        ) {
+          pipeline.setPageClickConfirmed(outcome.ok)
+          presence.refresh()
         }
-      : {}),
-    focus: () => {
-      // Electron hides the window on close; a renderer focus call cannot show
-      // it. Ask the host for the shell's own raise entrance before restoring
-      // the browser-level focus.
-      raiseDesktopWindow()
-      // Firefox restores the window on the first call more reliably when the
-      // notification surface is already closing; the second call asserts the
-      // focus after that animation. Both are single-shot, not polling.
-      window.focus()
-      window.setTimeout(() => {
-        window.focus()
-      }, 120)
-    },
-    onActivate: (delivery, clickId) => {
-      dispatch(delivery.target, (outcome) => {
         void postAck({
           clickId,
-          deliveryId: delivery.deliveryId,
-          entry: 'browser-page',
+          deliveryId,
+          entry,
           result: resultOf(outcome),
-          detail: outcome.ok ? delivery.target.kind : outcome.reason,
-          targetKind: delivery.target.kind,
+          detail: outcome.ok ? target.kind : outcome.reason,
+          targetKind: target.kind,
         })
-      })
+      },
+      browserAllowed,
+    )
+  }
+  const pageNotifier: PageNotifier = createPageNotifier({
+    sound: sounds.notification,
+    permission: () => {
+      if (!browserEnabled()) return 'denied'
+      const state = runtime === 'web' ? readPagePermission() : notificationPermission()
+      return state === 'insecure' ? 'unsupported' : state
+    },
+    onShowError: (delivery) => {
+      if (runtime === 'web') present(delivery, null)
+      else retirePageLane('show-failed')
+    },
+    focus: clickFocus.page,
+    onActivate: (delivery, clickId) => {
+      worker?.cancelHandoff()
+      dispatchBrowser('browser-page', delivery.target, delivery.deliveryId, clickId)
     },
   })
 
   const closePageNotifications = (): void => {
+    pipeline.setPageClickConfirmed(false)
+    navigation.recheck()
+    clickFocus.cancel()
     sounds.reset()
     pageNotifier.closeAll()
   }
-  window.addEventListener('pagehide', closePageNotifications)
+  const pageHide = (): void => {
+    away = true
+    nativeJump?.clear()
+    worker?.cancelHandoff()
+    closePageNotifications()
+  }
+  const pageShow = (): void => {
+    away = false
+  }
+  window.addEventListener('pagehide', pageHide)
+  window.addEventListener('pageshow', pageShow)
 
   // The desktop shell renders the same plugin page, so the configuration form
   // and the startup report are not web-only. Only the browser permission
@@ -224,33 +295,88 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
     installPermissionPrompt(ctx, { browserPreferences })
   }
 
+  // In particular, a regular iOS tab can offer installation help but must not
+  // advertise a worker or accept an in-flight notification.
+  const permission = runtime === 'web' ? readPagePermission() : 'unsupported'
+  const container =
+    permission !== 'unsupported' && permission !== 'insecure' ? workerContainer() : undefined
+  const worker = container
+    ? createNotificationWorker({
+        sound: sounds.notification,
+        container,
+        origin: location.origin,
+        onlineTarget: window,
+        readiness: () => {
+          if (away) return 'unavailable'
+          if (!browserAllowed()) return 'blocked'
+          return stream.connected && pipeline.get().connection === 'online'
+            ? 'ready'
+            : 'unavailable'
+        },
+        onReadyChange: (ready) => {
+          // A withdrawal during getRegistration() has no registration to sweep yet.
+          if (ready && pageActive() && !browserAllowed()) void worker?.closeNotifications()
+          if (!workerOnly) return
+          displayAvailable = ready
+          updateReadiness()
+        },
+        onNavigate: ({ message, target }) => {
+          if (!browserAllowed()) return
+          clickFocus.handoff(target)
+          dispatchBrowser('browser-sw', target, message.deliveryId, message.clickId)
+        },
+      })
+    : null
+
+  const withdrawBrowser = (): void => {
+    closePageNotifications()
+    void worker?.closeNotifications()
+  }
+  let previous = browserPreferences.get()
+  const stopPreferenceReporting = browserPreferences.subscribe((next) => {
+    const enabledChanged = next.browserEnabled !== previous.browserEnabled
+    const gateChanged = next.focusGateEnabled !== previous.focusGateEnabled
+    if (enabledChanged || next.sound !== previous.sound) sounds.reset()
+    if (enabledChanged && !next.browserEnabled) withdrawBrowser()
+    previous = next
+    if (enabledChanged || gateChanged) presence.refresh()
+  })
+
   const stopPermissionReporting =
-    runtime === 'web' ? watchPermission(presence.refresh) : () => undefined
-
-  const worker =
-    runtime === 'web' && window.isSecureContext !== false && 'serviceWorker' in navigator
-      ? createNotificationWorker({
-          sound: sounds.notification,
-          container: navigator.serviceWorker,
-          origin: location.origin,
-          onlineTarget: window,
-          onNavigate: ({ message, target }) => {
-            dispatch(target, (outcome) => {
-              void postAck({
-                clickId: message.clickId,
-                deliveryId: message.deliveryId,
-                entry: 'browser-sw',
-                result: resultOf(outcome),
-                detail: outcome.ok ? target.kind : outcome.reason,
-                targetKind: target.kind,
-              })
-            })
-          },
+    runtime === 'web'
+      ? watchPermission((state) => {
+          if (state !== 'granted') withdrawBrowser()
+          presence.refresh()
         })
-      : null
+      : () => undefined
 
+  const startup = createStartupReporter()
+  const stopReporting = (): void => {
+    nativeJump?.clear()
+    startup.cancel()
+    stream.dispose()
+    presence.dispose()
+    stopTracking()
+    tracker.dispose()
+    receiver.dispose()
+    stopPermissionReporting()
+    stopPreferenceReporting()
+    if (pageLaneTimer !== null) clearTimeout(pageLaneTimer)
+  }
+  // Either endpoint can observe a logout first. A replacement page owns the
+  // shared registration, so only a denial should sweep its notifications.
+  const endAccess = (replaced: boolean): void => {
+    if (disposed || accessEnded) return
+    accessEnded = true
+    stopReporting()
+    pipeline.close(presence.seq)
+    closePageNotifications()
+    if (replaced) worker?.dispose()
+    else if (worker) void worker.closeNotifications().finally(() => worker.dispose())
+  }
   const stream = createEventStream({
     pageId,
+    nativeJump,
     getReportSeq: () => presence.seq,
     document,
     window,
@@ -258,16 +384,20 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
       void confirmChatGptRelogin(check, pageId, signal)
     },
     onState: (state) => {
-      if (state === 'closed') pipeline.close(presence.seq)
+      if (state !== 'closed') return
+      nativeJump?.clear()
+      activeStreamSeq = undefined
+      pipeline.close(presence.seq)
     },
     onHello: (hello) => {
+      activeStreamSeq = hello.streamSeq
       pipeline.hello(presence.seq)
       // Re-announce after a reconnect: a delivery decision must not depend on
       // a report that only happened before the connection dropped.
       if (helloCount === 0) presence.reportNow()
       else presence.refresh()
       helloCount += 1
-      void reportStartup(hello)
+      void startup.report(hello)
     },
     onPing: () => {
       // The host's keepalive is the only clock this page needs: it answers
@@ -275,26 +405,22 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
       // readable, and a frozen page answers nothing at all.
       presence.pulse()
     },
+    onDenied: () => endAccess(false),
     onBye: (reason) => {
-      if (reason !== 'shutdown') return
-      // The host is unloading the plugin: dismiss what this page still shows
-      // and what the worker posted, so nothing stale survives the restart.
-      closePageNotifications()
-      void worker?.closeNotifications()
+      if (reason === 'replaced') return endAccess(true)
+      startup.cancel()
+      browserWithdrawn = true
+      pipeline.close(presence.seq)
+      navigation.cancelPending()
+      withdrawBrowser()
     },
     onDelivery: (delivery: Delivery) => {
-      void presentDelivery(
-        runtime,
-        delivery,
-        pageNotifier,
-        retirePageLane,
-        worker,
-        () => browserPreferences.get().browserEnabled,
-      )
+      present(delivery, workerOnly ? null : pageNotifier)
     },
     onNavigate: (command) => {
-      // The host already raised the window. Do not launch a second helper.
-      if (runtime === 'desktop' && !disposed) dispatch(command.target)
+      if (runtime !== 'desktop' || !pageActive()) return
+      clickFocus.handoff(command.target)
+      dispatch(command.target)
     },
   })
   requestReconnect = () => {
@@ -307,7 +433,7 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
   if (initialTarget !== null) {
     const nextHash = withoutDeepLink(location.hash)
     try {
-      history.replaceState(null, '', `${location.pathname}${location.search}${nextHash}`)
+      history.replaceState(history.state, '', `${location.pathname}${location.search}${nextHash}`)
     } catch {
       // A sandboxed page may refuse history writes; navigating still works.
     }
@@ -321,17 +447,14 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
     () => () => {
       disposed = true
       navigation.dispose()
-      presence.dispose()
-      receiver.dispose()
-      stopPreferenceReporting()
+      if (!accessEnded) stopReporting()
+      stopSoundScope()
       sounds.dispose()
       browserPreferences.dispose()
-      stream.dispose()
-      tracker.dispose()
       worker?.dispose()
-      window.removeEventListener('pagehide', closePageNotifications)
-      stopPermissionReporting()
-      if (pageLaneTimer !== null) clearTimeout(pageLaneTimer)
+      clickFocus.dispose()
+      window.removeEventListener('pagehide', pageHide)
+      window.removeEventListener('pageshow', pageShow)
       pageNotifier.closeAll()
     },
     'dsh-desktop-notify: browser half',
@@ -341,20 +464,20 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
 export async function presentDelivery(
   runtime: Runtime,
   delivery: Delivery,
-  pageNotifier: PageNotifier,
+  pageNotifier: PageNotifier | null,
   onUnavailable: (reason: PageNotificationFailure) => void,
   worker: Pick<NotificationWorker, 'show'> | null = null,
   enabled: () => boolean = () => true,
 ): Promise<void> {
   // A newer local opt-out wins even if the host queued the delivery earlier.
   if (!enabled()) return
-  // Electron keeps page clicks in the renderer. Only Web can fall back to a
-  // service worker; native desktop actions arrive separately as navigation.
-  const pageResult = pageNotifier.show(delivery)
-  if (pageResult.shown) return
+  // A null page goes straight to the worker on mobile or after an early
+  // browser error. Electron always keeps clicks in its renderer.
+  const pageResult = pageNotifier?.show(delivery)
+  if (pageResult?.shown) return
   const result =
-    runtime === 'web' && pageResult.reason === 'show-failed' && worker !== null
+    runtime === 'web' && worker !== null && (!pageResult || pageResult.reason === 'show-failed')
       ? await worker.show(delivery, enabled)
-      : pageResult
+      : (pageResult ?? ({ shown: false, reason: 'unsupported' } as const))
   if (!result.shown && result.reason !== 'cancelled' && enabled()) onUnavailable(result.reason)
 }

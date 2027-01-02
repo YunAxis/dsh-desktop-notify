@@ -37,10 +37,16 @@ import { ConsumedStore } from './consumed-store.ts'
 export type TokenVerifyFailure =
   'token-invalid' | 'token-expired' | 'target-invalid' | 'token-reused' | 'token-store-failed'
 
+const PURPOSES = ['windows-web', 'windows-desktop', 'linux-web', 'linux-desktop'] as const
+export type TokenPurpose = (typeof PURPOSES)[number]
+/** Existing notifications issued before purpose binding are short-lived legacy capabilities. */
+export type TokenEntrance = TokenPurpose | 'legacy'
+
 /** Payload carried by a token. */
 export interface TokenClaims {
   readonly v: 1
   readonly aud: string
+  readonly purpose?: TokenPurpose
   readonly t: string
   readonly k: TargetKind
   readonly exp: number
@@ -67,11 +73,11 @@ export type TokenVerification = TokenVerified | TokenRejected
 /** Issues and verifies tokens for one origin. */
 export interface TokenService {
   readonly audience: string
-  issue(target: ClickTarget, nowMs?: number): string
+  issue(target: ClickTarget, nowMs?: number, purpose?: TokenPurpose): string
   /** Stateless verification; never reserves the token. */
-  verify(raw: string, nowMs?: number): TokenVerification
+  verify(raw: string, nowMs?: number, entrance?: TokenEntrance): TokenVerification
   /** Verify and atomically reserve the `jti`; a second use fails as `token-reused`. */
-  consume(raw: string, nowMs?: number): TokenVerification
+  consume(raw: string, nowMs?: number, entrance?: TokenEntrance): TokenVerification
   /** Return a reservation whose click had no effect. */
   release(jti: string): void
 }
@@ -111,6 +117,7 @@ function isClaims(value: unknown): value is TokenClaims {
   return (
     record.v === 1 &&
     typeof record.aud === 'string' &&
+    (record.purpose === undefined || PURPOSES.some((purpose) => purpose === record.purpose)) &&
     typeof record.t === 'string' &&
     typeof record.k === 'string' &&
     typeof record.exp === 'number' &&
@@ -157,7 +164,7 @@ export function createTokenService(options: TokenServiceOptions): TokenService {
     now,
   })
 
-  const verifyToken = (raw: string, nowMs: number): TokenVerification => {
+  const verifyToken = (raw: string, nowMs: number, entrance?: TokenEntrance): TokenVerification => {
     if (typeof raw !== 'string' || raw.length > LIMITS.tokenBytes) {
       return { ok: false, reason: 'token-invalid' }
     }
@@ -175,14 +182,21 @@ export function createTokenService(options: TokenServiceOptions): TokenService {
     } catch {
       return { ok: false, reason: 'token-invalid' }
     }
-    if (signature.byteLength !== SIGNATURE_BYTES) return { ok: false, reason: 'token-invalid' }
+    if (
+      signature.byteLength !== SIGNATURE_BYTES ||
+      signature.toString('base64url') !== signaturePart
+    )
+      return { ok: false, reason: 'token-invalid' }
 
     const expected = sign(options.secret, `${VERSION}.${body}`)
     if (!timingSafeEqual(signature, expected)) return { ok: false, reason: 'token-invalid' }
 
     const claims = decodePayload(body)
     if (claims === null) return { ok: false, reason: 'token-invalid' }
-    if (claims.aud !== options.audience)
+    if (
+      claims.aud !== options.audience ||
+      (claims.purpose !== undefined && entrance !== undefined && claims.purpose !== entrance)
+    )
       return { ok: false, reason: 'token-invalid', jti: claims.jti }
     if (claims.exp * 1000 <= nowMs) return { ok: false, reason: 'token-expired', jti: claims.jti }
 
@@ -196,10 +210,11 @@ export function createTokenService(options: TokenServiceOptions): TokenService {
   return {
     audience: options.audience,
 
-    issue(target, nowMs = now()): string {
+    issue(target, nowMs = now(), purpose): string {
       const payload: TokenClaims = {
         v: 1,
         aud: options.audience,
+        ...(purpose === undefined ? {} : { purpose }),
         t: encodeTarget(target),
         k: target.kind,
         exp: Math.floor((nowMs + ttlMs) / 1000),
@@ -210,14 +225,14 @@ export function createTokenService(options: TokenServiceOptions): TokenService {
       return `${signingInput}.${sign(options.secret, signingInput).toString('base64url')}`
     },
 
-    verify(raw, nowMs = now()): TokenVerification {
-      return verifyToken(raw, nowMs)
+    verify(raw, nowMs = now(), entrance): TokenVerification {
+      return verifyToken(raw, nowMs, entrance)
     },
 
-    consume(raw, nowMs = now()): TokenVerification {
+    consume(raw, nowMs = now(), entrance): TokenVerification {
       // Verification and reservation run in one synchronous step: two requests
       // carrying the same token cannot both observe an unused `jti`.
-      const verified = verifyToken(raw, nowMs)
+      const verified = verifyToken(raw, nowMs, entrance)
       if (!verified.ok) return verified
       const jti = verified.claims.jti
       if (consumed.has(jti)) return { ok: false, reason: 'token-reused', jti }

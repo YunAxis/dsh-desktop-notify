@@ -35,7 +35,11 @@ describe('opaque Desktop actions', () => {
     expect(uri).not.toContain('ddn1.')
     expect(redactValue(`action ${ticket}`)).toBe('action [redacted]')
     const signed = actions.lookup(ticket) ?? ''
-    expect(token.verify(signed)).toMatchObject({ ok: true, target })
+    expect(token.verify(signed)).toMatchObject({
+      ok: true,
+      target,
+      claims: { purpose: 'windows-desktop' },
+    })
     vi.advanceTimersByTime(24 * 60 * 60 * 1000)
     expect(token.consume(signed)).toMatchObject({ ok: false, reason: 'token-expired' })
   })
@@ -44,6 +48,7 @@ describe('opaque Desktop actions', () => {
     const { actions, token } = fixture()
     const sign = vi.spyOn(token, 'issue')
     for (const invalid of [
+      'http://127.0.0.1:31235',
       'http://127.0.0.1:80',
       'http://127.0.0.1:65536',
       'http://127.0.0.1:01',

@@ -24,8 +24,9 @@ import {
 } from '../domain/notification.ts'
 import { LIMITS } from '../shared/contract.ts'
 import { SESSION_ID_PATTERN } from '../shared/target.ts'
-import type { LoggerLike } from './dsh.ts'
+import type { ListenOptions, LoggerLike } from './dsh.ts'
 import type { Notifier } from './notifier.ts'
+import { SessionPreviews } from './session-preview.ts'
 
 /**
  * Bound one event string before it is retained in a table or used as a map key.
@@ -42,7 +43,7 @@ function boundedText(value: string, max: number = LIMITS.bodyCodePoints): string
 export interface SessionFacts {
   get?(name: string): unknown
   /** Last assistant text captured for a session, if one was seen. */
-  lastOutput?(sessionId: string): string | null
+  lastOutput?(sessionId: string, turn?: number): string | null
 }
 
 /** The Cordis context slice the session listener needs. */
@@ -54,7 +55,7 @@ export interface SessionSource extends SessionFacts {
   on(
     event: 'user-questions/request',
     listener: (request: unknown, next: () => Promise<unknown>) => unknown,
-    options?: boolean | { readonly prepend?: boolean; readonly global?: boolean },
+    options?: ListenOptions,
   ): () => void
   effect(execute: () => unknown, label?: string): () => void
 }
@@ -76,6 +77,14 @@ function sessionIdOf(session: unknown): string | null {
   if (!isRecord(session)) return null
   const id = stringOf(session.id) ?? stringOf(headerOf(session)?.id)
   return id
+}
+
+/** Tool and approval ids may be reused by a different session. */
+function scopedId(session: unknown, value: unknown): string | null {
+  if (typeof value !== 'string' || value.length > 512 || !value.trim()) return null
+  const owner = sessionIdOf(session)
+  if (owner === null || !SESSION_ID_PATTERN.test(owner)) return null
+  return `${owner}\0${value}`
 }
 
 /** Basename of the session's working directory, as v2 showed it. */
@@ -447,18 +456,19 @@ export function scheduleText(data: Record<string, unknown>): string {
   return '定时任务已触发'
 }
 
-/** `subName` plus v2's terminal-reason wording. */
+/** Read the terminal tool acknowledgement without including its startup output. */
 function toolResultText(data: Record<string, unknown>): string | null {
   const message = isRecord(data.message) ? data.message : {}
   const content = message.content
-  if (typeof content === 'string') return content
+  if (typeof content === 'string') return content.slice(0, 2048)
   if (!Array.isArray(content)) return null
-  const parts: string[] = []
-  for (const block of content) {
+  for (let index = 0; index < Math.min(content.length, 128); index++) {
+    const block: unknown = content[index]
     if (!isRecord(block) || block.type !== 'text' || typeof block.text !== 'string') continue
-    parts.push(block.text)
+    const text = block.text.slice(0, 2048)
+    if (text.trim()) return text
   }
-  return parts.length === 0 ? null : parts.join('\n')
+  return null
 }
 
 /** Parsed facts of a successful `terminal_open`. */
@@ -586,7 +596,8 @@ function sessionWording(
         return { kind: 'turn-end', detail: turnEndText(data.reason), variant: 'failure' }
       }
       const sessionId = sessionIdOf(session)
-      const output = sessionId === null ? null : (source?.lastOutput?.(sessionId) ?? null)
+      const turn = typeof data.turn === 'number' ? data.turn : undefined
+      const output = sessionId === null ? null : (source?.lastOutput?.(sessionId, turn) ?? null)
       return {
         kind: 'turn-end',
         detail:
@@ -669,37 +680,6 @@ export function intentFromSubagentEnd(
   }
 }
 
-const EXCERPT_POINTS = 600
-const EXCERPT_BLOCKS = 128
-
-/** At most two UTF-16 code units are needed per requested Unicode code point. */
-function excerptPoints(text: string, limit: number): string[] {
-  return Array.from(text.slice(0, 2 * limit)).slice(0, limit)
-}
-
-/** Keep the notification preview without joining or traversing the full response. */
-function assistantText(data: Record<string, unknown>): string | null {
-  const message = isRecord(data.message) ? data.message : null
-  const content = message?.content
-  if (typeof content === 'string') return excerptPoints(content, EXCERPT_POINTS).join('')
-  if (!Array.isArray(content)) return null
-  let remaining = EXCERPT_POINTS
-  const parts: string[] = []
-  for (let index = 0; index < Math.min(content.length, EXCERPT_BLOCKS) && remaining > 0; index++) {
-    const block: unknown = content[index]
-    if (!isRecord(block) || block.type !== 'text' || typeof block.text !== 'string') continue
-    const leading = parts.length === 0
-    if (!leading) remaining = Math.max(0, remaining - 2)
-    const text = leading ? block.text.slice(0, 2 * EXCERPT_POINTS).trimStart() : block.text
-    const points = excerptPoints(text, remaining)
-    if (leading && points.length === 0) continue
-    remaining -= points.length
-    parts.push(points.join(''))
-  }
-  const result = parts.join('\n\n').trim()
-  return result.length === 0 ? null : result
-}
-
 /** The first paragraph of a turn's ending output. */
 export function firstParagraph(text: string): string {
   const normalized = text.replace(/\r\n?/g, '\n')
@@ -769,7 +749,7 @@ export function startSessions(
   now: () => number = Date.now,
   isRalphChild: (childId: unknown) => boolean = () => false,
 ): void {
-  const outputs = new Map<string, string>()
+  const previews = new SessionPreviews()
   const facts: SessionFacts = {
     get(name: string) {
       try {
@@ -778,20 +758,7 @@ export function startSessions(
         return undefined
       }
     },
-    lastOutput(sessionId: string) {
-      return outputs.get(sessionId) ?? null
-    },
-  }
-  const rememberOutput = (session: unknown, data: Record<string, unknown>): void => {
-    const id = sessionIdOf(session)
-    if (id === null) return
-    const text = assistantText(data)
-    if (text === null) return
-    if (!outputs.has(id) && outputs.size >= 128) {
-      const oldest = outputs.keys().next().value
-      if (oldest !== undefined) outputs.delete(oldest)
-    }
-    outputs.set(id, text)
+    lastOutput: (id, turn) => previews.read(id, turn),
   }
   const deliver = (event: NotificationEvent | null): void => {
     deliverNotification(notifier, logger, event)
@@ -836,18 +803,18 @@ export function startSessions(
     return false
   }
 
-  const trackTerminalCall = (data: Record<string, unknown>): void => {
+  const trackTerminalCall = (session: unknown, data: Record<string, unknown>): void => {
     const name = data.name
     if (name !== 'terminal_open' && name !== 'terminal_close') return
-    const callId = stringOf(data.callId)
+    const callId = scopedId(session, data.callId)
     if (callId === null) return
-    const raw = data.arguments
-    const args = typeof raw === 'string' ? argumentsOf(raw) : null
-    const label = stringOf(args?.name)
+    const args = argumentsOf(data.arguments)
+    const label = stringOf(args.name)
+    const terminalId = stringOf(args.sessionId)
     remember(terminalCalls, callId, {
       kind: name === 'terminal_open' ? 'open' : 'close',
       name: label === null ? null : boundedText(label),
-      sessionId: stringOf(args?.sessionId),
+      sessionId: terminalId !== null && terminalId.length <= 512 ? terminalId : null,
     })
   }
 
@@ -857,20 +824,21 @@ export function startSessions(
   ): NotificationEvent | null => {
     const message = isRecord(data.message) ? data.message : {}
     const source = isRecord(message.source) ? message.source : {}
-    const callId = stringOf(source.callId) ?? stringOf(data.callId)
+    const callId = scopedId(session, source.callId ?? data.callId)
     if (callId === null) return null
     const call = terminalCalls.get(callId)
     if (call === undefined) return null
     terminalCalls.delete(callId)
-    const text = toolResultText(data)
     const failed = message.isError === true
+    const text = failed ? null : toolResultText(data)
     if (call.kind === 'open') {
-      if (failed || text === null) return null
+      if (text === null) return null
       const parsed = parseTerminalOpen(text)
       const terminalId = parsed?.sessionId ?? call.sessionId
       if (terminalId === null) return null
       const label = boundedText(parsed?.name ?? call.name ?? terminalId)
-      remember(terminalLabels, terminalId, label)
+      const key = scopedId(session, terminalId)
+      if (key !== null) remember(terminalLabels, key, label)
       return {
         ...factsOf(facts, session),
         kind: 'terminal',
@@ -881,18 +849,21 @@ export function startSessions(
 
     const parsed = text === null ? null : parseTerminalClose(text)
     const terminalId = parsed?.sessionId ?? call.sessionId
+    const key = scopedId(session, terminalId)
     const label = boundedText(
-      terminalId === null
-        ? (call.name ?? '持久终端')
-        : (terminalLabels.get(terminalId) ?? call.name ?? terminalId),
+      (key === null ? undefined : terminalLabels.get(key)) ?? call.name ?? terminalId ?? '持久终端',
     )
-    if (terminalId !== null) terminalLabels.delete(terminalId)
-    const reason = failed ? '出错' : (parsed?.reason ?? '已终止')
+    const closing = parsed?.reason === '已在关闭'
+    if (key !== null && !failed && !closing) terminalLabels.delete(key)
     return {
       ...factsOf(facts, session),
       kind: 'terminal',
-      detail: terminalText(label, false, reason),
-      variant: 'failure',
+      detail: failed
+        ? `${label}关闭失败`
+        : closing
+          ? `${label}正在关闭`
+          : terminalText(label, false, parsed?.reason),
+      variant: failed ? 'failure' : closing ? 'pending' : 'neutral',
     }
   }
 
@@ -904,27 +875,39 @@ export function startSessions(
       const raw = event.data
       const data = isRecord(raw) ? raw : {}
       switch (type) {
+        case 'turn/start':
+          previews.forget(sessionIdOf(session), data.turn)
+          return
+        case 'turn/end': {
+          const intent = intentFromSessionData(session, type, data, facts)
+          // Forget even on abort and suppressed subagent turns, before notifying.
+          previews.forget(sessionIdOf(session), data.turn)
+          deliver(intent)
+          return
+        }
         case 'assistant/message':
-          rememberOutput(session, data)
+          previews.remember(sessionIdOf(session), data)
           return
         case 'tool/call':
-          trackTerminalCall(data)
+          trackTerminalCall(session, data)
           return
         case 'approval/asked': {
-          const id = stringOf(data.id)
+          const id = scopedId(session, data.id)
           if (id !== null) {
             const reason = stringOf(data.reason)
             remember(pendingApprovals, id, {
-              tool: stringOf(data.toolName) ?? '工具',
+              tool: boundedText(stringOf(data.toolName) ?? '工具'),
               reason: reason === null ? null : boundedText(reason),
               at: now(),
             })
           }
           break
         }
-        case 'approval/decided':
-          deliver(deniedIntentFromDecision(session, data, pendingApprovals, now(), facts))
+        case 'approval/decided': {
+          const decision = { id: scopedId(session, data.id), outcome: data.outcome }
+          deliver(deniedIntentFromDecision(session, decision, pendingApprovals, now(), facts))
           return
+        }
         case 'tool/ptc-dispatch': {
           const question = questionIntentFromPtc(session, data, facts)
           if (!claimQuestion(question)) deliver(question)

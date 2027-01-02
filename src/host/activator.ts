@@ -15,9 +15,10 @@ import type { ClickTarget } from '../shared/target.ts'
 import { DESKTOP_OPEN_URL } from './desktop.ts'
 import type { LoggerLike } from './dsh.ts'
 import type { DeepLink } from './entry-url.ts'
-import { type Launcher, type LaunchResult, launchMayHaveEffect } from './launcher.ts'
+import { type Launcher, launchMayHaveEffect } from './launcher.ts'
 import type { PageRegistry } from './page-registry.ts'
 import type { SseHub } from './sse-channel.ts'
+import type { RaiseResult } from './window-raise.ts'
 
 /** What the activation actually did. */
 export type ActivationOutcome =
@@ -51,7 +52,7 @@ export interface ActivatorDeps {
   readonly now: () => number
   readonly log: LoggerLike
   readonly runtime: () => Runtime
-  readonly raiseWindow?: () => Promise<LaunchResult>
+  readonly raiseWindow?: (eligible: () => boolean) => Promise<RaiseResult>
   readonly waitForDesktop?: () => Promise<void>
   readonly isInactive?: () => boolean
   readonly makeClickId?: () => ClickId
@@ -63,7 +64,7 @@ export interface Activator {
 }
 
 /** Build the activator. */
-export function createActivator(deps: ActivatorDeps): Activator {
+export function createActivator(deps: ActivatorDeps): Activator & { cancelPending(): void } {
   const makeId = deps.makeClickId ?? (() => makeClickId())
 
   const raise = deps.raiseWindow ?? (() => deps.launcher.open(DESKTOP_OPEN_URL))
@@ -79,6 +80,8 @@ export function createActivator(deps: ActivatorDeps): Activator {
     } catch {
       return failed
     }
+    // Any newer launch takes priority over a still-pending Desktop selection.
+    const generation = ++latest
     // A Web click never navigates an arbitrary attached page. External URLs
     // always open outside DSH, including when the host is Desktop.
     if (target.kind === 'url' || deps.runtime() !== 'desktop') {
@@ -88,18 +91,26 @@ export function createActivator(deps: ActivatorDeps): Activator {
         : { ...failed, effective: launchMayHaveEffect(launched) }
     }
 
-    const generation = ++latest
-    const raised = await raise().catch(() => ({ ok: false, reason: 'launch-error' }) as const)
+    const current = () =>
+      generation === latest && !deps.isInactive?.() && deps.runtime() === 'desktop'
+    const raised = await raise(current).catch(
+      () => ({ ok: false, reason: 'launch-error' }) as const,
+    )
     const focused = raised.ok
-    const effective = launchMayHaveEffect(raised)
-    const current = () => generation === latest && !deps.isInactive?.()
-    if (focused && current() && !deps.registry.hasAttachedDesktopPage() && deps.waitForDesktop) {
+    const unconfirmed = !raised.ok && raised.reason === 'foreground-unconfirmed'
+    const effective =
+      raised.ok || raised.reason === 'foreground-unconfirmed' || launchMayHaveEffect(raised)
+    if (
+      (focused || unconfirmed) &&
+      current() &&
+      !deps.registry.hasAttachedDesktopPage() &&
+      deps.waitForDesktop
+    ) {
       await deps.waitForDesktop()
     }
     // The renderer may have reconnected, changed access or been replaced while
     // the OS was waking it. Nothing asynchronous may separate selection and send.
-    const pages =
-      current() && deps.runtime() === 'desktop' ? deps.registry.nativeDesktopPages() : []
+    const pages = current() ? deps.registry.nativeDesktopPages() : []
     const decision = planActivation(target, pages, deps.now())
     if (decision.kind !== 'deliver')
       return focused ? { kind: 'focused', clickId } : { ...failed, effective }
@@ -114,5 +125,10 @@ export function createActivator(deps: ActivatorDeps): Activator {
     return { kind: 'delivered', clickId, pageId: decision.pageId, focused }
   }
 
-  return { activate }
+  return {
+    activate,
+    cancelPending() {
+      latest += 1
+    },
+  }
 }
