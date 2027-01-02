@@ -20,7 +20,8 @@ if (loader === undefined) {
 loader.load({
   id: __DDN_CLIENT_ID__,
   factory: (require) => ({
-    inject: ['slots', 'configForms'],
+    // Settings bind configForms on demand. Its replacement must not tear down the SSE client.
+    inject: ['slots'],
     apply: (ctx: unknown) => apply(ctx, { react: require('react') }),
   }),
 })

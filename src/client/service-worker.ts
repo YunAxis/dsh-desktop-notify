@@ -8,6 +8,7 @@
  * notification registration can still reach an uncontrolled DSH page.
  */
 
+import { notificationPermission } from './notify.ts'
 import { postAck } from './report.ts'
 import { handleNotificationClick, type NotificationClickPort } from './sw-click.ts'
 import { WORKER_SCOPE_PATH } from './sw-paths.ts'
@@ -22,16 +23,16 @@ const scope = globalThis as unknown as ServiceWorkerScope
 
 const port: NotificationClickPort = {
   origin: scope.location.origin,
+  // Some mobile workers expose notification events without the constructor.
+  allowed: () => !('Notification' in scope) || notificationPermission() === 'granted',
   matchAllWindows: () => scope.clients.matchAll({ type: 'window', includeUncontrolled: true }),
-  // `WindowClient.focus()` resolves to null once the client is gone; a null
-  // result is a refused focus, not a success.
-  focusWindow: async (window) => (await window.focus()) !== null,
-  postMessage: (window, message) => {
-    window.postMessage(message)
+  focusWindow: (window) => window.focus(),
+  postMessage: ({ channel }, message) => {
+    channel.postMessage(message)
   },
   openWindow: (url) => scope.clients.openWindow(url),
   postAck,
-  now: () => Date.now(),
+  now: () => performance.now(),
 }
 
 if (scope.registration.scope === `${scope.location.origin}${WORKER_SCOPE_PATH}`) {
