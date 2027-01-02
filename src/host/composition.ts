@@ -268,7 +268,10 @@ async function assemble(
     }
   }
   const activator = createActivator({
-    raiseWindow: (eligible) => windowRaiser.raise(eligible),
+    raiseWindow: (eligible) => {
+      if (eligible()) inbox?.cancelPending()
+      return windowRaiser.raise(eligible)
+    },
     waitForDesktop: wake.wait,
     isInactive: nativeActionBlocked,
     registry,
@@ -300,8 +303,10 @@ async function assemble(
   // Select the backend even when `native` starts false: the setting is live, so
   // enabling it later must not require a remount. The notifier still checks the
   // current value before showing anything.
+  // selectBackend owns platform detection. Only its Windows toast backend
+  // can register this identity or open the inbox below.
   const desktopConfig =
-    process.platform === 'win32' && !secretResult.degraded && profileRuntime === 'desktop'
+    !secretResult.degraded && profileRuntime === 'desktop'
       ? {
           executable: join(root, 'lib', 'desktop-activator.exe'),
           directory: join(stateDir, 'desktop-clicks'),
@@ -364,6 +369,7 @@ async function assemble(
           send: (page, command) => hub.sendNavigate(page, command),
           // The native grant is independent of the browser-only /raise route.
           onFirstDispatch: () => {
+            activator.cancelPending()
             void windowRaiser.raise(allowed).catch(() => logger.warn({}, 'desktop.raise-failed'))
           },
           warn: (reason) => logger.warn({ reason }, 'desktop.click-unavailable'),
@@ -517,7 +523,10 @@ async function assemble(
       raiseWindow: (eligible) => {
         // A local renderer click already chose its own target. It may share
         // the OS restore with a native click but must not inherit its target.
-        if (eligible()) activator.cancelPending()
+        if (eligible()) {
+          activator.cancelPending()
+          inbox?.cancelPending()
+        }
         return windowRaiser.raise(eligible)
       },
       runtime,

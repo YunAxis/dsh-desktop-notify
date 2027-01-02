@@ -317,6 +317,31 @@ describe('Windows desktop activation inbox', () => {
     expect(t.send).toHaveBeenCalledTimes(1)
   })
 
+  it('drops an older cold click when a different entrance wins before the page reports', async () => {
+    const t = await setup()
+    const inbox = await t.open()
+    const old = await t.click(await inbox.issue(target))
+    t.advance(250)
+    inbox.cancelPending()
+    t.attach('desktop')
+    await inbox.refresh()
+    expect(t.send).not.toHaveBeenCalled()
+    await expect(lstat(old)).rejects.toMatchObject({ code: 'ENOENT' })
+    t.advance(250)
+    const next = { kind: 'session', sessionId: 'new-session' } as const
+    await t.click(await inbox.issue(next))
+    await inbox.refresh()
+    expect(t.send).toHaveBeenCalledExactlyOnceWith(
+      expect.any(String),
+      expect.objectContaining({ target: next }),
+    )
+    t.advance(500)
+    inbox.cancelPending()
+    t.advance(7000)
+    await inbox.refresh()
+    expect(t.send).toHaveBeenCalledTimes(1)
+  })
+
   it('does not spend the click before a desktop renderer attaches', async () => {
     const t = await setup()
     const first = await t.open()

@@ -73,6 +73,7 @@ export class DesktopInbox {
   private closed = false
   private scheduled = false
   private writing = 0
+  private supersededAt = Number.NEGATIVE_INFINITY
 
   constructor(options: InboxOptions) {
     this.options = options
@@ -178,7 +179,13 @@ export class DesktopInbox {
       const stat = await lstat(join(this.directory, file.name)).catch(() => null)
       if (!stat?.isFile() || stat.nlink !== 1) continue
       const age = now - stat.mtimeMs
-      if (age > ttl || age < -CLOCK_SKEW_MS || stat.size > LIMITS.tokenBytes || stat.size === 0) {
+      if (
+        (kind === 'pending' && Math.floor(stat.mtimeMs) <= this.supersededAt) ||
+        age > ttl ||
+        age < -CLOCK_SKEW_MS ||
+        stat.size > LIMITS.tokenBytes ||
+        stat.size === 0
+      ) {
         await this.remove(file.name)
         continue
       }
@@ -288,7 +295,11 @@ export class DesktopInbox {
   private dispatch(item: Pending): void {
     const { registry, now, deepLink, send } = this.options
     const time = now()
-    if (!this.options.allowed() || time - item.at > HANDOFF_MS) {
+    if (
+      !this.options.allowed() ||
+      Math.floor(item.at) <= this.supersededAt ||
+      time - item.at > HANDOFF_MS
+    ) {
       this.finish(item, 'not-ready')
       this.wake()
       return
@@ -334,6 +345,15 @@ export class DesktopInbox {
       this.scheduled = false
       if (!this.closed) await this.scan()
     }).catch(() => this.options.warn('scan-failed'))
+  }
+
+  /** A page or protocol click can arrive before the file watcher or during claim(). */
+  cancelPending(): void {
+    if (this.closed) return
+    this.supersededAt = this.options.now()
+    this.pending = undefined
+    clearTimeout(this.timer)
+    this.wake()
   }
 
   ack(ack: DesktopAck): boolean {

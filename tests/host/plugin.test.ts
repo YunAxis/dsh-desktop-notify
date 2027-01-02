@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 苏拾柒 and 沐云Mvyvn
 
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, realpath, rename, rm, utimes } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -529,6 +529,67 @@ describe('plugin load', () => {
       expect(raise).toHaveBeenCalledOnce()
       expect(test.logs.join(' ')).not.toContain('ddnw1')
     } finally {
+      await app.dispose()
+    }
+  })
+
+  it('lets a newer notification center click supersede a legacy action still raising the window', async () => {
+    const root = await realpath(await home())
+    const test = harness(root, { profileContext: { name: 'desktop' } })
+    const paused = Promise.withResolvers<{ ok: true }>()
+    const firstDispatch = Promise.withResolvers<void>()
+    const raise = vi
+      .fn()
+      .mockImplementationOnce(() => paused.promise)
+      .mockImplementation(async () => {
+        firstDispatch.resolve()
+        return { ok: true }
+      })
+    vi.mocked(createWindowRaiser).mockReturnValue({ raise })
+    const show = vi.fn<NotificationBackend['show']>().mockResolvedValue({ ok: true })
+    vi.mocked(selectBackend).mockReturnValue({
+      kind: 'win32-toast',
+      prepareDesktop: async () => true,
+      probe: async () => true,
+      show,
+      dispose: async () => undefined,
+    })
+    const app = await compose(test.ctx, parseConfig({ browser: false }))
+    try {
+      const events = test.routes.find(({ path }) => path === '/dnotify/events')
+      if (!events) throw new Error('missing event route')
+      const stream = new FakeResponse()
+      await events.handler(
+        fakeRequest({
+          url: `${events.path}?pageId=${REPORT_PAGE_ID}&seq=1&bindReports=1`,
+          headers: { host: 'localhost', 'x-ddn-client': '1' },
+        }),
+        stream.asResponse(),
+        { id: 'owner-peer', principal: { kind: 'owner' } },
+      )
+      await reportPage(test, { runtime: 'desktop', streamSeq: 1, focused: false })
+      const target = { kind: 'session', sessionId: 'new-session' } as const
+      await app.notifier.notify({ ...NATIVE_INTENT, target })
+      const ticket = show.mock.calls[0]?.[0]?.desktopTicket
+      expect(ticket).toMatch(/^[0-9a-f]{64}$/)
+      const legacy = app.activator.activate(
+        { kind: 'session', sessionId: 'old-session' },
+        'protocol',
+      )
+      expect(raise).toHaveBeenCalledTimes(1)
+      const file = join(root, 'state', 'dsh-desktop-notify', 'desktop-clicks', String(ticket))
+      // The COM callback timestamps the click before publishing, not at issuance.
+      const clicked = new Date(Date.now() + 100)
+      await utimes(`${file}.ticket`, clicked, clicked)
+      await rename(`${file}.ticket`, `${file}.pending`)
+      await reportPage(test, { runtime: 'desktop', seq: 2, streamSeq: 1, focused: false })
+      await firstDispatch.promise
+      paused.resolve({ ok: true })
+      await legacy
+      expect(stream.body).toContain('new-session')
+      expect(stream.body).not.toContain('old-session')
+    } finally {
+      paused.resolve({ ok: true })
       await app.dispose()
     }
   })
