@@ -4,7 +4,9 @@ $ErrorActionPreference = 'Stop'
 $nonce = [guid]::NewGuid().ToString('N')
 $app = "Notify.Test.$nonce"
 $cls = [guid]::NewGuid().ToString('B').ToUpperInvariant()
-$root = Join-Path ([IO.Path]::GetTempPath()) "Activator Test $nonce"
+$temp = node -e "process.stdout.write(require('node:fs').realpathSync(require('node:os').tmpdir()))"
+if ($LASTEXITCODE -ne 0 -or !$temp) { throw 'Could not resolve temporary directory' }
+$root = Join-Path $temp "Activator Test $nonce"
 $dir = "$root\desktop-clicks"
 $png = "$root\test icon.png"
 $server = "$root\lib\desktop-activator.exe"
@@ -58,7 +60,9 @@ try {
     $register = @('--register',$dir,$png)
     $unregister = @('--unregister',$dir)
     foreach ($key in $ck,$ak) {
-        $null = New-Item $key
+        # A clean runner need not have AppUserModelId or CLSID yet.
+        $fixture = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($key.Substring('HKCU:\'.Length))
+        $fixture.Dispose()
         Set-ItemProperty $key Foreign 123
         Run $server $register 1
         Run $server $unregister 1
@@ -127,7 +131,7 @@ catch {
     $running = @(Get-Process -Name desktop-activator -ErrorAction SilentlyContinue | Where-Object Path -EQ $server)
     $expired = $false
     foreach ($p in $running) { if (!$p.WaitForExit(12000)) { $expired = $true; $p.Kill(); $null = $p.WaitForExit(3000) } }
-    Assert ((Resolve-Path -LiteralPath $root).Path -eq (Join-Path ([IO.Path]::GetTempPath()) "Activator Test $nonce")) 'temporary path'
+    Assert ((Resolve-Path -LiteralPath $root).Path -eq (Join-Path $temp "Activator Test $nonce")) 'temporary path'
     Remove-Item -LiteralPath $root -Recurse -Force
     Assert (!$expired -and !(Test-Path $root)) 'bounded cleanup'
 }
