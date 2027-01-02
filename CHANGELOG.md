@@ -28,6 +28,8 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 ### Fixed
 
+- Windows Desktop keeps a notification center click pending until the listener and local renderer are ready. Retries stay in the original window, and a newer click cancels an older selection.
+- When Windows has disabled native session alerts, Desktop keeps an eligible page notification available and rechecks the system setting after cooldown.
 - Worker clicks now probe up to eight same-origin tabs without disclosing the target. Only the selected, ready document receives the session or page through a private message port.
 - Replayed event frames no longer repeat notifications or Desktop navigation. A replaced stream retires on the host's conflict response, and obsolete report replies cannot restart a newer connection.
 - A newer click supersedes pending window selection and Desktop navigation. Expired session waits cannot fire after the tab resumes.
