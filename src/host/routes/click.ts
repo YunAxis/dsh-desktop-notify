@@ -17,12 +17,13 @@ import type { DeepLink } from '../entry-url.ts'
 import type { ClickRecord } from '../ledger.ts'
 import type { RateLimiter } from '../rate-limit.ts'
 import type { TokenService } from '../token.ts'
-import { readToken, rejectRateLimited, rejectToken, remoteKey } from './admission.ts'
-import { sendEmpty, sendProblem } from './http.ts'
+import { claimClick, readToken } from './admission.ts'
+import { headerValue, isDirectHostRequest, isSameOrigin, sendEmpty, sendProblem } from './http.ts'
 
 /** Dependencies of the click fallback. */
 export interface ClickRouteDeps {
   readonly token: TokenService
+  readonly blocked?: () => boolean
   readonly deepLink: DeepLink
   readonly limiter: RateLimiter
   readonly runtime: () => Runtime
@@ -64,40 +65,30 @@ export function createClickHandler(deps: ClickRouteDeps): WebRouteLike['handler'
   const makeId = deps.makeClickId ?? (() => makeClickId())
 
   return (req, res) => {
+    // Only an OS-opened top-level document may redeem the link. Some browsers
+    // omit Fetch Metadata for external navigation, so accept absent hints.
+    const mode = headerValue(req, 'sec-fetch-mode')
+    const dest = headerValue(req, 'sec-fetch-dest')
+    if (
+      deps.blocked?.() ||
+      !isDirectHostRequest(req) ||
+      !isSameOrigin(req) ||
+      (mode !== undefined && mode !== 'navigate') ||
+      (dest !== undefined && dest !== 'document') ||
+      [headerValue(req, 'sec-purpose'), headerValue(req, 'purpose')].some(
+        (value) => value && /prefetch|prerender/i.test(value),
+      )
+    ) {
+      sendProblem(res, 'forbidden', '仅允许在本机打开可用的原生通知。', '/dnotify/click')
+      return
+    }
     const raw = readToken(req)
     if (raw === null) {
       sendProblem(res, 'token-invalid', '缺少通知令牌。', '/dnotify/click')
       return
     }
-    // Verify without consuming first. Malformed, expired or foreign tokens
-    // share the address bucket; a well-formed token is governed by its own
-    // per-jti budget. That budget is checked before the first persistent write
-    // so a rate-limited attempt leaves no consumed or released journal entry.
-    const verified = deps.token.verify(raw)
-    if (!verified.ok) {
-      const decision = deps.limiter.take(remoteKey(req), deps.now())
-      if (!decision.allowed) {
-        rejectRateLimited(res, decision, '/dnotify/click')
-        return
-      }
-      rejectToken(res, verified, '/dnotify/click')
-      return
-    }
-    // A no-effect attempt returns the reservation, so the same capability can
-    // be presented again. Cap that retry loop per token without sharing the
-    // address bucket that failed attempts use.
-    const tokenBudget = deps.limiter.take(`token:${verified.claims.jti}`, deps.now())
-    if (!tokenBudget.allowed) {
-      rejectRateLimited(res, tokenBudget, '/dnotify/click')
-      return
-    }
-    // Verification and reservation happen atomically here; a lost race or a
-    // full journal is rejected without writing anything back.
-    const claimed = deps.token.consume(raw)
-    if (!claimed.ok) {
-      rejectToken(res, claimed, '/dnotify/click')
-      return
-    }
+    const claimed = claimClick(req, res, deps, '/dnotify/click', raw, 'windows-web')
+    if (!claimed) return
     // The token is single-use: reserve it before any side effect, and give the
     // reservation back only when this attempt reached nothing. A second click
     // of the same notification must not navigate twice.

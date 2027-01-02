@@ -17,8 +17,10 @@ export function createDesktopActions(token: TokenService) {
       if (!/^http:\/\/127\.0\.0\.1:[1-9]\d{0,4}$/.test(origin)) return null
       const port = Number(origin.slice(origin.lastIndexOf(':') + 1))
       if (port === 80 || port > 65535) return null
+      if (origin !== token.audience || (target.kind !== 'session' && target.kind !== 'page'))
+        return null
       const ticket = `ddnw1.${randomBytes(16).toString('hex')}`
-      const capability = token.issue(target)
+      const capability = token.issue(target, undefined, 'windows-desktop')
       if (actions.size >= MAX_ACTIONS) {
         const oldest = actions.keys().next().value
         if (oldest !== undefined) actions.delete(oldest)

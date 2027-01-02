@@ -10,8 +10,8 @@
  */
 
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import type { RateLimitDecision } from '../rate-limit.ts'
-import type { TokenVerification } from '../token.ts'
+import type { RateLimitDecision, RateLimiter } from '../rate-limit.ts'
+import type { TokenEntrance, TokenService, TokenVerification, TokenVerified } from '../token.ts'
 import { requestUrl, sendProblem } from './http.ts'
 
 /** Read `?t=` from the request target. */
@@ -66,4 +66,31 @@ export function rejectRateLimited(
 /** Stable key for a request without an authenticated Peer. */
 export function remoteKey(req: IncomingMessage): string {
   return req.socket.remoteAddress ?? 'unknown'
+}
+
+/** Verify before selecting a budget. Only an admitted click may write the journal. */
+export function claimClick(
+  req: IncomingMessage,
+  res: ServerResponse,
+  deps: { readonly token: TokenService; readonly limiter: RateLimiter; readonly now: () => number },
+  path: '/dnotify/activate' | '/dnotify/click',
+  capability: string,
+  entrance: TokenEntrance,
+): TokenVerified | null {
+  const verified = deps.token.verify(capability, undefined, entrance)
+  const key = verified.ok ? `token:${verified.claims.jti}` : remoteKey(req)
+  const decision = deps.limiter.take(key, deps.now())
+  if (!decision.allowed) {
+    rejectRateLimited(res, decision, path)
+    return null
+  }
+  if (!verified.ok) {
+    rejectToken(res, verified, path)
+    return null
+  }
+  // Consume verifies again in the same synchronous step as reservation.
+  const claimed = deps.token.consume(capability, undefined, entrance)
+  if (claimed.ok) return claimed
+  rejectToken(res, claimed, path)
+  return null
 }
