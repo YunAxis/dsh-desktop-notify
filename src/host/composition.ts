@@ -108,9 +108,13 @@ function resolveHome(ctx: HostContext): string {
 }
 
 /** DSH's own version, when the host exposes it; `unknown` rather than a guess. */
-function resolveDshVersion(ctx: HostContext): string {
+function resolveDshVersion(ctx: HostContext, profile: unknown): string {
   const provided = ctx.get('dshVersion')
   if (typeof provided === 'string' && provided.length > 0) return provided
+  if (typeof profile === 'object' && profile !== null && 'runtimeVersion' in profile) {
+    const version = profile.runtimeVersion
+    if (typeof version === 'string' && version.trim() !== '') return version
+  }
   const fromEnvironment = process.env.DSH_VERSION
   return fromEnvironment !== undefined && fromEnvironment.trim() !== ''
     ? fromEnvironment
@@ -177,7 +181,8 @@ async function assemble(
   const now = Date.now
   const startedAtMs = now()
   const root = packageRootFrom(import.meta.url)
-  const dshVersion = resolveDshVersion(ctx)
+  const profile = ctx.get('profileContext')
+  const dshVersion = resolveDshVersion(ctx, profile)
   if (dshVersion !== 'unknown' && !isSupportedDshVersion(dshVersion)) {
     logger.error({ failed: ['dsh-version'] }, 'selfcheck.fatal')
     throw new Error('dsh-desktop-notify: startup self-check failed: dsh-version')
@@ -229,7 +234,7 @@ async function assemble(
       () => ctx.get('connection'),
     )
   const deepLink: DeepLink = (target) => buildDeepLink(browserOrigin(), target)
-  const profileRuntime = runtimeFromProfile(ctx.get('profileContext'))
+  const profileRuntime = runtimeFromProfile(profile)
   const runtime = (): Runtime => profileRuntime ?? currentRuntime(registry)
   const launcher = createLauncher()
   const windowRaiser = createWindowRaiser({

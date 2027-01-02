@@ -24,7 +24,7 @@ import {
 } from '../domain/notification.ts'
 import { LIMITS } from '../shared/contract.ts'
 import { SESSION_ID_PATTERN } from '../shared/target.ts'
-import type { LoggerLike } from './dsh.ts'
+import type { ListenOptions, LoggerLike } from './dsh.ts'
 import type { Notifier } from './notifier.ts'
 
 /**
@@ -54,7 +54,7 @@ export interface SessionSource extends SessionFacts {
   on(
     event: 'user-questions/request',
     listener: (request: unknown, next: () => Promise<unknown>) => unknown,
-    options?: boolean | { readonly prepend?: boolean; readonly global?: boolean },
+    options?: ListenOptions,
   ): () => void
   effect(execute: () => unknown, label?: string): () => void
 }

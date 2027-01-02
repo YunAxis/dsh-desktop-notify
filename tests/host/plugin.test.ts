@@ -250,8 +250,9 @@ describe('asHostContext', () => {
 describe('plugin load', () => {
   it('registers every implemented exact route plus the deny fallback and logs plugin.started', async () => {
     const dir = await home()
-    const test = harness(dir)
+    const test = harness(dir, { profileContext: { name: 'web', runtimeVersion: '0.4.0-rc.2' } })
     await apply(test.ctx, { silence: 'tab' })
+    expect((await statusOf(test)).dsh).toBe('0.4.0-rc.2')
     const exact = test.routes.filter((route) => route.kind === 'exact')
     expect(exact.map((route) => route.path).sort()).toEqual([
       '/dnotify/ack',
@@ -316,9 +317,11 @@ describe('plugin load', () => {
     expect(test.routes).toHaveLength(0)
   })
 
-  it('refuses to stay loaded when the host version is known incompatible', async () => {
-    const dir = await home()
-    const test = harness(dir, { dshVersion: '0.2.2-rc.1' })
+  it.each([
+    { dshVersion: '0.2.2-rc.1' },
+    { profileContext: { name: 'web', runtimeVersion: '0.5.1-rc.1' } },
+  ])('refuses to load an incompatible host %j', async (services) => {
+    const test = harness(await home(), services)
     await expect(apply(test.ctx, {})).rejects.toThrow(/self-check failed: dsh-version/)
     expect(test.provided.has('desktopNotify')).toBe(false)
     expect(test.routes).toHaveLength(0)
