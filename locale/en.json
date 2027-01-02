@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "DSH desktop notifications",
-    "description": "Push desktop notifications for DSH session events."
+    "description": "Get notifications for replies, approvals and questions. On a local Windows desktop, enable Native notification pipeline under Host settings. Click a new session alert or its entry in Notification Center to reopen the session, even after quitting. Click data stays local. Links last up to 72 hours. Turning this off disables reopening after exit for new alerts."
   }
 }

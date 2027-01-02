@@ -116,7 +116,9 @@ interface NotifyApiOutcome {
 
 ## 点击目标
 
-下表描述目标语义，不保证系统一定提供点击动作或授予前台焦点。Desktop 内部跳转要求当前实例有本机桌面连接，不需要浏览器通知权限。Linux 通知服务需支持 `actions`；Windows Desktop 原生 Toast 仅为会话和内置页按需提供独立按钮，正文只能请求抬窗，外部 URL 不通过该按钮转发。需要页面点击时保留浏览器管线。`/status` 的 `dispatched` 表示宿主已向页面发出导航命令，不是页面切换成功的回执。
+下表描述目标语义。系统可能限制点击动作或前台焦点。Desktop 内部跳转由本机桌面页执行，无需浏览器通知权限。Linux 通知服务需支持 `actions`。Windows Desktop 会话通知可使用独立的 COM 激活组件，在退出后通过正文点击重新启动 DSH。传统 Toast 为会话和内置页按需提供独立按钮，正文仅请求抬窗，按钮不转发外部 URL。
+
+`/status` 的 `dispatched` 只表示宿主已发出导航命令。通知中心恢复路径的 `desktop` 回执在桌面页确认主视图已选中目标后发送。宿主提供会话绑定时，页面还会核对会话已打开。
 
 浏览器点击回执记录在 `/dnotify/status`。`browser-page` 或 `browser-sw` 的内部目标返回 `navigated`，只表示页面已将目标交给相应服务。工作线程的 `no-window` 表示未选到已有页面且成功取得新窗口。`open-unconfirmed` 表示打开超时或跨源打开返回空值，无法确认最终结果。回执不证明操作系统已经授予前台权，不应据此重发。
 

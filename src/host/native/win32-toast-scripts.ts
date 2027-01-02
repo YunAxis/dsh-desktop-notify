@@ -20,6 +20,7 @@ export const CLICK_SCRIPT_URL = new URL('../../../assets/notify-click.ps1', impo
 export const TOAST_HELPER_SCRIPT = `param(
   [string]$Aumid = 'DSH',
   [string]$Tag = '',
+  [long]$ExpiresAt = 0,
   [string]$Group = '',
   [switch]$Probe,
   [switch]$Clear
@@ -31,6 +32,7 @@ try {
   [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null
   $notifier = [Windows.UI.Notifications.ToastNotificationManager]::GetDefault().CreateToastNotifier($Aumid)
   if ($Clear) {
+    if ($Group.Length -eq 0) { throw 'Missing notification group' }
     [Windows.UI.Notifications.ToastNotificationManager]::History.RemoveGroup($Group, $Aumid)
     [Console]::Out.WriteLine('cleared')
     exit 0
@@ -48,7 +50,15 @@ try {
   $xml.LoadXml($xmlText)
   $toast = New-Object Windows.UI.Notifications.ToastNotification $xml
   if ($Tag.Length -gt 0) { $toast.Tag = $Tag }
-  $toast.Group = $Group
+  if ($Group.Length -gt 0) { $toast.Group = $Group }
+  if ($ExpiresAt -gt 0) {
+    $setting = [string]$notifier.Setting
+    if ($setting -and $setting -ne 'Enabled') {
+      [Console]::Out.WriteLine($setting)
+      exit 4
+    }
+    $toast.ExpirationTime = [DateTimeOffset]::FromUnixTimeMilliseconds($ExpiresAt)
+  }
   $notifier.Show($toast)
   [Console]::Out.WriteLine('shown')
   exit 0

@@ -16,7 +16,7 @@ import {
 import { CLICK_SCRIPT_URL } from './win32-toast-scripts.ts'
 import type { ProcessRequest } from './win32-toast-types.ts'
 
-export type RegistrationOperation = 'identity' | 'register' | 'unregister'
+export type RegistrationOperation = 'identity' | 'register' | 'unregister' | 'unregister-if-present'
 
 /** One process per change. Only fixed package constants appear in PowerShell source. */
 const REGISTRATION = String.raw`
@@ -79,7 +79,8 @@ function Ensure-Identity {
 function Update-Protocol {
   if ([string]::IsNullOrEmpty($plan.command)) { throw 'command' }
   $key = Open-ProtocolKey $classes
-  if ($plan.operation -eq 'unregister') {
+  if ($plan.operation -eq 'unregister-if-present' -and $null -eq $key) { return }
+  if ($plan.operation -in 'unregister','unregister-if-present') {
     if (-not (Test-Protocol $key)) { throw 'conflict' }
     $key.Dispose()
     # Never recursively delete an unexamined subtree.

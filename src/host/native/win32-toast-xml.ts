@@ -45,6 +45,7 @@ export interface ToastXmlInput {
    * Windows may ignore custom schemes on an unpackaged toast.
    */
   readonly launch: string | null
+  readonly desktopTicket?: string
   readonly action?: { readonly label: string; readonly uri: string } | undefined
   /** Already-validated `file:` URI for the app logo, or `null`. */
   readonly iconSrc?: string | null
@@ -53,7 +54,11 @@ export interface ToastXmlInput {
 /** Build a `ToastGeneric` document, with or without an activation. */
 export function buildToastXml(input: ToastXmlInput): string {
   const activation =
-    input.launch === null ? '' : ` activationType="protocol" launch="${escapeXml(input.launch)}"`
+    input.desktopTicket !== undefined && /^[0-9a-f]{64}$/.test(input.desktopTicket)
+      ? ` activationType="foreground" launch="${input.desktopTicket}"`
+      : input.launch === null
+        ? ''
+        : ` activationType="protocol" launch="${escapeXml(input.launch)}"`
   const action =
     input.action === undefined
       ? ''

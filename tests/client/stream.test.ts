@@ -349,6 +349,37 @@ describe('createEventStream', () => {
     }
   })
 
+  it('lets the desktop renderer repeat a lost receipt while deduplicating ordinary navigation', async () => {
+    const pageId = 'p_0123456789abcdef'
+    const onNavigate = vi.fn()
+    const base = {
+      clickId: 'c_0123456789abcdef',
+      target: { kind: 'session', sessionId: 'session-a' },
+      deepLink: '',
+      atMs: 1,
+    }
+    const desktop = { ...base, clickId: 'c_a123456789abcdef', deliveryId: 'd_0123456789abcdef' }
+    const messages = [base, base, desktop, desktop, { ...desktop, deliveryId: 'invalid' }]
+      .map((command) => `event: navigate\ndata: ${JSON.stringify(command)}\n\n`)
+      .join('')
+    const hello = `event: hello\ndata: ${JSON.stringify({ pageId, serverTimeMs: 1, deliverySeq: 0 })}\n\n`
+    const stream = createEventStream({
+      pageId,
+      document: new FakeDocument() as unknown as Document,
+      window: new FakeWindow() as unknown as Window,
+      fetchImpl: async () => new Response(streamOf(hello, messages), { headers: SSE_HEADERS }),
+      onDelivery: vi.fn(),
+      onNavigate,
+    })
+    stream.start()
+    try {
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      expect(onNavigate.mock.calls.map(([c]) => c)).toEqual([base, desktop, desktop])
+    } finally {
+      stream.dispose()
+    }
+  })
+
   it('limits experimental clicks to greeted streams with one valid marker and an internal target', async () => {
     const receive = vi.fn()
     const mark = { marker: 'a'.repeat(32), step: 'mark', atMs: 100 }

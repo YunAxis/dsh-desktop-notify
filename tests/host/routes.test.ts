@@ -35,6 +35,7 @@ interface World {
   readonly webServer: FakeWebServer
   readonly registry: PageRegistry
   readonly hub: SseHub
+  readonly onDesktopAck: ReturnType<typeof vi.fn>
   readonly onAck: ReturnType<typeof vi.fn>
   readonly onChatGptReport: ReturnType<typeof vi.fn>
   readonly unregister: ReturnType<typeof vi.fn>
@@ -90,6 +91,7 @@ async function createWorld(options: { issued?: string[] } = {}): Promise<World> 
   const registry = new PageRegistry({ now: () => now })
   const hub = new SseHub({ now: () => now, pingMs: 60_000 })
   const onAck = vi.fn()
+  const onDesktopAck = vi.fn(() => true)
   const issued = new IssuedDeliveries()
   for (const id of options.issued ?? [])
     issued.add(id, { pageId: 'p_0123456789abcdef', targetKind: 'session' })
@@ -134,6 +136,7 @@ async function createWorld(options: { issued?: string[] } = {}): Promise<World> 
       now: () => now,
       logger: silentLogger,
       onAck,
+      onDesktopAck,
       issued,
     }),
     raise: createRaiseHandler({
@@ -200,6 +203,7 @@ async function createWorld(options: { issued?: string[] } = {}): Promise<World> 
     registry,
     hub,
     onAck,
+    onDesktopAck,
     onChatGptReport,
     unregister,
     close: async () => {
@@ -678,6 +682,34 @@ describe('page reports and acknowledgements', () => {
     } finally {
       req.destroy()
     }
+  })
+
+  it('isolates local desktop receipts from browser capabilities and rejects forwarded receipts', async () => {
+    const deliveryId = 'd_0123456789abcdef'
+    const w = await world({ issued: [deliveryId] })
+    const ack = { clickId: 'c_0123456789abcdef', deliveryId, result: 'navigated' }
+    const desktop = {
+      ...ack,
+      entry: 'desktop',
+      targetKind: 'session',
+      pageId: 'p_0123456789abcdef',
+      streamSeq: 3,
+    }
+    const post = async (body: unknown, headers: Record<string, string> = {}) =>
+      (
+        await fetch(`${w.base}/dnotify/ack`, {
+          method: 'POST',
+          headers: { ...ownerClient, 'content-type': 'application/json', ...headers },
+          body: JSON.stringify(body),
+        })
+      ).status
+    expect(await post({ ...desktop, streamSeq: undefined })).toBe(400)
+    expect(await post(desktop, { 'x-forwarded-for': '203.0.113.9' })).toBe(400)
+    expect(await post(desktop)).toBe(204)
+    expect(w.onDesktopAck).toHaveBeenCalledExactlyOnceWith(desktop)
+    expect(w.onAck).not.toHaveBeenCalled()
+    expect(await post({ ...ack, entry: 'browser-page' })).toBe(204)
+    expect(w.onAck).toHaveBeenCalledTimes(1)
   })
 
   it('accepts each click id once', async () => {

@@ -53,4 +53,14 @@ jobs:
           node-version: 24
           cache: npm
       - run: npm ci
+      - name: Check isolated COM activation and registry cleanup
+        shell: pwsh
+        run: ./scripts/test-activator.ps1
       - run: npm run verify
+      - name: Check the Windows package contents
+        shell: pwsh
+        run: |
+          $pack = npm pack --ignore-scripts --dry-run --json | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or 'lib/desktop-activator.exe' -notin $pack.files.path) {
+            throw 'Windows desktop activator missing from package'
+          }

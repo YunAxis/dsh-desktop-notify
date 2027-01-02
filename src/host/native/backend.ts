@@ -30,6 +30,8 @@ export interface NotificationItem {
    * it may contain a capability token and must never be logged.
    */
   readonly activationUrl: string | null
+  /** Windows desktop only: a digest, never a URL, token or session id. */
+  readonly desktopTicket?: string
   /** Absolute PNG path used as the notification logo, or `null` when absent. */
   readonly iconPath: string | null
   readonly targetKind: TargetKind
@@ -109,6 +111,13 @@ export interface NotificationBackend {
   clickStatus?(): ClickStatus
   /** Whether the desktop `dsh://open` entrance is registered, when known. */
   launchStatus?(): LaunchStatus
+  /** Register and probe the independent, durable Windows desktop identity. */
+  prepareDesktop?(): Promise<boolean>
+  /** Independent of click registration. Never initiates a probe. */
+  desktopAlertsDisabled?(): boolean
+  desktopActionReady?(): boolean
+  /** Explicit removal, never called during normal shutdown. */
+  unregisterDesktop?(): Promise<boolean>
   /** Structured facts for `/status`, when the backend can report them. */
   describe?(): NativeDiagnostics
   /** Explicitly remove this plugin's click registration, when the backend has one. */

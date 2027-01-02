@@ -351,12 +351,26 @@ export interface AckReport {
   readonly targetKind?: TargetKind
 }
 
+// Both ends of a local desktop activation share the same wall clock.
+export const DESKTOP_HANDOFF_MS = 120_000
+
+export interface DesktopAckReport extends Omit<AckReport, 'entry' | 'targetKind'> {
+  readonly entry: 'desktop'
+  readonly targetKind: 'session'
+}
+
+export interface DesktopAck extends DesktopAckReport {
+  readonly pageId: string
+  readonly streamSeq: number
+}
+
 /**
  * A click whose only job is to select the target in an open page: no second
  * notification is shown for it.
  */
 export interface NavigateCommand {
   readonly clickId: string
+  readonly deliveryId?: string
   readonly target: ClickTarget
   readonly deepLink: string
   readonly atMs: number

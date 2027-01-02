@@ -6,9 +6,8 @@
  * registered, before the plugin itself is uninstalled.
  *
  * Requires the JSON body `{"confirm":true}` so a stray retry cannot delete the
- * key. The backend checks the `Owner` value and refuses a key another program
- * owns; removing the AUMID key is not needed while the plugin is installed and
- * clearing the toast history stays part of normal disposal.
+ * key. Check ownership before removing the legacy protocol or the desktop
+ * activator. Only this route retires the dedicated desktop history and tickets.
  */
 
 import { z } from 'zod'
@@ -28,7 +27,7 @@ const ConfirmationSchema = z.strictObject({ confirm: z.literal(true) })
 
 /** Dependencies of the uninstall route. */
 export interface UninstallWindowsDeps {
-  /** Remove the owned click key; false when nothing owned was registered. */
+  /** Remove owned Windows activation resources. */
   readonly unregister: () => Promise<boolean>
 }
 

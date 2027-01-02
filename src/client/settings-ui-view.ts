@@ -36,6 +36,7 @@ import { isMacDesktop } from './runtime.ts'
 import { Row, SelectMenu, Switch } from './settings-ui-controls.ts'
 import {
   ACTIVE_INTEGRATIONS_LABEL,
+  desktopNativeHint,
   FIREFOX_MANUAL_HELP,
   KIND_HINTS,
   KIND_LABELS,
@@ -50,6 +51,7 @@ import type { ReactLike } from './settings-ui-types.ts'
 
 export interface SettingsRenderInput {
   readonly react: ReactLike
+  readonly windowsDesktop?: boolean
   readonly permission: PermissionState
   readonly permissionBusy: boolean
   readonly browserPreferences: BrowserPreferences
@@ -80,6 +82,7 @@ export interface SettingsRenderInput {
 
 interface SwitchRowOptions {
   readonly react: ReactLike
+  readonly hint?: string | undefined
   readonly field: string
   readonly label: string
   readonly right?: unknown
@@ -92,15 +95,19 @@ interface SwitchRowOptions {
 
 function renderSwitchRow(options: SwitchRowOptions): unknown {
   const { react, field } = options
+  const descriptionId = options.hint ? `ddn-${field}-description` : undefined
   return react.createElement(Row, {
     key: field,
     react,
     label: options.label,
+    hint: options.hint,
+    descriptionId,
     right: options.right,
     disabled: options.disabled,
     control: react.createElement(Switch, {
       react,
       field,
+      descriptionId,
       label: options.label,
       checked: options.checked,
       writable: options.writable,
@@ -385,6 +392,11 @@ function renderBrowserCard(input: SettingsRenderInput): unknown {
 
 function renderHostCard(input: SettingsRenderInput): unknown {
   const { react, host, resolveText } = input
+  const hint = desktopNativeHint(
+    input.windowsDesktop === true,
+    input.pipeline.host,
+    host?.nativeOn === true,
+  )
   const switches =
     host === null
       ? []
@@ -416,6 +428,7 @@ function renderHostCard(input: SettingsRenderInput): unknown {
             field,
             label,
             checked,
+            hint: field === 'native' && hint ? resolveText(hint) : undefined,
             writable: host.writable,
             right:
               field === 'experimentalNativeJump'

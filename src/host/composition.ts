@@ -31,6 +31,7 @@ import { type PluginConfig, readKindSetting } from './config.ts'
 import { consumedLogPath } from './consumed-store.ts'
 import { currentRuntime, runtimeFromProfile } from './desktop.ts'
 import { createDesktopActions, createDesktopWake } from './desktop-actions.ts'
+import { DesktopInbox } from './desktop-inbox.ts'
 import type { HostContext, LoggerLike } from './dsh.ts'
 import { buildDeepLink, type DeepLink } from './entry-url.ts'
 import { createFirefoxPrefManager } from './firefox-pref.ts'
@@ -298,7 +299,16 @@ async function assemble(
   // Select the backend even when `native` starts false: the setting is live, so
   // enabling it later must not require a remount. The notifier still checks the
   // current value before showing anything.
+  const desktopConfig =
+    process.platform === 'win32' && !secretResult.degraded && profileRuntime === 'desktop'
+      ? {
+          executable: join(root, 'lib', 'desktop-activator.exe'),
+          directory: join(stateDir, 'desktop-clicks'),
+          icon: notificationIconPath(root),
+        }
+      : undefined
   const backend: NotificationBackend | null = selectBackend({
+    ...(desktopConfig ? { desktop: desktopConfig } : {}),
     profile: profileRuntime,
     activationOrigin: () => ctx.webServer.getOrigin(),
     onActivate: (url) =>
@@ -332,7 +342,65 @@ async function assemble(
     return nativeReadiness.snapshot().state
   }
   const issuedDeliveries = new IssuedDeliveries()
+  let desktopEnabled = true
+  const allowed = () =>
+    desktopEnabled &&
+    !lifecycle.stopped &&
+    config.native &&
+    runtime() === 'desktop' &&
+    !nativeFallbackBlocked()
+  const inbox =
+    desktopConfig && backend?.kind === 'win32-toast' && backend.prepareDesktop
+      ? new DesktopInbox({
+          directory: desktopConfig.directory,
+          secret: secretResult.secret,
+          now,
+          registry,
+          deepLink,
+          allowed,
+          record: recordClick,
+          send: (page, command) => hub.sendNavigate(page, command),
+          // The native grant is independent of the browser-only /raise route.
+          onFirstDispatch: () => {
+            void windowRaiser.raise(allowed).catch(() => logger.warn({}, 'desktop.raise-failed'))
+          },
+          warn: (reason) => logger.warn({ reason }, 'desktop.click-unavailable'),
+        })
+      : undefined
+  if (inbox) {
+    try {
+      await inbox.start()
+    } catch {
+      desktopEnabled = false
+      await inbox.dispose()
+      logger.warn({ reason: 'storage-unavailable' }, 'desktop.click-unavailable')
+    }
+    if (lifecycle.stopped) {
+      await inbox.dispose()
+      throw new Error('dsh-desktop-notify: mount stopped')
+    }
+    lifecycle.onDrain(() => inbox.dispose())
+  }
+  const desktopPageReady = () => {
+    if (!inbox || !desktopEnabled || !registry.hasAttachedDesktopPage()) return
+    inbox.wake()
+    if (allowed())
+      void backend
+        ?.prepareDesktop?.()
+        .catch(() => logger.warn({ reason: 'registration-failed' }, 'desktop.click-unavailable'))
+  }
   const notifier = createNotifier({
+    ...(inbox && desktopEnabled
+      ? {
+          desktop: {
+            issue: async (target) =>
+              allowed() && (await backend?.prepareDesktop?.()) && allowed()
+                ? inbox.issue(target)
+                : null,
+            discard: (ticket) => inbox.discard(ticket),
+          },
+        }
+      : {}),
     desktopActions: actions,
     isDisposed: () => lifecycle.stopped,
     registry,
@@ -456,14 +524,24 @@ async function assemble(
     }),
     'uninstall-windows': createUninstallWindowsHandler({
       unregister: async () => {
-        if (!(await backend?.unregister?.())) return false
+        desktopEnabled = false
         actions.clear()
-        return true
+        const legacy = await backend?.unregister?.()
+        if (!inbox) return legacy === true
+        const desktop = await backend?.unregisterDesktop?.()
+        try {
+          await inbox.clear()
+          return legacy === true && desktop === true
+        } catch {
+          logger.warn({ reason: 'cleanup-failed' }, 'desktop.click-unavailable')
+          return false
+        }
       },
     }),
     sw: createSwHandler(swLoader, logger),
     events: createEventsHandler(registry, hub, {
       onAttached: () => {
+        desktopPageReady()
         wake.changed()
         startupReporter.pageAttached()
         mcpPageReported()
@@ -480,6 +558,7 @@ async function assemble(
       desktopClick: () =>
         runtime() === 'desktop' && config.native ? desktopClick(backend) : undefined,
       onAttachedReport: () => {
+        desktopPageReady()
         wake.changed()
         startupReporter.pageReported()
         mcpPageReported()
@@ -510,6 +589,7 @@ async function assemble(
       logger,
       issued: issuedDeliveries,
       onAck: recordClick,
+      ...(inbox ? { onDesktopAck: (ack) => inbox.ack(ack) } : {}),
     }),
   }
 

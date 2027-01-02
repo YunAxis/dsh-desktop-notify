@@ -352,6 +352,20 @@ export class PageRegistry {
     return page === undefined ? undefined : pageState(page, this.defaultFocusGateEnabled)
   }
 
+  /** Only a local, reported renderer may receive or acknowledge a durable click. */
+  desktopStream(pageId: string): number | undefined {
+    if (!isPageId(pageId)) return undefined
+    const page = this.pages.get(pageId)
+    if (
+      !page?.hostDesktop ||
+      page.awaitingReport ||
+      page.streams !== 1 ||
+      !page.stream?.bindReports
+    )
+      return undefined
+    return page.stream.seq
+  }
+
   /** A stream replacement must report its own receiver before it can accept a native click. */
   jumpReceiver(pageId: PageId): string | undefined {
     const page = this.pages.get(pageId)

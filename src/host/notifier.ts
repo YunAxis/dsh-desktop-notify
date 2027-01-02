@@ -63,6 +63,12 @@ export interface NativePort {
 /** Dependencies of the notifier. */
 export interface NotifierDeps {
   readonly isDisposed?: () => boolean
+  readonly desktop?: {
+    issue(
+      target: Extract<NotificationIntent['target'], { kind: 'session' }>,
+    ): Promise<string | null>
+    discard(ticket: string): Promise<void>
+  }
   readonly desktopActions?: Pick<ReturnType<typeof createDesktopActions>, 'issue' | 'forget'>
   readonly registry: PageRegistry
   readonly hub: SseHub
@@ -108,12 +114,13 @@ interface NativeCandidate {
   readonly kind: 'native'
   readonly intent: NotificationIntent
   readonly backend: NotificationBackend
-  readonly laneReason: NativeReason
+  readonly laneReason: NativeReason | 'desktop-session'
 }
 
 type Resolution = { readonly kind: 'done'; readonly outcome: NotifyOutcome } | NativeCandidate
 
 interface ProbedDelivery {
+  readonly desktopTicket?: string
   readonly prepared: PreparedDelivery
   readonly probe: BackendResult
 }
@@ -197,7 +204,7 @@ function refused(
 async function showNative(
   deps: NotifierDeps,
   delivery: NativeCandidate,
-  { prepared, probe }: ProbedDelivery,
+  { prepared, probe, desktopTicket }: ProbedDelivery,
   options: NotifyOptions | undefined,
 ): Promise<NotifyOutcome> {
   const { intent, backend, laneReason } = delivery
@@ -214,7 +221,7 @@ async function showNative(
   let activationUrl: string | null
   const runtime = deps.runtime()
   try {
-    activationUrl = activationUrlFor(deps, intent, backend, runtime)
+    activationUrl = desktopTicket ? null : activationUrlFor(deps, intent, backend, runtime)
   } catch {
     deps.metrics.increment('dropped')
     deps.log.warn({ reason: 'origin-unavailable' }, 'delivery.native-failed')
@@ -241,6 +248,7 @@ async function showNative(
   const item = {
     ...nativeItem(deps, intent, prepared, activationUrl),
     ...(jump ? { nativeJump: jump } : {}),
+    ...(desktopTicket ? { desktopTicket } : {}),
   }
   // Platform setup and process admission can both outlive the eligibility
   // check performed after probing. Only the backend knows the last safe instant.
@@ -249,9 +257,10 @@ async function showNative(
     withdrawal = recheckNative(deps, intent, options)
     if (
       withdrawal === null &&
-      activationUrl !== null &&
-      (deps.runtime() !== runtime ||
-        (activationUrl !== DESKTOP_OPEN_URL && deps.origin() !== deps.token.audience))
+      ((desktopTicket && deps.runtime() !== 'desktop') ||
+        (activationUrl !== null &&
+          (deps.runtime() !== runtime ||
+            (activationUrl !== DESKTOP_OPEN_URL && deps.origin() !== deps.token.audience))))
     ) {
       withdrawal = { lane: 'native', delivered: false, reason: 'activation-changed' }
     }
@@ -366,6 +375,7 @@ function resolve(
   intent: NotificationIntent,
   options: NotifyOptions | undefined,
   afterProbe?: ProbedDelivery,
+  skipDesktop = false,
 ): Resolution {
   if (deps.isDisposed?.()) {
     return { kind: 'done', outcome: { lane: 'silent', delivered: false, reason: 'unloaded' } }
@@ -406,6 +416,20 @@ function resolve(
     return { kind: 'done', outcome: { lane: 'browser', delivered: false, reason: lane.reason } }
   }
 
+  // Only a verified Desktop host can replace its own page notification.
+  if (
+    !skipDesktop &&
+    !afterProbe &&
+    deps.desktop &&
+    runtime === 'desktop' &&
+    deps.config.native &&
+    intent.target.kind === 'session' &&
+    deps.native.backend?.kind === 'win32-toast' &&
+    (lane.kind === 'native' || lane.page.hostDesktop) &&
+    !deps.native.fallbackBlocked()
+  ) {
+    return { kind: 'native', intent, backend: deps.native.backend, laneReason: 'desktop-session' }
+  }
   if (lane.kind === 'browser') {
     return {
       kind: 'done',
@@ -449,6 +473,46 @@ async function deliverNative(
   prepared: PreparedDelivery,
   options: NotifyOptions | undefined,
 ): Promise<NotifyOutcome> {
+  if (
+    candidate.laneReason === 'desktop-session' &&
+    candidate.intent.target.kind === 'session' &&
+    deps.desktop
+  ) {
+    let ticket: string | null = null
+    try {
+      ticket = await deps.desktop.issue(candidate.intent.target)
+    } catch {
+      deps.log.warn({ reason: 'ticket-unavailable' }, 'delivery.desktop-unavailable')
+    }
+    // Setup may race with a new frontmost session, a remote report or an opt-out.
+    // Only a pre-show failure can fall back to another notification lane.
+    const selected = resolve(deps, candidate.intent, options, undefined, !ticket)
+    if (ticket) {
+      let keep = false
+      try {
+        if (selected.kind === 'native' && selected.laneReason === 'desktop-session') {
+          const result = await showNative(
+            deps,
+            selected,
+            { prepared, probe: { ok: true }, desktopTicket: ticket },
+            options,
+          )
+          keep =
+            result.delivered || result.reason === 'toast-timeout' || result.reason === 'show-failed'
+          return result
+        }
+      } finally {
+        if (!keep)
+          await deps.desktop
+            .discard(ticket)
+            .catch(() =>
+              deps.log.warn({ reason: 'discard-failed' }, 'delivery.desktop-unavailable'),
+            )
+      }
+    }
+    if (selected.kind === 'done') return selected.outcome
+    candidate = selected
+  }
   const afterProbe = { prepared, probe: await deps.native.ensureAvailable() }
   let delivery = candidate
   if (candidate.laneReason === 'desktop-actions') {

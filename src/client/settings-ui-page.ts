@@ -12,13 +12,14 @@
 import type { BrowserPreferencesStore, BrowserSound } from './browser-preferences.ts'
 import { importSound } from './custom-sound.ts'
 import { type ClientContext, type LocaleLike, serviceOf } from './dsh-ctx.ts'
-import { isFirefoxOnWindows } from './firefox-pref.ts'
+import { isFirefoxOnWindows, isWindows } from './firefox-pref.ts'
 import type { PagePipelineSource } from './page-pipeline.ts'
 import {
   readPermissionState,
   requestNotificationPermission,
   watchPermission,
 } from './permission-state.ts'
+import { detectRuntime } from './runtime.ts'
 import { firefoxStatus, useFirefoxPref } from './settings-ui-firefox.ts'
 import { useSettingsForm } from './settings-ui-form.ts'
 import { deriveFirefoxCompatibility, deriveSettingsView, hostValueOf } from './settings-ui-model.ts'
@@ -198,6 +199,8 @@ export function createSettingsPage(
         ? (pipelineSnapshot.host?.defaultFocusGateEnabled ?? true)
         : hostValueOf('defaultFocusGateEnabled', committed) === true
     return renderSettingsView({
+      windowsDesktop:
+        typeof location !== 'undefined' && detectRuntime(location) === 'desktop' && isWindows(),
       react: React,
       permission: permission.state,
       permissionBusy: permission.busy,

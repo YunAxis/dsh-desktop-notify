@@ -19,6 +19,7 @@ import { createWin32ToastBackend, windowsActivationPortFile } from './win32-toas
 
 /** Inputs the selection needs from the composition root. */
 export interface SelectBackendOptions {
+  readonly desktop?: import('./win32-toast-types.ts').Win32ToastOptions['desktop']
   readonly platform?: NodeJS.Platform
   /** Only host profile metadata can enable the macOS Desktop helper. */
   readonly profile?: Runtime | null
@@ -46,6 +47,7 @@ export function selectBackend(options: SelectBackendOptions = {}): NotificationB
     const portFile = windowsActivationPortFile()
     return createWin32ToastBackend({
       platform,
+      ...(options.profile === 'desktop' && options.desktop ? { desktop: options.desktop } : {}),
       ...(portFile === null ? {} : { portFile }),
       ...(options.activationOrigin === undefined
         ? {}

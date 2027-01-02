@@ -13,6 +13,8 @@ import { makePageId } from '../shared/ids.ts'
 import { createBrowserPreferences } from './browser-preferences.ts'
 import { confirmChatGptRelogin } from './chatgpt-relogin.ts'
 import { readDeepLink, withoutDeepLink } from './deeplink.ts'
+import { registerDesktopFeedback } from './desktop-feedback.ts'
+import { createDesktopNavigation } from './desktop-navigation.ts'
 import { asClientContext, type SessionsLike, serviceOf } from './dsh-ctx.ts'
 import { createEventStream } from './event-stream.ts'
 import { isFirefoxOnWindows } from './firefox-pref.ts'
@@ -90,6 +92,7 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
     browserEnabled() &&
     (runtime === 'web' ? readPagePermission() : notificationPermission()) === 'granted'
   const dispatch: typeof navigation.dispatch = (target, onOutcome, allowed = pageActive) => {
+    desktop?.cancel()
     const finish = pipeline.beginNavigation()
     navigation.dispatch(
       target,
@@ -211,6 +214,24 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
   }
 
   const clickFocus = createClickFocus(runtime)
+  const feedback =
+    runtime === 'desktop' && ui ? registerDesktopFeedback(ctx, ui.react as ReactLike) : undefined
+  const desktop =
+    runtime === 'desktop'
+      ? createDesktopNavigation(
+          ctx,
+          (sessionId) => {
+            navigation.cancelPending()
+            feedback?.(null)
+            clickFocus.handoff({ kind: 'session', sessionId })
+          },
+          (ack) => {
+            if (activeStreamSeq !== undefined && pageActive())
+              void postAck({ ...ack, pageId, streamSeq: activeStreamSeq })
+          },
+          feedback,
+        )
+      : undefined
   const dispatchBrowser = (
     entry: 'browser-page' | 'browser-sw',
     target: Delivery['target'],
@@ -269,6 +290,7 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
     pageNotifier.closeAll()
   }
   const pageHide = (): void => {
+    desktop?.cancel()
     away = true
     nativeJump?.clear()
     worker?.cancelHandoff()
@@ -352,6 +374,7 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
 
   const startup = createStartupReporter()
   const stopReporting = (): void => {
+    desktop?.dispose()
     nativeJump?.clear()
     startup.cancel()
     stream.dispose()
@@ -411,6 +434,7 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
       startup.cancel()
       browserWithdrawn = true
       pipeline.close(presence.seq)
+      desktop?.cancel()
       navigation.cancelPending()
       withdrawBrowser()
     },
@@ -419,6 +443,16 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
     },
     onNavigate: (command) => {
       if (runtime !== 'desktop' || !pageActive()) return
+      if (command.deliveryId) {
+        if (command.target.kind === 'session' && activeStreamSeq !== undefined)
+          desktop?.dispatch(
+            command.clickId,
+            command.deliveryId,
+            command.target.sessionId,
+            command.atMs,
+          )
+        return
+      }
       clickFocus.handoff(command.target)
       dispatch(command.target)
     },

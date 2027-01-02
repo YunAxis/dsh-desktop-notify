@@ -8,7 +8,7 @@ import type { LoggerLike } from '../../src/host/dsh.ts'
 import { buildDeepLink, type DeepLink } from '../../src/host/entry-url.ts'
 import { Metrics } from '../../src/host/metrics.ts'
 import type { NotificationBackend } from '../../src/host/native/backend.ts'
-import { createNotifier, type NativePort } from '../../src/host/notifier.ts'
+import { createNotifier, type NativePort, type NotifierDeps } from '../../src/host/notifier.ts'
 import { PageRegistry } from '../../src/host/page-registry.ts'
 import type { DeliveryHooks, SseHub } from '../../src/host/sse-channel.ts'
 import { createTokenService } from '../../src/host/token.ts'
@@ -58,6 +58,7 @@ export function setup(
   overrides: Partial<PluginConfig> = {},
   iconPath: string | null = null,
   log: LoggerLike = logger,
+  desktop?: NotifierDeps['desktop'],
 ) {
   let current = runtime
   let nowMs = NOW
@@ -98,6 +99,7 @@ export function setup(
   const allocate = vi.fn(() => makeDeliveryId())
   const delivered = vi.fn()
   const notifier = createNotifier({
+    ...(desktop ? { desktop } : {}),
     onBrowserDelivered: delivered,
     makeDeliveryId: allocate,
     isDisposed: () => disposed,

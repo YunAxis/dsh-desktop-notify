@@ -13,6 +13,7 @@ import {
   type AckReport,
   CLIENT_HEADER,
   CLIENT_HEADER_VALUE,
+  type DesktopAck,
   type PagePipelineDiagnostics,
   type PageReport,
 } from '../shared/contract.ts'
@@ -22,7 +23,7 @@ import { SAME_ORIGIN } from './request-policy.ts'
 const ACK_TIMEOUT_MS = 1_500
 
 /** Both the page and the worker report the click without risking a second action on failure. */
-export async function postAck(report: AckReport): Promise<void> {
+export async function postAck(report: AckReport | DesktopAck): Promise<void> {
   try {
     await fetch('/dnotify/ack', {
       ...SAME_ORIGIN,

@@ -35,6 +35,7 @@ const BACKEND_FAILURES = new Set([
   'helper-timeout',
   'no-address',
   'registration-failed',
+  'toast-disabled',
   'toast-error',
   'unsupported-platform',
 ])
@@ -75,6 +76,7 @@ export function desktopClick(
     if (click === 'ready') return 'action'
     if (click === 'unsupported') return 'display'
   } else if (backend?.kind === 'win32-toast') {
+    if (backend.desktopActionReady?.()) return 'action'
     // The first eligible action registers on demand. Describe the gesture
     // conditionally without treating pending registration as a successful probe.
     if (click === 'ready' || click === 'pending') return 'button'
@@ -107,7 +109,12 @@ export function createNativeReadiness(
   }
 
   return {
-    snapshot: () => (observation.state === 'ready' && lostService() ? UNCHECKED : observation),
+    snapshot: (): NativeObservation =>
+      backend?.desktopAlertsDisabled?.()
+        ? { state: 'unavailable', reason: 'toast-disabled' }
+        : observation.state === 'ready' && lostService()
+          ? UNCHECKED
+          : observation,
     preferDesktop: () => now() >= preferAfter,
     ensureAvailable(): Promise<BackendResult> {
       if (backend === null) return Promise.resolve(MISSING)

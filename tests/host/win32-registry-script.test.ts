@@ -112,7 +112,7 @@ switch ($env:DDN_TEST_REGISTRY_MODE) {
 `
 
 function runRegistryScript(
-  operation: 'register' | 'unregister',
+  operation: 'register' | 'unregister' | 'unregister-if-present',
   mode: string,
   command: string,
 ): Promise<{ code: number | null; stdout: string; stderr: string }> {
@@ -154,6 +154,19 @@ describe.skipIf(process.platform !== 'win32')(
       ['rejects a missing empty marker', 'register', 'marker-missing', 1],
       ['rejects a changed command', 'register', 'command-case', 1],
       ['removes only after the exact checks', 'unregister', 'exact', 0],
+      ['accepts a missing legacy button during COM cleanup', 'unregister-if-present', 'absent', 0],
+      [
+        'still refuses unreadable keys during COM cleanup',
+        'unregister-if-present',
+        'unreadable',
+        1,
+      ],
+      [
+        'still refuses unowned subtrees during COM cleanup',
+        'unregister-if-present',
+        'extra-subkey',
+        1,
+      ],
       ['refuses to remove an absent key', 'unregister', 'absent', 1],
       ['leaves a changed command alone', 'unregister', 'command-case', 1],
       ['leaves differently normalized text alone', 'unregister', 'command-normalization', 1],

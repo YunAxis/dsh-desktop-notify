@@ -156,6 +156,30 @@ body[data-ds-dark-theme] [data-ddn-ui] {
   line-height: 1.5;
 }
 
+[data-ddn-ui] .ddn-row__hint {
+  display: block;
+  margin-block-start: 0.25rem;
+  color: var(--ddn-text-2);
+  font-size: 0.75rem;
+  font-weight: 400;
+}
+
+[data-ddn-ui].ddn-navigation-status {
+  position: fixed;
+  inset-block-start: 3.5rem;
+  inset-inline-start: 50%;
+  transform: translateX(-50%);
+  inline-size: max-content;
+  max-inline-size: min(30rem, 90vw);
+  padding: 0.625rem 1rem;
+  border: 1px solid var(--ddn-border);
+  border-radius: var(--ddn-radius);
+  color: var(--ddn-text);
+  background: var(--ddn-overlay);
+  box-shadow: var(--ddn-shadow);
+  pointer-events: none;
+}
+
 [data-ddn-ui] .ddn-row__control {
   display: flex;
   flex-wrap: wrap;

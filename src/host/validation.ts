@@ -19,6 +19,7 @@ import {
   type ChatGptReloginReport,
   CLICK_ID_PATTERN,
   DELIVERY_ID_PATTERN,
+  type DesktopAck,
   PAGE_ID_PATTERN,
   PAGE_PERMISSIONS,
   type PageReport,
@@ -57,6 +58,20 @@ const AckSchema = z
     targetKind: z.enum(TARGET_KINDS).optional(),
   })
   .strict()
+
+const DesktopAckSchema = AckSchema.extend({
+  entry: z.literal('desktop'),
+  targetKind: z.literal('session'),
+  pageId: z.string().regex(PAGE_ID_PATTERN),
+  streamSeq: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
+})
+
+export function parseDesktopAck(value: unknown): ParseResult<DesktopAck> {
+  const parsed = DesktopAckSchema.safeParse(value)
+  if (!parsed.success) return { ok: false, message: firstIssue(parsed.error) }
+  const { detail, ...rest } = parsed.data
+  return { ok: true, value: detail === undefined ? rest : { ...rest, detail } }
+}
 
 const ChatGptReloginSchema = z
   .object({

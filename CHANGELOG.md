@@ -8,6 +8,7 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 ### Added
 
+- Windows Desktop can reopen a session from a native notification after DSH exits. Eligible toasts use a separate COM activation handler and one-time tickets that expire after 72 hours. The experimental browser setting does not control this path.
 - Remote Android browsers and iOS/iPadOS 16.4+ Home Screen web apps can display notifications through the plugin's service worker while connected to DSH. Regular iOS tabs show setup instructions.
 - Local and remote macOS web pages support Safari's permission callback and can use the browser notification pipeline without a native backend.
 - macOS DSH Desktop supports clickable Electron notifications, targeted window activation and a local display-only fallback via the system notification service.

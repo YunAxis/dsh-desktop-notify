@@ -1,13 +1,14 @@
 {
   "name": "@yunaxis/dsh-desktop-notify",
   "version": "3.0.0-rc.10",
-  "description": "为DSH会话事件推送桌面通知",
+  "description": "接收 DSH 会话提醒，点击通知返回对应会话。",
   "type": "module",
   "main": "lib/index.js",
   "types": "lib/index.d.ts",
   "exports": {
     ".": "./lib/index.js",
     "./client": "./lib/client.js",
+    "./icon": "./assets/notification.svg",
     "./package.json": "./package.json",
     "./locale/*.json": "./locale/*.json"
   },
@@ -19,7 +20,7 @@
     "COPYRIGHT"
   ],
   "scripts": {
-    "build": "node scripts/clean.mjs && tsc -p tsconfig.host.json && node scripts/build-client.mjs",
+    "build": "node scripts/clean.mjs && tsc -p tsconfig.host.json && node scripts/build-client.mjs && node scripts/build-activator.mjs",
     "check": "biome check . && tsc -p tsconfig.host.json --noEmit && tsc -p tsconfig.client.json && tsc -p tsconfig.test.json",
     "check:arch": "node scripts/check-layers.mjs src",
     "check:bundles": "node scripts/check-bundles.mjs",

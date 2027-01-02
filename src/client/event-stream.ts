@@ -112,7 +112,10 @@ export function parseNavigate(
   }
   const target = parseTarget(value.target)
   if (target?.kind !== 'session' && target?.kind !== 'page') return null
-  return { clickId: value.clickId, target, deepLink: value.deepLink, atMs: value.atMs }
+  const command = { clickId: value.clickId, target, deepLink: value.deepLink, atMs: value.atMs }
+  if (value.deliveryId === undefined) return command
+  if (typeof value.deliveryId !== 'string' || !isDeliveryId(value.deliveryId)) return null
+  return { ...command, deliveryId: value.deliveryId }
 }
 
 function parseHello(value: unknown, expectedPageId: string, expectedSeq: number): HelloData | null {
@@ -283,7 +286,7 @@ function connectionParser(run: Connection, options: EventStreamOptions, onTraffi
         }
         case 'navigate': {
           const command = parseNavigate(eventPayload(message))
-          if (command === null || !run.claim(command.clickId)) return
+          if (command === null || (!command.deliveryId && !run.claim(command.clickId))) return
           onTraffic()
           options.onNavigate?.(command)
           return

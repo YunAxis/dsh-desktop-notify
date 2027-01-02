@@ -51,6 +51,9 @@ import { toastTag } from './win32-toast-command.ts'
 import {
   APP_ID,
   CLEAR_TIMEOUT_MS,
+  DESKTOP_APP_ID,
+  DESKTOP_GROUP,
+  DESKTOP_HISTORY_MS,
   HELPER_DIRECTORY_PREFIX,
   HELPER_FILE,
   POWERSHELL_FLAGS,
@@ -114,6 +117,12 @@ async function writePortFile(file: string, text: string): Promise<void> {
 class Win32ToastBackend implements NotificationBackend {
   readonly kind = 'win32-toast' as const
 
+  private readonly desktop: Win32ToastOptions['desktop']
+  private desktopReady = false
+  private desktopDisabled = false
+  private desktopRetryAt = 0
+  private desktopPreparing: Promise<boolean> | undefined
+  private desktopSetting: string | null = null
   private readonly platform: NodeJS.Platform
   private readonly runner: Win32ProcessRunner
   private readonly now: () => number
@@ -175,6 +184,7 @@ class Win32ToastBackend implements NotificationBackend {
   private clickDisabled = false
 
   constructor(options: Win32ToastOptions) {
+    this.desktop = options.desktop
     this.platform = options.platform ?? process.platform
     this.runner = options.processes ?? createSpawnRunner()
     this.now = options.now ?? (() => performance.now())
@@ -287,6 +297,7 @@ class Win32ToastBackend implements NotificationBackend {
 
   clickStatus(): ClickStatus {
     if (this.platform !== 'win32') return 'unsupported'
+    if (this.desktopActionReady()) return 'ready'
     if (this.clickDisabled || this.stopping || !this.portFile) return 'unsupported'
     if (this.clickOk) return this.portStatus
     if (Number.isFinite(this.clickFailedAt)) return 'failed'
@@ -299,8 +310,12 @@ class Win32ToastBackend implements NotificationBackend {
 
   describe(): NativeDiagnostics {
     return {
-      identity: this.identityOk ? { aumid: APP_ID, source: 'registry' } : null,
-      setting: this.setting,
+      identity: this.desktopReady
+        ? { aumid: DESKTOP_APP_ID, source: 'registry' }
+        : this.identityOk
+          ? { aumid: APP_ID, source: 'registry' }
+          : null,
+      setting: this.desktopReady ? this.desktopSetting : this.setting,
       launch: this.launchStatus(),
       lastError: this.lastError,
     }
@@ -318,6 +333,155 @@ class Win32ToastBackend implements NotificationBackend {
     return this.unavailableReason
   }
 
+  /** Do not register the legacy protocol or use its AUMID for durable clicks. */
+  async prepareDesktop(): Promise<boolean> {
+    if (!this.desktop || this.platform !== 'win32' || this.stopping || this.desktopDisabled)
+      return false
+    if (this.desktopReady) return true
+    if (this.now() < this.desktopRetryAt) return false
+    this.desktopPreparing ??= this.registerDesktop(this.desktop)
+      .catch(() => false)
+      .then((ok) => {
+        this.desktopReady = ok && !this.stopping && !this.desktopDisabled
+        if (!ok) {
+          this.desktopRetryAt = this.now() + REGISTRATION_RETRY_MS
+          this.recordError('registration', 'desktop-registration-failed')
+        }
+        return this.desktopReady
+      })
+      .finally(() => {
+        this.desktopPreparing = undefined
+      })
+    return this.desktopPreparing
+  }
+
+  private async registerDesktop(
+    config: NonNullable<Win32ToastOptions['desktop']>,
+  ): Promise<boolean> {
+    this.launch = await this.probeLaunch()
+    if (this.launch !== 'available' || this.desktopDisabled || this.stopping) return false
+    const registration = await this.runProcess({
+      file: config.executable,
+      args: ['--register', config.directory, config.icon],
+      timeoutMs: REGISTRY_TIMEOUT_MS,
+    })
+    if (registration.kind !== 'ok' || this.desktopDisabled || this.stopping) return false
+    const helper = await this.prepareHelper()
+    if (!helper || this.stopping || this.desktopDisabled) return false
+    const probe = await this.runProcess({
+      file: this.powershellPath,
+      args: [...POWERSHELL_FLAGS, '-File', helper, '-Probe', '-Aumid', DESKTOP_APP_ID],
+      timeoutMs: PROCESS_TIMEOUT_MS,
+    })
+    if (probe.kind !== 'ok') return false
+    // Newly registered unpackaged identities may have no Setting until the first Show.
+    this.desktopSetting = probe.stdout.trim() || null
+    return true
+  }
+
+  desktopActionReady(): boolean {
+    return this.desktopReady && !this.desktopDisabled && !this.stopping
+  }
+
+  desktopAlertsDisabled(): boolean {
+    return this.desktopReady && this.desktopSetting !== null && this.desktopSetting !== 'Enabled'
+  }
+
+  async unregisterDesktop(): Promise<boolean> {
+    if (this.platform !== 'win32' || !this.desktop || this.stopping) return false
+    this.desktopDisabled = true
+    this.desktopReady = false
+    await this.desktopPreparing
+    // The pool rejects later desktop shows. Drain any process already in Show
+    // before clearing history so a late toast cannot survive unregistration.
+    await Promise.all([...this.pending])
+    const removed = await this.runProcess({
+      file: this.desktop.executable,
+      args: ['--unregister', this.desktop.directory],
+      timeoutMs: REGISTRY_TIMEOUT_MS,
+    })
+    if (removed.kind !== 'ok') return false
+    const helper = await this.prepareHelper()
+    if (!helper) return false
+    const cleared = await this.runProcess({
+      file: this.powershellPath,
+      args: [
+        ...POWERSHELL_FLAGS,
+        '-File',
+        helper,
+        '-Clear',
+        '-Aumid',
+        DESKTOP_APP_ID,
+        '-Group',
+        DESKTOP_GROUP,
+      ],
+      timeoutMs: CLEAR_TIMEOUT_MS,
+    })
+    return cleared.kind === 'ok'
+  }
+
+  private async showDesktop(
+    item: NotificationItem,
+    ticket: string,
+    refresh?: RefreshBody,
+  ): Promise<BackendResult> {
+    if (
+      item.targetKind !== 'session' ||
+      item.activationUrl !== null ||
+      item.nativeJump !== undefined ||
+      !/^[0-9a-f]{64}$/.test(ticket)
+    ) {
+      return { ok: false, reason: 'desktop-ticket-invalid' }
+    }
+    if (!this.desktopReady || this.desktopDisabled) return FAILURE_REGISTRATION
+    const helper = await this.prepareHelper()
+    if (!helper) return FAILURE_HELPER
+    const result = await this.pool.run<BackendResult>(async () => {
+      if (this.stopping || this.disposed || this.desktopDisabled) return FAILURE_DISPOSED
+      const body = currentBody(item, refresh)
+      if (body === null) return WITHDRAWN
+      if (hasInvalidXmlCharacter(body)) return FAILURE_TEXT_INVALID
+      if (item.title.trim() === '' && body.trim() === '') return FAILURE_TEXT_EMPTY
+      const xml = buildToastXml({
+        title: item.title,
+        body,
+        launch: null,
+        desktopTicket: ticket,
+        iconSrc: this.iconUriFor(item.iconPath),
+      })
+      const outcome = await this.runProcess({
+        file: this.powershellPath,
+        args: [
+          ...POWERSHELL_FLAGS,
+          '-File',
+          helper,
+          '-Aumid',
+          DESKTOP_APP_ID,
+          '-Tag',
+          toastTag(item.tag, item.deliveryId),
+          '-Group',
+          DESKTOP_GROUP,
+          '-ExpiresAt',
+          String(item.createdAtMs + DESKTOP_HISTORY_MS),
+        ],
+        stdin: xml,
+        timeoutMs: PROCESS_TIMEOUT_MS,
+      })
+      if (outcome.kind === 'ok') {
+        this.lastError = null
+        this.desktopSetting = 'Enabled'
+        return { ok: true }
+      }
+      const disabled = outcome.kind === 'exit' && outcome.code === 4
+      if (disabled) this.desktopSetting = outcome.stdout.trim() || null
+      const reason = disabled ? 'toast-disabled' : `toast-${outcome.kind}`
+      this.recordError('show', reason)
+      return { ok: false, reason }
+    })
+    if (result.kind === 'ran') return result.value
+    return result.reason === 'closed' ? FAILURE_DISPOSED : { ok: false, reason: 'toast-overloaded' }
+  }
+
   async show(item: NotificationItem, refresh?: RefreshBody): Promise<BackendResult> {
     if (this.disposed || this.stopping) return FAILURE_DISPOSED
     if (this.platform !== 'win32') return FAILURE_PLATFORM
@@ -326,6 +490,7 @@ class Win32ToastBackend implements NotificationBackend {
     }
     if (item.title.trim() === '' && item.body.trim() === '') return FAILURE_TEXT_EMPTY
 
+    if (item.desktopTicket !== undefined) return this.showDesktop(item, item.desktopTicket, refresh)
     if (!(await this.ensureIdentity())) {
       this.recordError('registration', 'registration-failed')
       return FAILURE_REGISTRATION
@@ -559,7 +724,9 @@ class Win32ToastBackend implements NotificationBackend {
   private async removeRegistration(): Promise<boolean> {
     await Promise.all([this.click, this.portWrite])
     this.clickOk = false
-    this.unregistered = await this.registration('unregister')
+    this.unregistered = await this.registration(
+      this.desktop ? 'unregister-if-present' : 'unregister',
+    )
     if (!this.unregistered) this.clickFailedAt = this.now()
     return this.unregistered
   }
