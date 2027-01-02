@@ -31,6 +31,7 @@ import {
   type PageVisibility,
   type Runtime,
 } from '../shared/contract.ts'
+import { notificationPermission } from './notify.ts'
 
 /** DOM surface used by presence; `Document` and `Window` satisfy it. */
 export interface PresenceDocument {
@@ -88,6 +89,8 @@ export interface PresenceOptions {
   readonly getClickReady?: () => boolean
   /** True once this page has held a stream; lets a restarted host ask for one. */
   readonly getResume?: () => boolean
+  /** Omit the extra field before hello and for older strict report schemas. */
+  readonly getStreamSeq?: () => number | undefined
   /** Minimum gap between transport-driven beats; `0` disables them. */
   readonly beatAfterMs?: number
   /** Clock seam for tests; the page uses the real one. */
@@ -107,19 +110,6 @@ export interface Presence {
 }
 
 const PATH_MAX = 2048
-
-/** Read the Electron permission when no secure-context reader is supplied. */
-function readNotificationPermission(): PagePermission {
-  if (typeof Notification === 'undefined') return 'unsupported'
-  switch (Notification.permission) {
-    case 'granted':
-      return 'granted'
-    case 'denied':
-      return 'denied'
-    default:
-      return 'default'
-  }
-}
 
 /**
  * Wire the DOM events presence cares about; returns the remover.
@@ -173,7 +163,7 @@ export function createPresence(options: PresenceOptions): Presence {
   const now = options.now ?? Date.now
   let seq = 0
   let disposed = false
-  let lastReportMs = 0
+  let lastReportMs: number | undefined
   /** Input arrived since the last report; cleared when one is sent. */
   let activityPending = false
 
@@ -187,6 +177,7 @@ export function createPresence(options: PresenceOptions): Presence {
     seq += 1
     lastReportMs = now()
     const receiverId = options.getReceiverId?.()
+    const streamSeq = options.getStreamSeq?.()
     const focusGateEnabled = options.getFocusGateEnabled?.()
     // Query parameters and fragments may carry credentials or private routing state.
     const path = location.pathname.slice(0, PATH_MAX)
@@ -194,12 +185,13 @@ export function createPresence(options: PresenceOptions): Presence {
       {
         pageId: options.pageId,
         seq,
+        ...(streamSeq === undefined ? {} : { streamSeq }),
         focused,
         visibility,
         sessionId: options.getSessionId(),
         path,
         runtime: options.runtime,
-        permission: options.getPermission?.() ?? readNotificationPermission(),
+        permission: options.getPermission?.() ?? notificationPermission(),
         browserReady: options.getBrowserReady?.() ?? true,
         ...(options.getBrowserEnabled?.() === false ? { browserEnabled: false } : {}),
         ...(focusGateEnabled === undefined ? {} : { focusGateEnabled }),
@@ -242,7 +234,9 @@ export function createPresence(options: PresenceOptions): Presence {
     },
     pulse() {
       if (disposed || !Number.isFinite(beatAfterMs) || beatAfterMs <= 0) return
-      if (lastReportMs === 0 || now() - lastReportMs < beatAfterMs) return
+      if (lastReportMs === undefined) return
+      const elapsed = now() - lastReportMs
+      if (elapsed >= 0 && elapsed < beatAfterMs) return
       report(false, false, false)
     },
     get seq() {

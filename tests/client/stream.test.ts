@@ -204,6 +204,80 @@ describe('wire navigation', () => {
 })
 
 describe('createEventStream', () => {
+  it('retires the old page on a replacement conflict before hello', async () => {
+    vi.useFakeTimers()
+    const window = new FakeWindow()
+    const onBye = vi.fn()
+    const onDenied = vi.fn()
+    const fetchImpl = vi.fn(async () =>
+      Response.json(
+        { type: 'https://github.com/YunAxis/dsh-desktop-notify/problems/stream-replaced' },
+        { status: 409, headers: { 'content-type': 'application/problem+json; charset=utf-8' } },
+      ),
+    )
+    const stream = createEventStream({
+      pageId: 'p_0123456789abcdef',
+      document: new FakeDocument() as unknown as Document,
+      window: window as unknown as Window,
+      fetchImpl,
+      onBye,
+      onDenied,
+      onDelivery: vi.fn(),
+    })
+    try {
+      stream.start()
+      await vi.advanceTimersByTimeAsync(10_000)
+      window.emit('online')
+      stream.reconnect()
+      expect(fetchImpl).toHaveBeenCalledOnce()
+      expect(onBye).toHaveBeenCalledExactlyOnceWith('replaced')
+      expect(onDenied).not.toHaveBeenCalled()
+    } finally {
+      stream.dispose()
+      vi.useRealTimers()
+    }
+  })
+
+  it('claims valid deliveries and native commands only once across batches and reconnects', async () => {
+    vi.useFakeTimers()
+    const onDelivery = vi.fn()
+    const onNavigate = vi.fn()
+    const delivery = validDelivery()
+    const command = {
+      clickId: 'c_0123456789abcdef',
+      target: delivery.target,
+      deepLink: '',
+      atMs: 1,
+    }
+    const frames = (target: unknown) =>
+      `event: deliver\ndata: ${JSON.stringify({ ...delivery, target })}\n\nevent: navigate\ndata: ${JSON.stringify({ ...command, target })}\n\n`
+    const batch = frames(delivery.target)
+    const fetchImpl = vi.fn(
+      async () =>
+        new Response(streamOf(GREETING, frames({ kind: 'bad' }), batch, batch), {
+          headers: SSE_HEADERS,
+        }),
+    )
+    const stream = createEventStream({
+      pageId: 'p_0123456789abcdef',
+      document: new FakeDocument() as unknown as Document,
+      window: new FakeWindow() as unknown as Window,
+      fetchImpl,
+      onDelivery,
+      onNavigate,
+    })
+    try {
+      stream.start()
+      await vi.advanceTimersByTimeAsync(1100)
+      expect(fetchImpl).toHaveBeenCalledTimes(2)
+      expect(onDelivery).toHaveBeenCalledExactlyOnceWith(delivery)
+      expect(onNavigate).toHaveBeenCalledExactlyOnceWith(command)
+    } finally {
+      stream.dispose()
+      vi.useRealTimers()
+    }
+  })
+
   it.each(['replaced', 'shutdown'])(
     'ignores keepalives and %s before a matching hello',
     async (reason) => {
@@ -270,6 +344,43 @@ describe('createEventStream', () => {
       await new Promise<void>((resolve) => setImmediate(resolve))
       expect(onDelivery).toHaveBeenCalledExactlyOnceWith(delivery)
       expect(onNavigate).toHaveBeenCalledExactlyOnceWith(command)
+    } finally {
+      stream.dispose()
+    }
+  })
+
+  it('limits experimental clicks to greeted streams with one valid marker and an internal target', async () => {
+    const receive = vi.fn()
+    const mark = { marker: 'a'.repeat(32), step: 'mark', atMs: 100 }
+    const open = { ...mark, step: 'open', target: { kind: 'session', sessionId: 'test' } }
+    const frame = (value: unknown) => `event: native-jump\ndata: ${JSON.stringify(value)}\n\n`
+    const frames =
+      frame(mark) +
+      GREETING +
+      frame({ ...mark, marker: 'bad' }) +
+      frame(mark) +
+      frame(mark) +
+      frame({ ...open, target: { kind: 'url', url: 'https://example.org/' } }) +
+      frame({ ...open, target: { kind: 'page', page: 'settings-plugins' } }) +
+      frame(open)
+    const fetchImpl = vi.fn<typeof fetch>(
+      async () => new Response(streamOf(frames), { headers: SSE_HEADERS }),
+    )
+    const stream = createEventStream({
+      pageId: 'p_0123456789abcdef',
+      getReportSeq: () => 1,
+      fetchImpl,
+      document: new FakeDocument() as unknown as Document,
+      window: new FakeWindow() as unknown as Window,
+      nativeJump: { browser: 'firefox', receive },
+      onDelivery: vi.fn(),
+    })
+    stream.start()
+    try {
+      await vi.waitFor(() => expect(receive).toHaveBeenCalledTimes(2))
+      expect(String(fetchImpl.mock.calls[0]?.[0])).toContain('nativeJump=firefox')
+      expect(receive.mock.calls.map((c) => c[0])).toEqual([mark, open])
+      expect(receive.mock.calls[0]?.[1]).toBe(receive.mock.calls[1]?.[1])
     } finally {
       stream.dispose()
     }
@@ -342,6 +453,32 @@ describe('createEventStream', () => {
         expect(states).toHaveBeenCalledExactlyOnceWith('closed')
       } finally {
         stream.dispose()
+      }
+    },
+  )
+
+  it.each([401, 403])(
+    'retires local notifications once on authorization loss (%i)',
+    async (status) => {
+      vi.useFakeTimers()
+      const onDenied = vi.fn()
+      const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(new Response(null, { status }))
+      const stream = createEventStream({
+        pageId: 'p_0123456789abcdef',
+        fetchImpl,
+        onDenied,
+        document: new FakeDocument() as unknown as Document,
+        window: new FakeWindow() as unknown as Window,
+        onDelivery: vi.fn(),
+      })
+      try {
+        stream.start()
+        await vi.advanceTimersByTimeAsync(65000)
+        expect(onDenied).toHaveBeenCalledOnce()
+        expect(fetchImpl).toHaveBeenCalledOnce()
+      } finally {
+        stream.dispose()
+        vi.useRealTimers()
       }
     },
   )
@@ -730,7 +867,7 @@ describe('createEventStream', () => {
     }
   })
 
-  it('rebuilds a half-open greeted stream once on a host hint, not on browser events', async () => {
+  it('rebuilds a fresh connection once on a host hint, not on ordinary focus changes', async () => {
     vi.useFakeTimers()
     const window = new FakeWindow()
     const document = new FakeDocument()
@@ -847,11 +984,56 @@ describe('createEventStream', () => {
     stream.start()
     stream.start()
     expect(window.count('online')).toBe(1)
+    expect(window.count('pageshow')).toBe(1)
     expect(document.count('visibilitychange')).toBe(1)
     expect(fetchImpl).toHaveBeenCalledTimes(1)
     stream.dispose()
     expect(window.count('online')).toBe(0)
+    expect(window.count('pageshow')).toBe(0)
     expect(document.count('visibilitychange')).toBe(0)
+  })
+
+  it('rebuilds after a frozen page resumes or returns from the back-forward cache', async () => {
+    vi.useFakeTimers()
+    const window = new EventTarget()
+    const document = new FakeDocument()
+    const fetchImpl = vi.fn(async () => {
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(encoder.encode(GREETING))
+        },
+      })
+      return new Response(body, { headers: SSE_HEADERS })
+    })
+    const stream = createEventStream({
+      pageId: 'p_0123456789abcdef',
+      fetchImpl,
+      document: document as unknown as Document,
+      window: window as Window,
+      onDelivery: vi.fn(),
+    })
+    try {
+      stream.start()
+      await vi.advanceTimersByTimeAsync(0)
+      window.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: false }))
+      document.visibilityState = 'hidden'
+      vi.setSystemTime(Date.now() + STREAM_IDLE_TIMEOUT_MS + 1)
+      document.emit('visibilitychange')
+      await vi.advanceTimersByTimeAsync(0)
+      expect(fetchImpl).toHaveBeenCalledOnce()
+      document.visibilityState = 'visible'
+      document.emit('visibilitychange')
+      document.emit('visibilitychange')
+      await vi.advanceTimersByTimeAsync(0)
+      expect(fetchImpl).toHaveBeenCalledTimes(2)
+      window.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: true }))
+      await vi.advanceTimersByTimeAsync(0)
+      expect(fetchImpl).toHaveBeenCalledTimes(3)
+      expect(stream.connected).toBe(true)
+    } finally {
+      stream.dispose()
+      vi.useRealTimers()
+    }
   })
 
   it('treats a stream with no bytes for the idle window as half-open and reconnects', async () => {

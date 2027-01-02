@@ -106,7 +106,7 @@ describe('postPageReport', () => {
     })
   })
 
-  it('accepts only local desktop gestures and limits unchecked hosts to a conditional button hint', async () => {
+  it('allows only conditional button or display-only hints for unchecked local Desktop hosts', async () => {
     const read = async (desktopClick: string, access = 'local', native = 'ready') => {
       const result = await postPageReport(
         { ...report, runtime: 'desktop' },
@@ -119,6 +119,8 @@ describe('postPageReport', () => {
     }
     expect(await read('button')).toHaveProperty('desktopClick', 'button')
     expect(await read('button', 'local', 'unchecked')).toHaveProperty('desktopClick', 'button')
+    expect(await read('display', 'local', 'unchecked')).toHaveProperty('desktopClick', 'display')
+    expect(await read('display', 'remote', 'unchecked')).not.toHaveProperty('desktopClick')
     expect(await read('button', 'local', 'blocked')).not.toHaveProperty('desktopClick')
     expect(await read('action', 'local', 'unchecked')).not.toHaveProperty('desktopClick')
     expect(await read('other')).not.toHaveProperty('desktopClick')
@@ -182,6 +184,18 @@ describe('postPageReport', () => {
       diagnostics: { access: 'remote', native: 'blocked' },
     })
   })
+
+  it.each([401, 403])(
+    'separates explicit %i revocation from transient report failures',
+    async (status) => {
+      const fetchImpl = async () => response({ accepted: true }, status)
+      expect(await postPageReport(report, { fetchImpl })).toEqual({
+        status: 'denied',
+        reconnect: false,
+      })
+      expect(await postPageReport(report, { fetchImpl, keepalive: true })).toEqual(unconfirmed)
+    },
+  )
 
   it('does not reconnect on failed or unreadable answers or an unknown acknowledgement', async () => {
     const failed = async () => response({ stream: 'reconnect' }, 500)
