@@ -10,9 +10,10 @@ import { FakeResponse, fakeRequest } from './fake-http.ts'
 const NOW = 1_767_225_600_000
 const owner = { id: 'peer-1', principal: { kind: 'owner' } } as const
 
-function setup(runtime: Runtime = 'desktop', limit = 2) {
+function setup(runtime: Runtime = 'desktop', limit = 2, enabled = () => true) {
   const raiseWindow = vi.fn(async () => ({ ok: true }))
   const handler = createRaiseHandler({
+    enabled,
     raiseWindow,
     runtime: () => runtime,
     limiter: createRateLimiter({ windowMs: 60_000, limit }),
@@ -35,6 +36,22 @@ describe('createRaiseHandler', () => {
     expect(test.raiseWindow).toHaveBeenCalledTimes(1)
   })
 
+  it('distinguishes an unconfirmed foreground from a confirmed restore', async () => {
+    const test = setup()
+    test.raiseWindow.mockImplementation(async () => ({
+      ok: false,
+      reason: 'foreground-unconfirmed',
+    }))
+    const response = new FakeResponse()
+    await test.handler(
+      fakeRequest({ url: '/dnotify/raise', method: 'POST', headers: { host: 'localhost' } }),
+      response.asResponse(),
+      owner,
+    )
+    expect(response.statusCode).toBe(202)
+    expect(JSON.parse(response.body)).toEqual({ focused: false, reason: 'foreground-unconfirmed' })
+  })
+
   it('is a no-op on the web runtime', async () => {
     const test = setup('web')
     const response = new FakeResponse()
@@ -45,6 +62,42 @@ describe('createRaiseHandler', () => {
     )
     expect(response.statusCode).toBe(204)
     expect(test.raiseWindow).not.toHaveBeenCalled()
+  })
+
+  it('refuses stale requests after the owner or the browser channel is withdrawn', async () => {
+    for (const revoked of [true, false]) {
+      const test = setup('desktop', 2, () => revoked)
+      const response = new FakeResponse()
+      await test.handler(
+        fakeRequest({ url: '/dnotify/raise', method: 'POST', headers: { host: 'localhost' } }),
+        response.asResponse(),
+        { ...owner, ...(revoked ? { signal: AbortSignal.abort() } : {}) },
+      )
+      expect(response.statusCode).toBe(403)
+      expect(test.raiseWindow).not.toHaveBeenCalled()
+    }
+  })
+
+  it('withdraws permission for a late shell launch when its owner disconnects', async () => {
+    const lifetime = new AbortController()
+    let check: (() => boolean) | undefined
+    const handler = createRaiseHandler({
+      raiseWindow: async (eligible) => {
+        check = eligible
+        return { ok: true }
+      },
+      runtime: () => 'desktop',
+      now: () => NOW,
+      limiter: createRateLimiter({ windowMs: 60000, limit: 1 }),
+    })
+    await handler(
+      fakeRequest({ url: '/dnotify/raise', headers: { host: 'localhost' } }),
+      new FakeResponse().asResponse(),
+      { ...owner, signal: lifetime.signal },
+    )
+    expect(check?.()).toBe(true)
+    lifetime.abort()
+    expect(check?.()).toBe(false)
   })
 
   it('refuses a non-owner peer', async () => {

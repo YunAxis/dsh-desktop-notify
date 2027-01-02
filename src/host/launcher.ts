@@ -10,7 +10,10 @@
  * cannot pin the plugin.
  */
 
-import { type ChildProcess, spawn } from 'node:child_process'
+import { posix } from 'node:path'
+import { isValidUrl } from '../shared/target.ts'
+import { DESKTOP_OPEN_URL } from './desktop.ts'
+import { type LaunchProcessOptions, runLaunchProcess } from './native/launch-process.ts'
 import { windowsRundll32Path } from './native/system-paths.ts'
 
 /** Result of one launch attempt. */
@@ -45,18 +48,13 @@ export function launchMayHaveEffect(result: LaunchResult): boolean {
   return result.reason === 'launch-error' || result.reason === 'timeout' || result.reason === 'exit'
 }
 
-/** Spawn shape used by tests. */
-export type SpawnLike = (
-  command: string,
-  args: readonly string[],
-  options: { readonly stdio: 'ignore'; readonly windowsHide: boolean },
-) => ChildProcess
+export type { SpawnLike } from './native/launch-process.ts'
 
 /** Options for the platform launcher. */
-export interface LauncherOptions {
+export interface LauncherOptions extends LaunchProcessOptions {
   readonly platform?: NodeJS.Platform
-  readonly spawn?: SpawnLike
-  readonly timeoutMs?: number
+  /** DSH Desktop starts its Node Host with the app's own Electron executable. */
+  readonly execPath?: string
 }
 
 function commandFor(
@@ -70,84 +68,37 @@ function commandFor(
     case 'linux':
       return { command: 'xdg-open', args: [] }
     case 'darwin':
-      return { command: 'open', args: [] }
+      return { command: '/usr/bin/open', args: [] }
     default:
       return null
   }
 }
 
-/** Validate the schemes a click may open. */
-export function isLaunchableUrl(raw: string): boolean {
-  let url: URL
-  try {
-    url = new URL(raw)
-  } catch {
-    return false
-  }
-  if (url.protocol === 'dsh:') {
-    return (
-      url.hostname === 'open' &&
-      (url.pathname === '' || url.pathname === '/') &&
-      url.search === '' &&
-      url.hash === '' &&
-      url.username === '' &&
-      url.password === ''
-    )
-  }
-  if (url.protocol !== 'http:' && url.protocol !== 'https:') return false
-  return url.hostname.length > 0 && url.username === '' && url.password === ''
+/** A second DSH installation may own the system-wide protocol association. */
+function macBundle(execPath: string): string | null {
+  if (!posix.isAbsolute(execPath) || posix.normalize(execPath) !== execPath) return null
+  return /^(.+\.app)\/Contents\/MacOS\/[^/]+$/.exec(execPath)?.[1] ?? null
 }
 
-/** Create the launcher for one platform. */
+/** Validate the schemes a click may open. */
+export function isLaunchableUrl(raw: string): boolean {
+  // The shell compares the raw URL literally, before interpreting any path.
+  return raw === DESKTOP_OPEN_URL || raw === `${DESKTOP_OPEN_URL}/` || isValidUrl(raw)
+}
+
 export function createLauncher(options: LauncherOptions = {}): Launcher {
   const platform = options.platform ?? process.platform
-  const spawnImpl = options.spawn ?? spawn
-  const timeoutMs = options.timeoutMs ?? 5_000
   const target = commandFor(platform)
+  const bundle = platform === 'darwin' ? macBundle(options.execPath ?? process.execPath) : null
 
   return {
-    open(raw) {
-      if (!isLaunchableUrl(raw)) return Promise.resolve({ ok: false, reason: 'invalid-url' })
-      if (target === null) return Promise.resolve({ ok: false, reason: 'unsupported-platform' })
-      let child: ChildProcess
-      try {
-        child = spawnImpl(target.command, [...target.args, raw], {
-          stdio: 'ignore',
-          windowsHide: true,
-        })
-      } catch {
-        return Promise.resolve({ ok: false, reason: 'spawn-failed' })
-      }
-      return new Promise<LaunchResult>((resolve) => {
-        let settled = false
-        let spawned = false
-        const finish = (result: LaunchResult): void => {
-          if (settled) return
-          settled = true
-          clearTimeout(timer)
-          resolve(result)
-        }
-        child.once('spawn', () => {
-          spawned = true
-        })
-        const timer = setTimeout(() => {
-          // Settle the uncertain outcome before cleanup: a kill error or a
-          // late child error must not reclassify a started launcher as a
-          // pre-spawn failure that would let the same token run again.
-          finish({ ok: false, reason: 'timeout' })
-          try {
-            child.kill()
-          } catch {
-            // The outcome is already settled as uncertain.
-          }
-        }, timeoutMs)
-        child.once('error', () => {
-          finish({ ok: false, reason: spawned ? 'launch-error' : 'spawn-failed' })
-        })
-        child.once('exit', (code) => {
-          finish(code === 0 ? { ok: true } : { ok: false, reason: 'exit' })
-        })
-      })
+    async open(raw) {
+      if (!isLaunchableUrl(raw)) return { ok: false, reason: 'invalid-url' }
+      if (target === null) return { ok: false, reason: 'unsupported-platform' }
+      const args = bundle && raw.startsWith('dsh:') ? ['-a', bundle, raw] : [...target.args, raw]
+      const result = await runLaunchProcess(target.command, args, options)
+      if (!('code' in result)) return result
+      return result.code === 0 ? { ok: true } : { ok: false, reason: 'exit' }
     },
   }
 }
