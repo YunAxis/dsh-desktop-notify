@@ -38,7 +38,7 @@ import type {
 } from './backend.ts'
 import { ProcessPool } from './process-pool.ts'
 import { windowsPowerShellPath, windowsRegPath } from './system-paths.ts'
-import { createSpawnRunner } from './win32-process-runner.ts'
+import { createSpawnRunner } from './process-runner.ts'
 import { type RegistrationOperation, registrationRequest } from './win32-registration.ts'
 import { desktopActionPort, toastLaunch } from './win32-toast-activation.ts'
 import { toastTag } from './win32-toast-command.ts'

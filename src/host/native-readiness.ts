@@ -2,7 +2,13 @@
 // Copyright (C) 2026 苏拾柒 and 沐云Mvyvn
 
 import type { NativePipelineState, PagePipelineDiagnostics } from '../shared/contract.ts'
-import type { BackendResult, NotificationBackend, NotificationItem } from './native/backend.ts'
+import {
+  type BackendResult,
+  type NotificationBackend,
+  type NotificationItem,
+  type RefreshBody,
+  WITHDRAWN,
+} from './native/backend.ts'
 
 /** Failed probes retry on demand after cooldown; status never schedules a probe. */
 const PROBE_RETRY_MS = 60_000
@@ -11,13 +17,22 @@ const UNCHECKED = { state: 'unchecked', reason: null } as const
 const MISSING = { ok: false, reason: 'backend-missing' } as const
 
 // These failures say nothing about whether another notification could display.
-const ITEM_FAILURES = new Set(['text-empty', 'text-invalid', 'toast-overloaded', 'bus-busy'])
+const ITEM_FAILURES = new Set([
+  WITHDRAWN.reason,
+  'text-empty',
+  'text-invalid',
+  'toast-overloaded',
+  'helper-busy',
+  'bus-busy',
+])
 const BACKEND_FAILURES = new Set([
   'bus-closed',
   'bus-unavailable',
   'connect-failed',
   'disposed',
   'helper-unavailable',
+  'helper-failed',
+  'helper-timeout',
   'no-address',
   'registration-failed',
   'toast-error',
@@ -30,6 +45,7 @@ interface NativeObservation {
 }
 
 interface ProbeObservation {
+  readonly operation: number
   readonly result: BackendResult
   readonly atMs: number
 }
@@ -54,6 +70,7 @@ export function desktopClick(
   backend: NotificationBackend | null,
 ): PagePipelineDiagnostics['desktopClick'] {
   const click = backend?.clickStatus?.()
+  if (backend?.kind === 'macos-osascript') return 'display'
   if (backend?.kind === 'linux-dbus') {
     if (click === 'ready') return 'action'
     if (click === 'unsupported') return 'display'
@@ -69,7 +86,10 @@ export function desktopClick(
 }
 
 /** Share on-demand probes while tracking the backend's latest display evidence separately. */
-export function createNativeReadiness(backend: NotificationBackend | null, now: () => number) {
+export function createNativeReadiness(
+  backend: NotificationBackend | null,
+  now: () => number = () => performance.now(),
+) {
   let lastProbe: ProbeObservation | undefined
   let pendingProbe: Promise<BackendResult> | undefined
   let observation: NativeObservation =
@@ -101,7 +121,9 @@ export function createNativeReadiness(backend: NotificationBackend | null, now: 
       const operation = ++nextOperation
       pendingProbe = probeBackend(backend)
         .then((result) => {
-          lastProbe = { result, atMs: now() }
+          // The macOS helper can report newer evidence while a probe is in flight.
+          if (lastProbe && lastProbe.operation > operation) return lastProbe.result
+          lastProbe = { operation, result, atMs: now() }
           const next = result.ok
             ? READY
             : isInconclusiveProbe(backend, result.reason)
@@ -115,15 +137,23 @@ export function createNativeReadiness(backend: NotificationBackend | null, now: 
         })
       return pendingProbe
     },
-    async show(item: NotificationItem): Promise<BackendResult> {
+    async show(item: NotificationItem, refresh?: RefreshBody): Promise<BackendResult> {
       if (backend === null) return MISSING
       const operation = ++nextOperation
       try {
-        const result = await backend.show(item)
+        const result = await backend.show(item, refresh)
         if (operation >= observedOperation && backend.kind === 'linux-dbus') {
           if (result.ok) preferAfter = Number.NEGATIVE_INFINITY
           else if (!ITEM_FAILURES.has(result.reason)) preferAfter = now() + PROBE_RETRY_MS
         }
+        // macOS uses the same helper for every show. A newer successful show
+        // ends a concurrent failure's cooldown as well as restoring readiness.
+        if (
+          backend.kind === 'macos-osascript' &&
+          operation >= observedOperation &&
+          (result.ok || BACKEND_FAILURES.has(result.reason))
+        )
+          lastProbe = { operation, result, atMs: now() }
         if (result.ok) observe(operation, READY)
         else if (BACKEND_FAILURES.has(result.reason)) {
           observe(operation, { state: 'unavailable', reason: result.reason })

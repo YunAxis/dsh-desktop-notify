@@ -2,20 +2,41 @@
 // Copyright (C) 2026 苏拾柒 and 沐云Mvyvn
 
 import { type ChildProcess, spawn } from 'node:child_process'
-import { OUTPUT_CAP } from './win32-toast-config.ts'
-import type {
-  ProcessOutcome,
-  ProcessOutcomeKind,
-  ProcessRequest,
-  Win32ProcessRunner,
-} from './win32-toast-types.ts'
+
+/** Cap captured output from system utilities. */
+export const OUTPUT_CAP = 8 * 1024
+
+/** A process the backend may start, described as data rather than as a shell line. */
+export interface ProcessRequest {
+  readonly file: string
+  readonly args: readonly string[]
+  /** Written to stdin; `undefined` closes stdin immediately. */
+  readonly stdin?: string
+  readonly timeoutMs: number
+}
+
+/** Final state of one child process. */
+export type ProcessOutcomeKind = 'ok' | 'exit' | 'timeout' | 'cancelled' | 'error' | 'overloaded'
+
+/** Result of one child process, without stderr (it may quote user text). */
+export interface ProcessOutcome {
+  readonly kind: ProcessOutcomeKind
+  readonly code: number | null
+  /** Bounded stdout; registry read-back uses it. */
+  readonly stdout: string
+}
+
+/** The OS boundary, injectable so tests never start platform helpers. */
+export interface NativeProcessRunner {
+  run(request: ProcessRequest, signal: AbortSignal): Promise<ProcessOutcome>
+}
 
 const REAP_GRACE_MS = 250
 
 type StopKind = 'cancelled' | 'timeout' | 'error'
 
 /** Create the `spawn`-based runner used when tests do not inject one. */
-export function createSpawnRunner(): Win32ProcessRunner {
+export function createSpawnRunner(): NativeProcessRunner {
   const unreaped = new Set<ChildProcess>()
   return {
     run(request: ProcessRequest, signal: AbortSignal): Promise<ProcessOutcome> {
@@ -107,7 +128,10 @@ function trackChild(
     child.stderr?.on('data', () => undefined)
     child.stdout?.on('error', () => undefined)
     child.stderr?.on('error', () => undefined)
-    child.stdin?.on('error', () => undefined)
+    // A zero exit alone cannot confirm delivery when the utility never received its input.
+    child.stdin?.on('error', () => {
+      if (request.stdin !== undefined) stop('error')
+    })
     child.on('error', () => {
       if (child.pid !== undefined) stop('error')
       else {
@@ -123,8 +147,12 @@ function trackChild(
 
     deadline = setTimeout(() => stop('timeout'), request.timeoutMs)
     signal.addEventListener('abort', onAbort, { once: true })
-    if (signal.aborted) onAbort()
-    else if (request.stdin === undefined) child.stdin?.end()
-    else child.stdin?.end(request.stdin, 'utf8')
+    try {
+      if (signal.aborted) onAbort()
+      else if (request.stdin === undefined) child.stdin?.end()
+      else child.stdin?.end(request.stdin, 'utf8')
+    } catch {
+      stop('error')
+    }
   })
 }

@@ -18,11 +18,14 @@
  */
 
 import { connect as connectSocket, type Socket } from 'node:net'
-import type {
-  BackendResult,
-  ClickStatus,
-  NotificationBackend,
-  NotificationItem,
+import {
+  type BackendResult,
+  type ClickStatus,
+  currentBody,
+  type NotificationBackend,
+  type NotificationItem,
+  type RefreshBody,
+  WITHDRAWN,
 } from './backend.ts'
 import {
   type DbusMessage,
@@ -301,11 +304,13 @@ class LinuxDbusBackend implements NotificationBackend {
     }
   }
 
-  async show(item: NotificationItem): Promise<BackendResult> {
+  async show(item: NotificationItem, refresh?: RefreshBody): Promise<BackendResult> {
     if (this.#state === 'disposed') return { ok: false, reason: 'disposed' }
     try {
       const service = await this.#getService()
       if (service !== this.#service) return { ok: false, reason: 'stale-session' }
+      const body = currentBody(item, refresh)
+      if (body === null) return WITHDRAWN
       const url = this.clickStatus() === 'ready' ? item.activationUrl : null
       const reply = await this.#call({
         destination: service.destination,
@@ -318,7 +323,7 @@ class LinuxDbusBackend implements NotificationBackend {
           0,
           item.iconPath ?? '',
           dbusText(item.title),
-          notificationBody(item.body, service.capabilities?.markup ?? true),
+          notificationBody(body, service.capabilities?.markup ?? true),
           url === null ? [] : [DEFAULT_ACTION, ACTION_LABEL],
           NOTIFICATION_HINTS,
           -1,
