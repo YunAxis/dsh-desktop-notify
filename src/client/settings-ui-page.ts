@@ -10,7 +10,7 @@
  */
 
 import type { BrowserPreferencesStore, BrowserSound } from './browser-preferences.ts'
-import { type ClientContext, type ConfigFormLike, type LocaleLike, serviceOf } from './dsh-ctx.ts'
+import { type ClientContext, type LocaleLike, serviceOf } from './dsh-ctx.ts'
 import { isFirefoxOnWindows } from './firefox-pref.ts'
 import type { PagePipelineSource } from './page-pipeline.ts'
 import {
@@ -27,7 +27,6 @@ import { useSettingsWriter } from './settings-ui-writer.ts'
 
 export interface SettingsPageOptions extends SettingsUiOptions {
   readonly ctx: ClientContext
-  readonly forms: { get(id: string): ConfigFormLike | null }
 }
 
 function useSettingsLocale(React: ReactLike, ctx: ClientContext, visible: boolean) {
@@ -126,11 +125,11 @@ function usePagePipeline(React: ReactLike, source: PagePipelineSource, visible: 
 export function createSettingsPage(
   options: SettingsPageOptions,
 ): (props: { readonly view?: string; readonly form?: PageFormLike }) => unknown {
-  const { react: React, ctx, forms, browserPreferences, pipeline } = options
+  const { react: React, ctx, browserPreferences, pipeline } = options
 
   function Settings(props: { readonly view?: string; readonly form?: PageFormLike }): unknown {
-    const form = useSettingsForm(React, { ctx, form: props.form, forms })
     const visible = props.view !== 'summary'
+    const form = useSettingsForm(React, { ctx, form: props.form, visible })
     const locale = useSettingsLocale(React, ctx, visible)
     const permission = useBrowserPermission(React, visible)
     const preferences = useBrowserPreferences(React, browserPreferences, visible)
@@ -141,6 +140,8 @@ export function createSettingsPage(
       form: props.form,
       fullForm: form.fullForm,
       snapshot: form.snapshot,
+      incoming: form.incoming,
+      visible,
     })
 
     if (props.view === 'summary') {
@@ -156,7 +157,7 @@ export function createSettingsPage(
           })
     // An optimistic host switch is not yet the default that delivery uses.
     const committed =
-      form.incoming?.status === 'unavailable' || form.snapshot === null
+      !form.incoming || form.incoming.status === 'unavailable' || form.snapshot === null
         ? null
         : (form.snapshot.value ?? {})
     const defaultFocusGateEnabled =

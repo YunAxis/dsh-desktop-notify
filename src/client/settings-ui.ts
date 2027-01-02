@@ -16,7 +16,7 @@
  * public exports.
  */
 
-import { type ClientContext, type ConfigFormLike, serviceOf } from './dsh-ctx.ts'
+import { type ClientContext, type SlotsLike, serviceOf } from './dsh-ctx.ts'
 import { PACKAGE_NAME } from './settings-ui-model.ts'
 import { createSettingsPage } from './settings-ui-page.ts'
 import type { ReactLike, SettingsUiOptions } from './settings-ui-types.ts'
@@ -26,18 +26,15 @@ export { applyKindPatch } from './settings-ui-model.ts'
 export type { ReactLike, SettingsUiOptions }
 
 /**
- * Register the plugin-page form once. Returns false when the shell has no slot
- * service or no config form, so the page simply omits the form rather than
- * rendering a dead control.
+ * Register the plugin-page form once. A page-provided form and browser
+ * preferences remain usable while the configForms service is unavailable.
  */
 export function registerSettingsUi(ctx: ClientContext, options: SettingsUiOptions): boolean {
-  const slots = ctx.slots
-  const forms =
-    ctx.configForms ?? serviceOf<{ get(id: string): ConfigFormLike }>(ctx, 'configForms')
-  if (slots === undefined || forms === undefined) return false
-  ensureStyles()
-  const Settings = createSettingsPage({ ...options, ctx, forms })
+  const slots = serviceOf<SlotsLike>(ctx, 'slots')
+  if (slots === undefined) return false
   try {
+    ensureStyles()
+    const Settings = createSettingsPage({ ...options, ctx })
     ctx.effect(
       () =>
         slots.inject('plugins.bundle.config', () =>
