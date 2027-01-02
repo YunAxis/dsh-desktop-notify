@@ -2,8 +2,8 @@
 // Copyright (C) 2026 苏拾柒 and 沐云Mvyvn
 
 /**
- * The one Firefox preference this plugin can manage: turn off the Windows
- * Notification Server backend so a notification click reaches the page.
+ * Optional Windows Firefox notification callback workaround. The default
+ * notification server also brokers foreground permission.
  *
  * Firefox content pages cannot write `about:config`. The host therefore edits
  * the default profile's `user.js`, which Firefox applies at startup; the page
@@ -43,7 +43,11 @@ const MAX_INI_BYTES = 1024 * 1024
 
 /** A safe write failure the route can report without exposing file contents. */
 export type FirefoxPrefError =
-  'user-js-too-large' | 'user-js-unreadable' | 'user-js-symlink' | 'user-js-write-failed'
+  | 'user-js-conflict'
+  | 'user-js-too-large'
+  | 'user-js-unreadable'
+  | 'user-js-symlink'
+  | 'user-js-write-failed'
 
 /** The host-side manager the route uses. */
 export interface FirefoxPrefManager {
@@ -313,7 +317,9 @@ function readTextFile(path: string, maxBytes: number): TextRead {
       return { ok: false, error: 'unreadable' }
     }
     if (stat.size > maxBytes) return { ok: false, error: 'too-large' }
-    return { ok: true, text: readFileSync(fd, 'utf8'), symlink }
+    // Reject malformed UTF-8 rather than rewriting replacement characters.
+    const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(readFileSync(fd))
+    return { ok: true, text, symlink }
   } catch {
     return { ok: false, error: 'unreadable' }
   } finally {
@@ -326,60 +332,46 @@ function readSmall(path: string, maxBytes: number): string | null {
   return result.ok ? result.text : null
 }
 
-function prefPattern(): RegExp {
-  return new RegExp(
-    `^user_pref\\("${FIREFOX_NOTIFICATION_PREF.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}",\\s*(true|false)\\);`,
-    'gm',
-  )
-}
-
-/**
- * Every assignment of the notification preference, including trailing
- * whitespace and the line break, so stripping leaves no blank residue.
- */
-function prefLinePattern(): RegExp {
-  return new RegExp(
-    `^[\\t ]*user_pref\\("${FIREFOX_NOTIFICATION_PREF.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}",\\s*(?:true|false)\\);?[\\t ]*\\r?\\n?`,
-    'gm',
-  )
-}
-
 function readPref(text: string | null): boolean | null {
   if (text === null) return null
-  const pattern = prefPattern()
+  const pattern = /^[\t \uFEFF]*user_pref\s*\(\s*"([^"\r\n]+)"\s*,\s*(true|false)\s*\)\s*;/gm
   let value: boolean | null = null
   for (const match of text.matchAll(pattern)) {
-    value = match[1] === 'true'
+    if (match[1] === FIREFOX_NOTIFICATION_PREF) value = match[2] === 'true'
   }
   return value
 }
 
-function blockPattern(): RegExp {
-  return new RegExp(
-    `\\n?${BLOCK_START.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}[\\s\\S]*?${BLOCK_END.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\n?`,
-    'm',
-  )
+function managedBlock(value: boolean, eol: string): string {
+  return [
+    BLOCK_START,
+    `user_pref("${FIREFOX_NOTIFICATION_PREF}", ${value ? 'true' : 'false'});`,
+    BLOCK_END,
+  ].join(eol)
 }
 
-/**
- * Effective preference value in `user.js`.
- *
- * Firefox applies `user_pref` lines in file order, so a preference set after
- * our managed block wins. `managed` reports whether the block exists, not
- * whether its value is effective.
- */
-function effectiveUserPref(text: string): { value: boolean | null; managed: boolean } {
-  const block = blockPattern().exec(text)
-  let lastValue: boolean | null = null
-  let lastIndex = -1
-  for (const match of text.matchAll(prefPattern())) {
-    lastValue = match[1] === 'true'
-    lastIndex = match.index ?? -1
-  }
-  if (block === null) return { value: lastValue, managed: false }
-  const blockEnd = (block.index ?? 0) + block[0].length
-  if (lastIndex > blockEnd) return { value: lastValue, managed: true }
-  return { value: readPref(block[0]), managed: true }
+// Only a complete, unmodified block belongs to the plugin. Do not consume
+// arbitrary text between markers or delete a separate user assignment.
+function inspectUserJs(text: string) {
+  const eol = text.includes('\r\n') ? '\r\n' : '\n'
+  const start = text.indexOf(BLOCK_START)
+  const block =
+    start === -1
+      ? undefined
+      : [managedBlock(false, eol), managedBlock(true, eol)].find((candidate) => {
+          const end = start + candidate.length
+          return (
+            (start === 0 || text[start - 1] === '\n') &&
+            text.startsWith(candidate, start) &&
+            (end === text.length || text.startsWith(eol, end))
+          )
+        })
+  const outside = block ? text.slice(0, start) + text.slice(start + block.length) : text
+  const conflict =
+    outside.includes(BLOCK_START) ||
+    outside.includes(BLOCK_END) ||
+    outside.includes(FIREFOX_NOTIFICATION_PREF)
+  return { block, eol, conflict, value: readPref(text) }
 }
 
 type UserJsRead =
@@ -398,44 +390,49 @@ function readUserJs(path: string): UserJsRead {
 
 let temporaryCounter = 0
 
-function replaceAtomically(path: string, text: string): FirefoxPrefError | null {
+function replaceAtomically(path: string, original: string, text: string): FirefoxPrefError | null {
   temporaryCounter += 1
   const temporary = `${path}.ddn-${String(process.pid)}-${String(temporaryCounter)}.tmp`
+  let created = false
   try {
-    writeFileSync(temporary, text, { encoding: 'utf8', flag: 'wx', mode: 0o600 })
+    const fd = openSync(temporary, 'wx', 0o600)
+    created = true
+    try {
+      writeFileSync(fd, text, 'utf8')
+    } finally {
+      closeSync(fd)
+    }
+    const live = readUserJs(path)
+    if (!live.ok || live.symlink || live.text !== original) return 'user-js-conflict'
     renameSync(temporary, path)
+    created = false
     return null
   } catch {
-    try {
-      rmSync(temporary, { force: true })
-    } catch {
-      // The original user.js is untouched; a stale temp file is the only cost.
-    }
     return 'user-js-write-failed'
+  } finally {
+    if (created) {
+      try {
+        rmSync(temporary, { force: true })
+      } catch {
+        // A cleanup failure must not change the result of the write.
+      }
+    }
   }
 }
 
 function writeBlock(path: string, value: boolean): FirefoxPrefError | null {
   const current = readUserJs(path)
   if (!current.ok) return current.error
-  // Reading a symlinked user.js is safe; replacing the link is not. The
-  // status still reports its value, but a write would silently break the link.
   if (current.symlink) return 'user-js-symlink'
-  const pattern = blockPattern()
-  const block = `${BLOCK_START}\nuser_pref("${FIREFOX_NOTIFICATION_PREF}", ${value ? 'true' : 'false'});\n${BLOCK_END}`
-  // Firefox applies every `user_pref` line in file order, so a later line
-  // would silently win over our block. Strip the managed block and every
-  // other assignment before appending the single line that must be last.
-  const withoutBlock = pattern.test(current.text)
-    ? current.text.replace(pattern, '\n')
-    : current.text
-  const body = withoutBlock.replace(prefLinePattern(), '').replace(/\s*$/, '')
-  const next = body === '' ? `${block}\n` : `${body}\n\n${block}\n`
-  // A write counts as successful only when reading the result back shows the
-  // requested value as effective; otherwise leave the file untouched.
-  const written = effectiveUserPref(next)
-  if (!written.managed || written.value !== value) return 'user-js-write-failed'
-  return replaceAtomically(path, next)
+  const { text } = current
+  const { block, eol, conflict } = inspectUserJs(text)
+  if (conflict) return 'user-js-conflict'
+  const replacement = managedBlock(value, eol)
+  const separator = !text || text.endsWith('\n') ? '' : eol
+  const next = block ? text.replace(block, replacement) : text + separator + replacement + eol
+  if (Buffer.byteLength(next) > MAX_USER_JS_BYTES) return 'user-js-too-large'
+  if (next === text) return null
+  return replaceAtomically(path, text, next)
 }
 
 function snapshotOf(
@@ -467,16 +464,22 @@ function snapshotOf(
   if (profile === undefined) return { ...base, available: false, reason: 'no-profile' }
 
   const user = readUserJs(join(profile.path, 'user.js'))
-  const effective = user.ok ? effectiveUserPref(user.text) : null
+  const effective = user.ok ? inspectUserJs(user.text) : null
   const value =
     effective?.value ?? readPref(readSmall(join(profile.path, 'prefs.js'), MAX_PREFS_JS_BYTES))
   return {
     ...base,
-    writable: user.ok && !user.symlink,
+    writable: user.ok && !user.symlink && !effective?.conflict,
     configured: value === false,
-    managed: effective?.managed ?? false,
+    managed: effective?.block !== undefined,
     value,
-    reason: !user.ok ? 'user-js-unreadable' : user.symlink ? 'user-js-symlink' : null,
+    reason: !user.ok
+      ? 'user-js-unreadable'
+      : user.symlink
+        ? 'user-js-symlink'
+        : effective?.conflict
+          ? 'user-js-conflict'
+          : null,
   }
 }
 
