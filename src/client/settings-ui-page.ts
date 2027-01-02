@@ -10,6 +10,7 @@
  */
 
 import type { BrowserPreferencesStore, BrowserSound } from './browser-preferences.ts'
+import { importSound } from './custom-sound.ts'
 import { type ClientContext, type LocaleLike, serviceOf } from './dsh-ctx.ts'
 import { isFirefoxOnWindows } from './firefox-pref.ts'
 import type { PagePipelineSource } from './page-pipeline.ts'
@@ -89,21 +90,49 @@ function useBrowserPreferences(React: ReactLike, store: BrowserPreferencesStore,
   }
 }
 
-function useSoundPreview(options: SettingsPageOptions, sound: BrowserSound, visible: boolean) {
-  const [failed, setFailed] = options.react.useState(false)
-  const generation = options.react.useRef(0)
-  options.react.useEffect(() => {
-    setFailed(false)
+function useSoundControls(options: SettingsPageOptions, sound: BrowserSound, visible: boolean) {
+  const { react, browserPreferences: store, pipeline } = options
+  const [status, setStatus] = react.useState<'idle' | 'loading' | 'preview-error' | 'import-error'>(
+    'idle',
+  )
+  const generation = react.useRef(0)
+  const local = () =>
+    visible && pipeline.get().host?.access === 'local' && store.get().sound === sound
+  react.useEffect(() => {
+    setStatus('idle')
     return () => {
       generation.current += 1
     }
   }, [sound, visible])
   return {
-    previewFailed: failed,
-    onPreview: () => {
+    soundStatus: status,
+    onSound: (next: BrowserSound) => {
+      if (!local()) return
+      generation.current += 1
+      setStatus('idle')
+      store.set('sound', next)
+    },
+    onImport: (file: File) => {
+      if (!local()) return
       const current = ++generation.current
+      setStatus('loading')
+      void importSound(file).then(
+        (clip) => {
+          if (current !== generation.current || !local()) return
+          setStatus('idle')
+          store.set('sound', clip)
+        },
+        () => {
+          if (current === generation.current && local()) setStatus('import-error')
+        },
+      )
+    },
+    onPreview: () => {
+      if (!local()) return
+      const current = ++generation.current
+      setStatus('idle')
       void options.previewSound(sound).then((ok) => {
-        if (current === generation.current) setFailed(!ok)
+        if (current === generation.current && local()) setStatus(ok ? 'idle' : 'preview-error')
       })
     },
   }
@@ -133,8 +162,12 @@ export function createSettingsPage(
     const locale = useSettingsLocale(React, ctx, visible)
     const permission = useBrowserPermission(React, visible)
     const preferences = useBrowserPreferences(React, browserPreferences, visible)
-    const preview = useSoundPreview(options, preferences.value.sound, visible)
     const pipelineSnapshot = usePagePipeline(React, pipeline, visible)
+    const soundControls = useSoundControls(
+      options,
+      preferences.value.sound,
+      visible && pipelineSnapshot.host?.access === 'local',
+    )
     const firefox = useFirefoxPref(React, visible)
     const writer = useSettingsWriter(React, {
       form: props.form,
@@ -169,7 +202,7 @@ export function createSettingsPage(
       permission: permission.state,
       permissionBusy: permission.busy,
       browserPreferences: preferences.value,
-      ...preview,
+      ...soundControls,
       pageOnly: preferences.pageOnly,
       defaultFocusGateEnabled,
       host,

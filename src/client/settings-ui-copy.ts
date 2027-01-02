@@ -5,7 +5,7 @@
 
 import { FIREFOX_NOTIFICATION_PREF } from '../shared/contract.ts'
 import type { NotificationKind, SilenceMode } from '../shared/kinds.ts'
-import type { BrowserSound } from './browser-preferences.ts'
+import type { BROWSER_SOUNDS } from './browser-preferences.ts'
 import type { LocalizedText } from './dsh-ctx.ts'
 import type { PermissionState } from './permission-state.ts'
 import { mobilePlatform } from './web-notifications.ts'
@@ -19,9 +19,18 @@ export const SETTINGS_COPY = {
   hostTitle: { zh: '宿主配置', en: 'Host settings' },
   hostBrowser: { zh: '浏览器通知管线总开关', en: 'Browser notification pipeline' },
   hostNative: { zh: '原生通知管线总开关', en: 'Native notification pipeline' },
+  experimentalNativeJump: {
+    zh: '实验性原生通知精确跳转',
+    en: 'Experimental precise navigation from native notifications',
+  },
+  nativeJumpInfo: { zh: '跳转说明', en: 'Navigation details' },
+  nativeJumpHelp: {
+    zh: '仅限 Windows 本机网页和安装在 Program Files 中的 Chrome 或 Firefox。点击后通过 UI Automation 选择已有标签，标题会短暂显示随机标记。关闭页面、重连、切窗或通知过期会导致跳转失效。',
+    en: 'For local Windows web sessions in Chrome or Firefox installed under Program Files. UI Automation selects an existing tab using a brief random title marker. Closing, reconnecting, switching windows or expiration can prevent navigation.',
+  },
   defaultFocusGateEnabled: {
-    zh: '聚焦门控默认开启',
-    en: 'Enable focus-based silencing by default',
+    zh: '聚焦门控默认开关',
+    en: 'Default focus-based silencing',
   },
   followHost: { zh: '跟随宿主', en: 'Following host' },
   restoreHostDefault: { zh: '恢复宿主默认', en: 'Restore host default' },
@@ -30,14 +39,26 @@ export const SETTINGS_COPY = {
   browserTitle: { zh: '当前浏览器配置', en: 'Current browser settings' },
   permission: { zh: '通知权限追踪', en: 'Notification permission' },
   permissionHelp: { zh: '处理方法', en: 'How to fix' },
+  systemHelp: { zh: '系统权限说明', en: 'System permissions' },
   firefoxHelp: { zh: '手动设置方法', en: 'Manual setup help' },
   browserEnabled: { zh: '当前浏览器通知开关', en: 'Notifications in this browser' },
   kindTitle: { zh: '逐项通知配置', en: 'Per-notification settings' },
   focusGateEnabled: { zh: '当前浏览器总聚焦门控开关', en: 'Focus-based silencing in this browser' },
   sound: { zh: '浏览器通知声音', en: 'Browser notification sound' },
   soundHint: {
-    zh: '试听只播放预设音。收到通知时，浏览器确认系统提示音已静音后才播放预设音。无法确认或自动播放受限时，可能只有系统音或无声。',
-    en: 'Preview only plays the preset. For notifications, it plays only if the browser confirms the system chime is muted. Otherwise, or if autoplay is blocked, you may hear the system chime or no sound.',
+    zh: '收到通知时，浏览器确认系统提示音已静音后才播放所选声音。无法确认或自动播放受限时，可能只有系统音或无声。',
+    en: 'Plays after the browser confirms the system chime is muted. Otherwise, or if autoplay is blocked, you may hear the system chime or no sound.',
+  },
+  chooseSound: { zh: '自定义', en: 'Import' },
+  replaceSound: { zh: '更换', en: 'Replace' },
+  importing: { zh: '读取中…', en: 'Importing…' },
+  importHint: {
+    zh: '选择不超过 1 MiB 的本地音频，保留前 3 秒。切换到其他声音会清除自定义铃声。',
+    en: 'Choose local audio up to 1 MiB. Keeps the first 3 seconds. Choosing another sound removes this clip.',
+  },
+  importFailed: {
+    zh: '无法读取，请选择不超过 1 MiB、浏览器支持的音频',
+    en: 'Choose a supported audio file up to 1 MiB.',
   },
   preview: { zh: '试听', en: 'Preview' },
   previewFailed: {
@@ -47,12 +68,16 @@ export const SETTINGS_COPY = {
   pageOnly: { zh: '未保存，仅本页生效', en: 'Not saved, applies to this page only' },
 } satisfies Record<string, LocalizedText>
 
-export const SOUND_LABELS: Record<BrowserSound, LocalizedText> = {
+export const SOUND_LABELS: Record<(typeof BROWSER_SOUNDS)[number] | 'custom', LocalizedText> = {
   silent: { zh: '静音', en: 'Silent' },
   system: { zh: '跟随系统', en: 'System default' },
-  bell: { zh: '清铃', en: 'Chime' },
-  drop: { zh: '水滴', en: 'Droplet' },
-  knock: { zh: '轻敲', en: 'Soft knock' },
+  bell: { zh: '叮咚', en: 'Ding Dong' },
+  drop: { zh: '水珠', en: 'Droplets' },
+  knock: { zh: '轻叩', en: 'Soft Tap' },
+  halo: { zh: '星落', en: 'Stardust' },
+  pulse: { zh: '雀跃', en: 'Skip' },
+  air: { zh: '月光', en: 'Moonlight' },
+  custom: { zh: '自定义铃声', en: 'Custom sound' },
 }
 
 type KindText = string | LocalizedText

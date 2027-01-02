@@ -27,6 +27,27 @@ function makeTab(values = new Map<string, string>()) {
 }
 
 describe('browser notification choices', () => {
+  it('observes a committed opt-out immediately and keeps unsaved choices page-local', () => {
+    const values = new Map<string, string>()
+    const tab = makeTab(values)
+    const prefs = createBrowserPreferences(tab.window)
+    expect(prefs.allowsNotifications()).toBe(true)
+    values.set(BROWSER_KEY, 'false')
+    expect(prefs.allowsNotifications()).toBe(false)
+    tab.notify(BROWSER_KEY)
+    values.set(BROWSER_KEY, 'true')
+    expect(prefs.allowsNotifications()).toBe(false)
+    values.set(BROWSER_KEY, 'false')
+    vi.spyOn(tab.window.localStorage, 'setItem').mockImplementationOnce(() => {
+      throw new Error('quota')
+    })
+    expect(prefs.set('browserEnabled', true)).toBe('page-only')
+    expect(prefs.allowsNotifications()).toBe(true)
+    tab.notify(BROWSER_KEY)
+    expect(prefs.allowsNotifications()).toBe(false)
+    prefs.dispose()
+  })
+
   it('persists only known local sounds and shares them without rewriting the switches', () => {
     const values = new Map([[SOUND_KEY, 'https://example.invalid/track']])
     const first = createBrowserPreferences(makeTab(values).window)
@@ -52,6 +73,25 @@ describe('browser notification choices', () => {
     tab.notify(null)
     expect(other.get().sound).toBe('system')
     for (const prefs of [first, other, next]) prefs.dispose()
+  })
+
+  it('shares a validated clip in the sound slot and replaces it without leaving extra keys', () => {
+    const values = new Map<string, string>()
+    const owner = createBrowserPreferences(makeTab(values).window)
+    const sibling = makeTab(values)
+    const other = createBrowserPreferences(sibling.window)
+    const clip = `pcm1:${'A'.repeat(1280)}` as const
+    owner.set('sound', clip)
+    sibling.notify(SOUND_KEY)
+    const restored = createBrowserPreferences(makeTab(values).window)
+    expect(restored.get().sound).toBe(clip)
+    expect(other.get().sound).toBe(clip)
+    values.set(SOUND_KEY, clip.slice(0, -1))
+    sibling.notify(SOUND_KEY)
+    expect(other.get().sound).toBe('system')
+    owner.set('sound', 'pulse')
+    expect([...values]).toEqual([[SOUND_KEY, 'pulse']])
+    for (const store of [owner, other, restored]) store.dispose()
   })
 
   it('keeps a failed sound choice on this page until retry or explicit storage change', () => {
