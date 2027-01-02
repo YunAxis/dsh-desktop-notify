@@ -351,6 +351,9 @@ export interface AckReport {
   readonly targetKind?: TargetKind
 }
 
+// Both ends of a local desktop activation share the same wall clock.
+export const DESKTOP_HANDOFF_MS = 120_000
+
 export interface DesktopAckReport extends Omit<AckReport, 'entry' | 'targetKind'> {
   readonly entry: 'desktop'
   readonly targetKind: 'session'

@@ -9,6 +9,7 @@ import { pickAttachedPage } from '../domain/page-selection.ts'
 import {
   type AckReport,
   type DesktopAck,
+  DESKTOP_HANDOFF_MS as HANDOFF_MS,
   LIMITS,
   type NavigateCommand,
 } from '../shared/contract.ts'
@@ -19,7 +20,6 @@ import { DESKTOP_HISTORY_MS as HISTORY_MS } from './native/win32-toast-config.ts
 import type { PageRegistry } from './page-registry.ts'
 import { createTokenService, type TokenService } from './token.ts'
 
-const HANDOFF_MS = 120_000
 const CLOCK_SKEW_MS = 30_000
 const MAX_HISTORY = 128
 const ENTRY = /^([0-9a-f]{64})\.(ticket|pending|claim)$/

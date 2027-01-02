@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 苏拾柒 and 沐云Mvyvn
 
-import type { AckResult, DesktopAckReport } from '../shared/contract.ts'
+import { type AckResult, DESKTOP_HANDOFF_MS, type DesktopAckReport } from '../shared/contract.ts'
 import {
   type ClientContext,
   type SessionsLike,
@@ -35,8 +35,11 @@ export function createDesktopNavigation(
   let disposed = false
 
   const cancel = () => pending?.stop(true)
-  function dispatch(clickId: string, deliveryId: string, id: string): void {
+  function dispatch(clickId: string, deliveryId: string, id: string, clickedAt = Date.now()): void {
     if (disposed || pending?.clickId === clickId) return
+    const now = Date.now()
+    const deadline = Math.min(now + NAVIGATE_WAIT_MS, clickedAt + DESKTOP_HANDOFF_MS)
+    if (deadline <= now) return
     const prior = completed.get(clickId)
     if (prior) {
       ack(prior)
@@ -90,6 +93,11 @@ export function createDesktopNavigation(
       return store.getSnapshot()
     }
     function check(): void {
+      // After resume a catalog microtask may precede an already expired timer.
+      if (Date.now() >= deadline) {
+        finish('not-ready', 'not-ready')
+        return
+      }
       const ui = serviceOf<UiWorkspaceLike>(ctx, 'uiWorkspace')
       const sessions = serviceOf<DesktopSessions>(ctx, 'sessions')
       const workspaces = serviceOf<Workspaces>(ctx, 'workspaces')
@@ -128,7 +136,10 @@ export function createDesktopNavigation(
       finish('navigated', 'session')
     }
     pending = { clickId, stop: (report) => finish('not-ready', 'superseded', report) }
-    const timeout = setTimeout(() => finish('not-ready', 'not-ready'), NAVIGATE_WAIT_MS)
+    const timeout = setTimeout(
+      () => finish('not-ready', 'not-ready'),
+      Math.max(0, deadline - Date.now()),
+    )
     const off = ctx.on('internal/service', (name) => {
       if (name === 'uiWorkspace' || name === 'sessions' || name === 'workspaces') schedule()
     })

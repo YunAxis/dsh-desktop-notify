@@ -150,6 +150,33 @@ describe('desktop notification navigation', () => {
     expect(t.notice).not.toHaveBeenCalled()
   })
 
+  it('ignores a stale command without displacing a newer click and respects the remaining handoff time', async () => {
+    const t = fixture()
+    const now = Date.now()
+    t.nav.dispatch(clickId, deliveryId, target.sessionId, now - 119000)
+    t.nav.dispatch('c_0000000000000000', deliveryId, 'other', now - 121000)
+    expect(t.raise).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(t.ack).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ clickId, result: 'not-ready' }),
+    )
+    expect(t.openSession).not.toHaveBeenCalled()
+  })
+
+  it('rejects a catalog update after resume even if the overdue timer has not run', async () => {
+    const t = fixture()
+    t.nav.dispatch(clickId, deliveryId, target.sessionId)
+    await t.emit()
+    vi.setSystemTime(Date.now() + 16000)
+    t.sessions.phase = 'ready'
+    t.workspaces.phase = 'ready'
+    t.snapshot.openState = 'open'
+    await t.emit()
+    expect(t.openSession).not.toHaveBeenCalled()
+    expect(t.ack).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ result: 'not-ready' }))
+    expect(t.listeners.size).toBe(0)
+  })
+
   it('bounds cold-start waits, cancels superseded requests and releases listeners', async () => {
     const t = fixture()
     t.nav.dispatch(clickId, deliveryId, target.sessionId)

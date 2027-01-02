@@ -445,7 +445,12 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
       if (runtime !== 'desktop' || !pageActive()) return
       if (command.deliveryId) {
         if (command.target.kind === 'session' && activeStreamSeq !== undefined)
-          desktop?.dispatch(command.clickId, command.deliveryId, command.target.sessionId)
+          desktop?.dispatch(
+            command.clickId,
+            command.deliveryId,
+            command.target.sessionId,
+            command.atMs,
+          )
         return
       }
       clickFocus.handoff(command.target)
