@@ -2,158 +2,27 @@
 // Copyright (C) 2026 苏拾柒 and 沐云Mvyvn
 
 import { describe, expect, it, vi } from 'vitest'
-import {
-  buildChatGptReloginNotice,
-  type NotificationIntent,
-} from '../../src/domain/notification.ts'
-import type { PluginConfig } from '../../src/host/config.ts'
-import type { LoggerLike } from '../../src/host/dsh.ts'
-import { buildDeepLink, type DeepLink } from '../../src/host/entry-url.ts'
-import { Metrics } from '../../src/host/metrics.ts'
+import { buildChatGptReloginNotice } from '../../src/domain/notification.ts'
 import type { NotificationBackend } from '../../src/host/native/backend.ts'
 import { createNotifier, type NativePort } from '../../src/host/notifier.ts'
-import { PageRegistry } from '../../src/host/page-registry.ts'
-import { type DeliveryHooks, SseHub } from '../../src/host/sse-channel.ts'
-import { createTokenService } from '../../src/host/token.ts'
-import { type Delivery, LIMITS, type Runtime } from '../../src/shared/contract.ts'
-import { makeDeliveryId, makePageId } from '../../src/shared/ids.ts'
+import { SseHub } from '../../src/host/sse-channel.ts'
+import { LIMITS } from '../../src/shared/contract.ts'
+import { makePageId } from '../../src/shared/ids.ts'
 import { normalizeKindSettings } from '../../src/shared/kinds.ts'
 import { FakeResponse } from './fake-http.ts'
 
-const NOW = 1_767_225_600_000
-const ORIGIN = 'http://127.0.0.1:3080'
-const deepLink: DeepLink = (target) => buildDeepLink(ORIGIN, target)
-const pageId = makePageId(() => 0x12 / 256)
-
-const logger: LoggerLike = {
-  debug: () => undefined,
-  info: () => undefined,
-  warn: () => undefined,
-  error: () => undefined,
-}
-
-const config: PluginConfig = {
-  browser: true,
-  silence: 'session',
-  defaultFocusGateEnabled: true,
-  native: true,
-  debug: false,
-  api: true,
-  activeIntegrations: true,
-  kindSettings: normalizeKindSettings(undefined),
-}
-const intent: NotificationIntent = {
-  kind: 'turn-end',
-  target: { kind: 'session', sessionId: 'session-a' },
-  title: '回复已完成',
-  body: '会话 的本轮回复已完成。',
-}
-
-const linkedStartup = {
-  kind: 'startup',
-  target: { kind: 'page', page: 'plugins' },
-  title: '启动简报',
-  body: '共有2个插件成功加载，1个mcp服务器已连接，0个插件运行异常，0个插件未启用',
-  unlinkedBody: '共有2个插件成功加载，0个插件运行异常，0个插件未启用',
-} as const
-
-function setup(
-  runtime: Runtime = 'web',
-  overrides: Partial<PluginConfig> = {},
-  iconPath: string | null = null,
-  log: LoggerLike = logger,
-) {
-  let current = runtime
-  let nowMs = NOW
-  const settings = { ...config, ...overrides }
-  const registry = new PageRegistry({
-    now: () => nowMs,
-    getDefaultFocusGateEnabled: () => settings.defaultFocusGateEnabled,
-  })
-  const send = vi.fn((_pageId: string, _delivery: Delivery) => true)
-  const hub = {
-    send,
-    sendDelivery: vi.fn((pageId: string, delivery: Delivery, hooks?: DeliveryHooks) => {
-      if (!send(pageId, delivery)) return 'missing'
-      hooks?.onWritten?.()
-      return 'sent'
-    }),
-  } as unknown as SseHub & {
-    send: ReturnType<typeof vi.fn>
-    sendDelivery: ReturnType<typeof vi.fn>
-  }
-  const backend = {
-    kind: 'win32-toast',
-    probe: vi.fn(async () => true),
-    show: vi.fn(async () => ({ ok: true as const })),
-    dispose: vi.fn(async () => undefined),
-  } as unknown as NotificationBackend & { show: ReturnType<typeof vi.fn> }
-  const ensureAvailable = vi.fn<NativePort['ensureAvailable']>().mockResolvedValue({ ok: true })
-  const fallbackBlocked = vi.fn(() => registry.remoteObserved)
-  const native: NativePort = { backend, fallbackBlocked, ensureAvailable, show: backend.show }
-  const token = createTokenService({
-    secret: new Uint8Array(32).fill(9),
-    audience: ORIGIN,
-    now: () => NOW,
-    random: (bytes) => new Uint8Array(bytes).fill(2),
-  })
-  const metrics = new Metrics()
-  let disposed = false
-  const allocate = vi.fn(() => makeDeliveryId())
-  const delivered = vi.fn()
-  const notifier = createNotifier({
-    onBrowserDelivered: delivered,
-    makeDeliveryId: allocate,
-    isDisposed: () => disposed,
-    registry,
-    hub,
-    token,
-    deepLink,
-    metrics,
-    native,
-    config: settings,
-    now: () => nowMs,
-    log,
-    runtime: () => current,
-    origin: () => ORIGIN,
-    iconPath,
-  })
-  return {
-    allocate,
-    delivered,
-    registry,
-    hub,
-    backend,
-    token,
-    metrics,
-    native,
-    fallbackBlocked,
-    ensureAvailable,
-    notifier,
-    settings,
-    dispose: () => {
-      disposed = true
-    },
-    setNative: (enabled: boolean) => {
-      settings.native = enabled
-    },
-    setRuntime: (next: Runtime) => {
-      current = next
-    },
-    advance: (ms: number) => {
-      nowMs += ms
-    },
-  }
-}
-
-function attach(registry: PageRegistry, sessionId: string | null, focused = true): void {
-  registry.attach(pageId, true)
-  registry.report(
-    pageId,
-    { seq: 1, focused, visibility: 'visible', sessionId, path: '/', runtime: 'web' },
-    true,
-  )
-}
+import {
+  attach,
+  config,
+  deepLink,
+  intent,
+  linkedStartup,
+  logger,
+  NOW,
+  ORIGIN,
+  pageId,
+  setup,
+} from './notifier-fixture.ts'
 
 describe('browser deliveries queued behind a slow stream', () => {
   function blocked() {
@@ -185,6 +54,7 @@ describe('browser deliveries queued behind a slow stream', () => {
       test.res.emit('drain')
       expect(test.delivered).toHaveBeenCalledExactlyOnceWith(
         expect.stringMatching(/^d_[0-9a-f]{16}$/),
+        { pageId, targetKind: 'session' },
       )
       expect(test.res.body).toContain(test.delivered.mock.calls[0]?.[0])
     } finally {
@@ -331,7 +201,7 @@ describe('createNotifier', () => {
       targetKind: string
     }
     expect(item.activationUrl).toBe(
-      `${ORIGIN}/dnotify/activate?t=${encodeURIComponent(test.token.issue(intent.target))}`,
+      `${ORIGIN}/dnotify/activate?t=${encodeURIComponent(test.token.issue(intent.target, undefined, 'windows-web'))}`,
     )
     expect(item.tag).toMatch(/^ddn:d_[0-9a-f]{16}$/)
     expect(item.targetKind).toBe('session')
@@ -632,7 +502,7 @@ describe('createNotifier', () => {
     expect(test.hub.send).not.toHaveBeenCalled()
   })
 
-  it.each(['unsupported', 'remote', 'windows'])(
+  it.each(['unsupported', 'remote', 'windows', 'macos'])(
     'uses only the selected page without probing for %s',
     async (reason) => {
       const test = desktopWithActions()
@@ -640,6 +510,8 @@ describe('createNotifier', () => {
       if (reason === 'remote') test.fallbackBlocked.mockReturnValue(true)
       if (reason === 'windows')
         Object.assign(test.backend, { kind: 'win32-toast', clickStatus: () => 'ready' })
+      if (reason === 'macos')
+        Object.assign(test.backend, { kind: 'macos-osascript', clickStatus: () => 'unsupported' })
       expect(await test.notifier.notify(intent)).toEqual({ lane: 'browser', delivered: true })
       expect(test.ensureAvailable).not.toHaveBeenCalled()
       expect(test.backend.show).not.toHaveBeenCalled()
@@ -680,14 +552,20 @@ describe('createNotifier', () => {
     expect(issue).not.toHaveBeenCalled()
   })
 
-  it('does not sign a capability for a Linux service without actions', async () => {
-    const test = setup('desktop')
-    Object.assign(test.backend, { kind: 'linux-dbus', clickStatus: () => 'unsupported' })
-    const issue = vi.spyOn(test.token, 'issue')
-    await test.notifier.notify(intent)
-    expect(issue).not.toHaveBeenCalled()
-    expect(test.backend.show).toHaveBeenCalledWith(expect.objectContaining({ activationUrl: null }))
-  })
+  it.each(['linux-dbus', 'macos-osascript'])(
+    'never signs a capability for display-only %s',
+    async (kind) => {
+      const test = setup('desktop')
+      Object.assign(test.backend, { kind, clickStatus: () => 'unsupported' })
+      const issue = vi.spyOn(test.token, 'issue')
+      expect(await test.notifier.notify(intent)).toEqual({ lane: 'native', delivered: true })
+      expect(issue).not.toHaveBeenCalled()
+      expect(test.backend.show).toHaveBeenCalledWith(
+        expect.objectContaining({ activationUrl: null }),
+        expect.any(Function),
+      )
+    },
+  )
 
   it('drops a launch target discovered missing during the first probe', async () => {
     const test = setup('desktop')
@@ -978,6 +856,7 @@ describe('createNotifier', () => {
     expect(await test.notifier.notify(intent)).toEqual({ lane: 'browser', delivered: true })
     expect(test.delivered).toHaveBeenCalledExactlyOnceWith(
       expect.stringMatching(/^d_[0-9a-f]{16}$/),
+      { pageId, targetKind: 'session' },
     )
   })
 

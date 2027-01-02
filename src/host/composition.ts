@@ -21,7 +21,6 @@ import {
   type SelfCheckSnapshot,
   type StatusSnapshot,
 } from '../shared/contract.ts'
-import type { ClickTarget } from '../shared/target.ts'
 import { PLUGIN_VERSION } from '../shared/version.ts'
 import { type Activator, createActivator } from './activator.ts'
 import { isLocalOnlyDeployment, resolveBrowserOrigin } from './advertised-origin.ts'
@@ -37,7 +36,7 @@ import { buildDeepLink, type DeepLink } from './entry-url.ts'
 import { createFirefoxPrefManager } from './firefox-pref.ts'
 import { IssuedDeliveries } from './issued-deliveries.ts'
 import { createLauncher } from './launcher.ts'
-import { ClickLedger, type ClickRecord, targetKindOfDetail } from './ledger.ts'
+import { ClickLedger, type ClickRecord } from './ledger.ts'
 import { HostLifecycle } from './lifecycle.ts'
 import { createSafeLogger } from './logger.ts'
 import { startMcpNotices } from './mcp-notices.ts'
@@ -73,6 +72,7 @@ import { buildSelfCheck } from './self-check.ts'
 import { createSessionNoticeSender, startSessions } from './sessions.ts'
 import { SseHub } from './sse-channel.ts'
 import { createStartupReporter } from './startup.ts'
+import { createStartupHistory } from './startup-history.ts'
 import { createSwAssetLoader } from './sw-asset.ts'
 import { startTimelineNotices } from './timeline-notices.ts'
 import { createTokenService, loadOrCreateSecret, type TokenService, tokenKeyPath } from './token.ts'
@@ -143,14 +143,14 @@ function lazyTokenService(
     get audience() {
       return current().audience
     },
-    issue(target: ClickTarget, nowMs?: number) {
-      return current().issue(target, nowMs)
+    issue(target, nowMs, purpose) {
+      return current().issue(target, nowMs, purpose)
     },
-    verify(raw: string, nowMs?: number) {
-      return current().verify(raw, nowMs)
+    verify(raw, nowMs, purpose) {
+      return current().verify(raw, nowMs, purpose)
     },
-    consume(raw: string, nowMs?: number) {
-      return current().consume(raw, nowMs)
+    consume(raw, nowMs, purpose) {
+      return current().consume(raw, nowMs, purpose)
     },
     release(jti: string) {
       current().release(jti)
@@ -235,11 +235,19 @@ async function assemble(
     )
   const deepLink: DeepLink = (target) => buildDeepLink(browserOrigin(), target)
   const profileRuntime = runtimeFromProfile(profile)
+  const history =
+    profileRuntime !== 'desktop'
+      ? createStartupHistory(secretResult.degraded ? undefined : stateDir)
+      : undefined
+  if (history) lifecycle.onDrain(history.flush)
   const runtime = (): Runtime => profileRuntime ?? currentRuntime(registry)
-  const launcher = createLauncher()
+  const launchScope = new AbortController()
+  lifecycle.onStop(() => launchScope.abort())
+  const launcher = createLauncher({ signal: launchScope.signal })
   const windowRaiser = createWindowRaiser({
     platform: process.platform,
-    launcher,
+    launcher: createLauncher({ signal: launchScope.signal, timeoutMs: 2_000 }),
+    signal: launchScope.signal,
     scriptPath: raiseWindowScriptPath(root),
   })
 
@@ -247,9 +255,18 @@ async function assemble(
   const actions = createDesktopActions(token)
   lifecycle.onStop(wake.dispose)
   lifecycle.onStop(actions.clear)
-  const nativeActionBlocked = () => lifecycle.stopped || !config.native || nativeFallbackBlocked()
+  const nativeActionBlocked = () => {
+    if (lifecycle.stopped || !config.native || nativeFallbackBlocked()) return true
+    // A listener change invalidates earlier OS actions even if both addresses
+    // are loopback. The signer retains the audience from its first use.
+    try {
+      return ctx.webServer.getOrigin() !== token.audience
+    } catch {
+      return true
+    }
+  }
   const activator = createActivator({
-    raiseWindow: () => windowRaiser.raise(),
+    raiseWindow: (eligible) => windowRaiser.raise(eligible),
     waitForDesktop: wake.wait,
     isInactive: nativeActionBlocked,
     registry,
@@ -271,11 +288,18 @@ async function assemble(
       logger.warn({ dropped: ledger.dropped }, 'click.ledger-dropped')
     })
   }
-  const nativeActivation = createNativeActivation({ token, activator, log: logger, recordClick })
+  const nativeActivation = createNativeActivation({
+    token,
+    runtime,
+    activator,
+    log: logger,
+    recordClick,
+  })
   // Select the backend even when `native` starts false: the setting is live, so
   // enabling it later must not require a remount. The notifier still checks the
   // current value before showing anything.
   const backend: NotificationBackend | null = selectBackend({
+    profile: profileRuntime,
     activationOrigin: () => ctx.webServer.getOrigin(),
     onActivate: (url) =>
       nativeActionBlocked()
@@ -301,7 +325,7 @@ async function assemble(
         logger.debug({}, 'native.history-clear-failed')
     })
   }
-  const nativeReadiness = createNativeReadiness(backend, now)
+  const nativeReadiness = createNativeReadiness(backend)
   // Reports read the last observation; only delivery requests a probe.
   const nativeState = (access: PagePipelineDiagnostics['access']): NativePipelineState => {
     if (access === 'remote' || nativeFallbackBlocked()) return 'blocked'
@@ -323,8 +347,8 @@ async function assemble(
     runtime,
     origin: () => ctx.webServer.getOrigin(),
     iconPath: notificationIconPath(root),
-    onBrowserDelivered: (deliveryId) => {
-      issuedDeliveries.add(deliveryId)
+    onBrowserDelivered: (deliveryId, recipient) => {
+      issuedDeliveries.add(deliveryId, recipient)
     },
   })
   const api = createNotifyApi({ config, notifier, now })
@@ -350,6 +374,12 @@ async function assemble(
     logger,
     browserEnabled: () => config.browser,
     browserPageReady,
+    ...(history
+      ? {
+          pageTiming: history,
+          learnablePage: () => runtime() === 'web' && registry.bestPage()?.access === 'local',
+        }
+      : {}),
     integrationsEnabled: () =>
       config.activeIntegrations && readKindSetting(config, 'startup').enabled,
     hasPage: () => registry.deliveryPages().some((page) => page.streams > 0),
@@ -385,6 +415,7 @@ async function assemble(
         clickReady: page.clickReady,
       })),
       nativeFallbackBlocked: nativeFallbackBlocked(),
+      ...(windowRaiser.last === undefined ? {} : { lastWindowRaise: windowRaiser.last }),
       native: {
         backend: backend?.kind ?? 'none',
         available: native.state === 'ready',
@@ -412,7 +443,13 @@ async function assemble(
     'startup-report': createStartupReportHandler(startupReporter),
     'chatgpt-relogin-report': createChatGptReloginReportHandler(chatGptRelogin),
     raise: createRaiseHandler({
-      raiseWindow: () => windowRaiser.raise(),
+      enabled: () => config.browser,
+      raiseWindow: (eligible) => {
+        // A local renderer click already chose its own target. It may share
+        // the OS restore with a native click but must not inherit its target.
+        if (eligible()) activator.cancelPending()
+        return windowRaiser.raise(eligible)
+      },
       runtime,
       limiter: raiseLimiter,
       now,
@@ -449,6 +486,7 @@ async function assemble(
       },
     }),
     click: createClickHandler({
+      blocked: nativeActionBlocked,
       token,
       deepLink,
       limiter: clickLimiter,
@@ -470,17 +508,8 @@ async function assemble(
       limiter: ackLimiter,
       now,
       logger,
-      isIssuedDelivery: (deliveryId) => issuedDeliveries.has(deliveryId),
-      onAck: (ack) => {
-        recordClick({
-          clickId: ack.clickId,
-          entry: ack.entry,
-          result: ack.result,
-          targetKind: ack.targetKind ?? targetKindOfDetail(ack.detail),
-          pageId: null,
-          atMs: now(),
-        })
-      },
+      issued: issuedDeliveries,
+      onAck: recordClick,
     }),
   }
 

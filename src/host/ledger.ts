@@ -9,7 +9,8 @@
  * notification body is ever stored. The in-memory tail powers `/status`.
  */
 
-import { lstat, mkdir, rename, writeFile } from 'node:fs/promises'
+import { constants, type Stats } from 'node:fs'
+import { lstat, mkdir, open, rename, writeFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
 import type { ClickEntry, RecentClick } from '../shared/contract.ts'
 import type { TargetKind } from '../shared/target.ts'
@@ -45,6 +46,7 @@ const DEFAULT_MAX_BYTES = 1024 * 1024
 const DEFAULT_ROTATIONS = 5
 const DEFAULT_RECENT = 10
 const DEFAULT_PENDING = 64
+const ROW_TIMEOUT_MS = 500
 const DEFAULT_FLUSH_TIMEOUT_MS = 500
 
 interface PendingRecord {
@@ -67,11 +69,11 @@ export class ClickLedger {
   private readonly flushTimeoutMs: number
   private readonly recentRows: ClickRecord[] = []
   private readonly waiting: PendingRecord[] = []
-  private readonly shutdown = new AbortController()
+  private io = new AbortController()
+  private rowDeadline: NodeJS.Timeout | undefined
   private active: PendingRecord | undefined
   private draining: Promise<void> | undefined
   private flushing: Promise<void> | undefined
-  private directoryReady = false
   private closed = false
   private droppedRecords = 0
 
@@ -98,7 +100,7 @@ export class ClickLedger {
     this.recentRows.push(snapshot)
     if (this.recentRows.length > this.maxRecent) this.recentRows.shift()
     const pending = this.waiting.length + Number(this.active !== undefined)
-    if (!this.persist || this.closed || pending >= this.maxPending)
+    if (!this.persist || this.closed || this.io.signal.aborted || pending >= this.maxPending)
       return Promise.resolve(this.drop())
 
     const line = Buffer.from(`${JSON.stringify(snapshot)}\n`, 'utf8')
@@ -118,7 +120,7 @@ export class ClickLedger {
   flush(): Promise<void> {
     this.closed = true
     if (this.flushing !== undefined) return this.flushing
-    if (this.draining === undefined) return Promise.resolve()
+    if (this.draining === undefined || this.io.signal.aborted) return Promise.resolve()
     let timer: NodeJS.Timeout | undefined
     const deadline = new Promise<void>((resolve) => {
       timer = setTimeout(() => {
@@ -149,7 +151,8 @@ export class ClickLedger {
   }
 
   private abandonPending(): void {
-    this.shutdown.abort()
+    clearTimeout(this.rowDeadline)
+    this.io.abort()
     this.active?.resolve(this.drop())
     this.active = undefined
     for (const record of this.waiting.splice(0)) record.resolve(this.drop())
@@ -158,58 +161,102 @@ export class ClickLedger {
   private async writePending(): Promise<void> {
     for (let record = this.waiting.shift(); record !== undefined; record = this.waiting.shift()) {
       this.active = record
+      this.rowDeadline = setTimeout(() => this.abandonPending(), ROW_TIMEOUT_MS)
+      this.rowDeadline.unref?.()
       let written = false
       try {
         await this.writeRow(record.line)
         written = true
-      } catch (error) {
-        if (isMissing(error)) this.directoryReady = false
+      } catch {
+        // Keep the in-memory row and account for the failed write below.
+      } finally {
+        clearTimeout(this.rowDeadline)
+        this.rowDeadline = undefined
       }
-      // A disposal deadline may have already resolved this caller and dropped its row.
+      // A deadline may have already resolved this caller and dropped its row.
       if (this.active === record) {
         this.active = undefined
         record.resolve(written || this.drop())
       }
     }
+    // Some filesystem calls cannot be cancelled. Allow a new writer only
+    // once the previous call has returned and its handle has been closed.
+    if (this.io.signal.aborted && !this.closed) this.io = new AbortController()
     this.draining = undefined
   }
 
   private async writeRow(line: Buffer): Promise<void> {
-    const { signal } = this.shutdown
+    const { signal } = this.io
     signal.throwIfAborted()
-    if (!this.directoryReady) {
-      await mkdir(dirname(this.path), { recursive: true, mode: 0o700 })
-      this.directoryReady = true
-    }
-    signal.throwIfAborted()
-    await this.rotateIfNeeded(line.byteLength)
-    signal.throwIfAborted()
-    await writeFile(this.path, line, { flag: 'a', mode: 0o600, signal })
-  }
-
-  private async rotateIfNeeded(nextBytes: number): Promise<void> {
     const current = await lstat(this.path).catch((error: unknown) => {
       if (isMissing(error)) return undefined
       throw error
     })
-    if (current === undefined) return
-    if (!current.isFile()) throw new Error('click ledger is not a regular file')
-    if (current.size + nextBytes <= this.maxBytes) return
-    if (this.rotations < 1) throw new Error('click ledger rotation is unavailable')
+    signal.throwIfAborted()
+    if (current === undefined) {
+      await mkdir(dirname(this.path), { recursive: true, mode: 0o700 })
+    } else {
+      if (!current.isFile() || current.nlink !== 1) throw new Error('invalid click ledger')
+      if (current.size + line.byteLength <= this.maxBytes && (await this.appendRow(current, line)))
+        return
+      await this.rotate(current)
+    }
+    signal.throwIfAborted()
+    // Only create a new file here. Never follow a replacement after rotation.
+    await writeFile(this.path, line, { flag: 'ax', mode: 0o600, signal })
+  }
+
+  /** Rotate a torn last line intact, so the next diagnostic stays independently readable. */
+  private async appendRow(current: Stats, line: Buffer): Promise<boolean> {
+    const flags = constants.O_RDWR | constants.O_APPEND | (constants.O_NOFOLLOW ?? 0)
+    const handle = await open(this.path, flags)
+    try {
+      const file = await handle.stat()
+      if (
+        !file.isFile() ||
+        file.nlink !== 1 ||
+        file.dev !== current.dev ||
+        file.ino !== current.ino ||
+        file.size !== current.size
+      ) {
+        throw new Error('click ledger changed before append')
+      }
+      const { signal } = this.io
+      signal.throwIfAborted()
+      if (file.size > 0) {
+        const tail = Buffer.alloc(1)
+        const { bytesRead } = await handle.read(tail, 0, 1, file.size - 1)
+        if (bytesRead !== 1) throw new Error('unreadable click ledger tail')
+        if (tail[0] !== 0x0a) return false
+      }
+      signal.throwIfAborted()
+      await handle.writeFile(line, { signal })
+      return true
+    } finally {
+      await handle.close()
+    }
+  }
+
+  private async rotate(current: Stats): Promise<void> {
+    if (!Number.isSafeInteger(this.rotations) || this.rotations < 1)
+      throw new Error('click ledger rotation is unavailable')
     for (let index = this.rotations; index >= 1; index -= 1) {
-      this.shutdown.signal.throwIfAborted()
+      this.io.signal.throwIfAborted()
       const from = index === 1 ? this.path : `${this.path}.${String(index - 1)}`
       const to = `${this.path}.${String(index)}`
       try {
+        const file = await lstat(from)
+        if (!file.isFile() || file.nlink !== 1) throw new Error('invalid click ledger rotation')
+        if (
+          index === 1 &&
+          (file.dev !== current.dev || file.ino !== current.ino || file.size !== current.size)
+        )
+          throw new Error('click ledger changed before rotation')
+        this.io.signal.throwIfAborted()
         await rename(from, to)
       } catch (error) {
         if (index === 1 || !isMissing(error)) throw error
       }
     }
   }
-}
-
-/** Map free-form ack detail to a target kind without trusting its text. */
-export function targetKindOfDetail(detail: string | undefined): TargetKind {
-  return detail === 'session' || detail === 'page' || detail === 'url' ? detail : 'none'
 }
