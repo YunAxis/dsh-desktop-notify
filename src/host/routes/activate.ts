@@ -10,18 +10,20 @@
  * `dsh://open` carries no session parameter.
  */
 
-import type { AckResult, Runtime } from '../../shared/contract.ts'
+import type { Runtime } from '../../shared/contract.ts'
 import type { Activator } from '../activator.ts'
 import type { WebRouteLike } from '../dsh.ts'
 import type { ClickRecord } from '../ledger.ts'
 import type { RateLimiter } from '../rate-limit.ts'
 import type { TokenService } from '../token.ts'
-import { readToken, rejectRateLimited, rejectToken, remoteKey } from './admission.ts'
-import { sendJson, sendProblem } from './http.ts'
+import { claimClick, readToken } from './admission.ts'
+import { isDirectHostRequest, isSameOrigin, sendJson, sendProblem } from './http.ts'
 
 /** Dependencies of the activate route. */
 export interface ActivateRouteDeps {
   readonly token: TokenService
+  readonly blocked?: () => boolean
+  readonly lookupAction?: (ticket: string) => string | undefined
   readonly activator: Activator
   readonly limiter: RateLimiter
   readonly runtime: () => Runtime
@@ -36,40 +38,25 @@ export function createActivateHandler(deps: ActivateRouteDeps): WebRouteLike['ha
     // The forwarder sends no meaningful body; drain it so the socket can be
     // reused instead of waiting for the client to finish writing.
     req.resume()
+    if (!isDirectHostRequest(req) || !isSameOrigin(req) || deps.blocked?.()) {
+      sendProblem(res, 'forbidden', '原生通知激活已关闭或不符合本机访问条件。', '/dnotify/activate')
+      return
+    }
     const raw = readToken(req)
     if (raw === null) {
       sendProblem(res, 'token-invalid', '缺少通知令牌。', '/dnotify/activate')
       return
     }
-    // Verify without consuming first. Malformed, expired or foreign tokens
-    // share the address bucket; a well-formed token is governed by its own
-    // per-jti budget. That budget is checked before the first persistent write
-    // so a rate-limited attempt leaves no consumed or released journal entry.
-    const verified = deps.token.verify(raw)
-    if (!verified.ok) {
-      const decision = deps.limiter.take(remoteKey(req), deps.now())
-      if (!decision.allowed) {
-        rejectRateLimited(res, decision, '/dnotify/activate')
-        return
-      }
-      rejectToken(res, verified, '/dnotify/activate')
-      return
-    }
-    // A no-effect attempt returns the reservation, so the same capability can
-    // be presented again. Cap that retry loop per token without sharing the
-    // address bucket that failed attempts use.
-    const tokenBudget = deps.limiter.take(`token:${verified.claims.jti}`, deps.now())
-    if (!tokenBudget.allowed) {
-      rejectRateLimited(res, tokenBudget, '/dnotify/activate')
-      return
-    }
-    // Verification and reservation happen atomically here; a lost race or a
-    // full journal is rejected without writing anything back.
-    const claimed = deps.token.consume(raw)
-    if (!claimed.ok) {
-      rejectToken(res, claimed, '/dnotify/activate')
-      return
-    }
+    // A desktop action is only a lookup key. The signed capability owns the
+    // retry budget and reservation; an unknown ticket is an invalid request.
+    // Only tokens issued before purpose binding can arrive as raw capabilities.
+    const ticket = raw.startsWith('ddnw1.')
+    const entrance = ticket ? 'windows-desktop' : 'legacy'
+    const capability = ticket
+      ? (deps.runtime() === 'desktop' && deps.lookupAction?.(raw)) || ''
+      : raw
+    const claimed = claimClick(req, res, deps, '/dnotify/activate', capability, entrance)
+    if (!claimed) return
     // Single-use: reserve the token before the forwarder can cause a launch or
     // a delivery, and return the reservation when nothing was reached.
     const release = (): void => {
@@ -85,7 +72,7 @@ export function createActivateHandler(deps: ActivateRouteDeps): WebRouteLike['ha
       sendProblem(res, 'internal', '打开目标失败，详情见宿主日志。', '/dnotify/activate')
       return
     }
-    const record = (result: AckResult, pageId: string | null = null): void => {
+    const record = (result: ClickRecord['result'], pageId: string | null = null): void => {
       deps.recordClick?.({
         clickId: outcome.clickId,
         entry: 'protocol',
@@ -102,7 +89,7 @@ export function createActivateHandler(deps: ActivateRouteDeps): WebRouteLike['ha
         sendJson(res, 200, { plan: 'ignored' })
         return
       case 'delivered':
-        record('navigated', outcome.pageId)
+        record('dispatched', outcome.pageId)
         sendJson(res, 200, {
           plan: outcome.focused ? 'focused' : 'delivered',
           delivered: true,

@@ -18,46 +18,64 @@
 
 import { decideLane, type NativeReason } from '../domain/lane.ts'
 import type { NotificationIntent } from '../domain/notification.ts'
+import type { DeliveryPage } from '../domain/page-selection.ts'
 import type { Delivery, Runtime } from '../shared/contract.ts'
 import { type DeliveryId, makeDeliveryId } from '../shared/ids.ts'
-import { CHATGPT_RELOGIN_KIND, EXTERNAL_KIND, type SilenceMode } from '../shared/kinds.ts'
-import type { ClickTarget } from '../shared/target.ts'
-import { type PluginConfig, readKindSetting } from './config.ts'
+import { isLoopbackHttpOrigin } from './advertised-origin.ts'
+import type { PluginConfig } from './config.ts'
+import {
+  canFlushBrowser,
+  displayBody,
+  type NativeRefusal,
+  type NotifyOptions,
+  recheckNative,
+  sessionIdOf,
+  settingFor,
+} from './delivery-policy.ts'
 import { DESKTOP_OPEN_URL } from './desktop.ts'
+import type { createDesktopActions } from './desktop-actions.ts'
 import type { LoggerLike } from './dsh.ts'
 import type { DeepLink } from './entry-url.ts'
+import type { BrowserRecipient } from './issued-deliveries.ts'
 import type { Metrics } from './metrics.ts'
 import type { BackendResult, NotificationBackend, NotificationItem } from './native/backend.ts'
+import { bindNativeJump } from './native-jump.ts'
 import { isInconclusiveProbe } from './native-readiness.ts'
 import type { PageRegistry } from './page-registry.ts'
 import type { SseHub } from './sse-channel.ts'
 import type { TokenService } from './token.ts'
+
+export type { NotifyOptions } from './delivery-policy.ts'
 
 /** The native channel as the notifier sees it. */
 export interface NativePort {
   readonly backend: NotificationBackend | null
   /** Whether the current deployment or earlier remote traffic blocks native fallback. */
   fallbackBlocked(): boolean
+  /** After a failed native show, keep a usable desktop page for the next event. */
+  preferDesktop?(): boolean
   /** Read or perform the delivery probe, independently of show observations. */
   ensureAvailable(): Promise<BackendResult>
   /** Show once and record what the backend actually reported. */
-  show(item: NotificationItem): Promise<BackendResult>
+  show: NotificationBackend['show']
 }
 
 /** Dependencies of the notifier. */
 export interface NotifierDeps {
   readonly isDisposed?: () => boolean
+  readonly desktop?: {
+    issue(
+      target: Extract<NotificationIntent['target'], { kind: 'session' }>,
+    ): Promise<string | null>
+    discard(ticket: string): Promise<void>
+  }
+  readonly desktopActions?: Pick<ReturnType<typeof createDesktopActions>, 'issue' | 'forget'>
   readonly registry: PageRegistry
   readonly hub: SseHub
   readonly token: TokenService
   readonly deepLink: DeepLink
   readonly metrics: Metrics
   readonly native: NativePort
-  /** Only the local Windows desktop composition owns this port. */
-  readonly desktop?: {
-    issue(target: Extract<ClickTarget, { kind: 'session' }>): Promise<string | null>
-    discard(ticket: string): Promise<void>
-  }
   readonly config: PluginConfig
   readonly now: () => number
   readonly log: LoggerLike
@@ -67,15 +85,7 @@ export interface NotifierDeps {
   readonly iconPath?: string | null
   readonly makeDeliveryId?: () => DeliveryId
   /** Called when a browser delivery frame is actually written, for ack issuance tracking. */
-  readonly onBrowserDelivered?: (deliveryId: DeliveryId) => void
-}
-
-/** Per-call lane overrides. The external API uses both fields. */
-export interface NotifyOptions {
-  /** Override the silence policy for this call. */
-  readonly silence?: SilenceMode
-  /** Skip per-kind settings; external pushes have no DSH event row. */
-  readonly skipKindSetting?: boolean
+  readonly onBrowserDelivered?: (deliveryId: DeliveryId, recipient: BrowserRecipient) => void
 }
 
 /** What one intent produced. */
@@ -93,57 +103,26 @@ export interface Notifier {
   enqueue(intent: NotificationIntent, options?: NotifyOptions): NotifyOutcome
 }
 
-interface EffectiveSetting {
-  readonly enabled: boolean
-  readonly silence: SilenceMode
-}
-
 interface PreparedDelivery {
   readonly deliveryId: DeliveryId
   readonly tag: string
   readonly createdAtMs: number
 }
 
-/**
- * What one intent resolved to: a final outcome, or an item the caller must
- * show on the native channel itself.
- */
-type Resolution =
-  | { readonly kind: 'done'; readonly outcome: NotifyOutcome }
-  | { readonly kind: 'desktop'; readonly target: Extract<ClickTarget, { kind: 'session' }> }
-  | {
-      readonly kind: 'native'
-      readonly intent: NotificationIntent
-      readonly item: NotificationItem
-      readonly backend: NotificationBackend
-      readonly laneReason: NativeReason | 'desktop-session'
-    }
-
-function sessionIdOf(target: ClickTarget): string | null {
-  return target.kind === 'session' ? target.sessionId : null
+/** A candidate has not yet consumed capacity or allocated a delivery ID. */
+interface NativeCandidate {
+  readonly kind: 'native'
+  readonly intent: NotificationIntent
+  readonly backend: NotificationBackend
+  readonly laneReason: NativeReason | 'desktop-session'
 }
 
-function settingFor(
-  config: PluginConfig,
-  intent: NotificationIntent,
-  options: NotifyOptions | undefined,
-): EffectiveSetting {
-  if (intent.kind === CHATGPT_RELOGIN_KIND) {
-    return { enabled: config.activeIntegrations, silence: 'never' }
-  }
-  if (intent.kind === EXTERNAL_KIND) {
-    // External pushes arrive only through the service, which always skips the
-    // kind gate; the user's API switch still governs. A stray external intent
-    // without the skip flag is treated as disabled rather than delivered
-    // without a user-visible switch.
-    return options?.skipKindSetting === true && config.api
-      ? { enabled: true, silence: options.silence ?? 'session' }
-      : { enabled: false, silence: 'never' }
-  }
-  if (options?.skipKindSetting === true) {
-    return { enabled: true, silence: options.silence ?? 'session' }
-  }
-  return readKindSetting(config, intent.kind)
+type Resolution = { readonly kind: 'done'; readonly outcome: NotifyOutcome } | NativeCandidate
+
+interface ProbedDelivery {
+  readonly desktopTicket?: string
+  readonly prepared: PreparedDelivery
+  readonly probe: BackendResult
 }
 
 function prepare(deps: NotifierDeps): PreparedDelivery {
@@ -156,18 +135,18 @@ function prepare(deps: NotifierDeps): PreparedDelivery {
 }
 
 function nativeItem(
+  deps: NotifierDeps,
   intent: NotificationIntent,
   prepared: PreparedDelivery,
   activationUrl: string | null,
-  iconPath: string | null | undefined,
 ): NotificationItem {
   return {
     deliveryId: prepared.deliveryId,
     title: intent.title,
-    body: intent.body,
+    body: displayBody(deps.config, intent),
     tag: prepared.tag,
     activationUrl,
-    iconPath: iconPath ?? null,
+    iconPath: deps.iconPath ?? null,
     targetKind: intent.target.kind,
     createdAtMs: prepared.createdAtMs,
   }
@@ -177,79 +156,134 @@ function activationUrlFor(
   deps: NotifierDeps,
   intent: NotificationIntent,
   backend: NotificationBackend,
+  runtime: Runtime,
 ): string | null {
-  // A Windows Desktop toast must not open the default browser. The shell's
-  // only registered entrance is `dsh://open`; a durable session has already
-  // taken the separate ticket path before this legacy fallback. When the
-  // entrance is known to be missing the toast still displays without one:
-  // a launch that cannot work only pretends the click is alive.
-  if (deps.runtime() === 'desktop' && backend.kind === 'win32-toast') {
-    return backend.launchStatus?.() === 'unavailable' ? null : DESKTOP_OPEN_URL
+  if (intent.target.kind === 'none' || backend.kind === 'macos-osascript') return null
+  if (backend.kind === 'linux-dbus' && backend.clickStatus?.() === 'unsupported') return null
+  if (runtime === 'desktop' && backend.kind === 'win32-toast') {
+    const fallback = backend.launchStatus?.() === 'unavailable' ? null : DESKTOP_OPEN_URL
+    if (
+      intent.target.kind === 'url' ||
+      !deps.desktopActions ||
+      backend.clickStatus?.() === 'unsupported' ||
+      (intent.target.kind === 'page' && intent.target.page === 'settings-plugins')
+    )
+      return fallback
+    try {
+      return deps.desktopActions.issue(deps.origin(), intent.target) ?? fallback
+    } catch {
+      return fallback
+    }
   }
-  const token = deps.token.issue(intent.target)
-  return `${deps.origin().replace(/\/+$/, '')}/dnotify/activate?t=${encodeURIComponent(token)}`
+  // A listener can rebind while the signing service still has its first
+  // audience. Keep the notification display-only in that case.
+  const origin = deps.origin()
+  if (origin !== deps.token.audience || new URL(origin).origin !== origin) return null
+  const purpose =
+    backend.kind === 'linux-dbus'
+      ? runtime === 'desktop'
+        ? 'linux-desktop'
+        : 'linux-web'
+      : 'windows-web'
+  const token = deps.token.issue(intent.target, undefined, purpose)
+  return `${origin}/dnotify/activate?t=${encodeURIComponent(token)}`
+}
+
+function refused(
+  deps: NotifierDeps,
+  intent: NotificationIntent,
+  result: NativeRefusal,
+): NotifyOutcome {
+  if (result.lane === 'native') {
+    deps.metrics.increment('dropped')
+    deps.log.debug({ kind: intent.kind, reason: result.reason }, 'delivery.native-dropped')
+  }
+  return result
 }
 
 async function showNative(
   deps: NotifierDeps,
-  intent: NotificationIntent,
-  item: NotificationItem,
-  backend: NotificationBackend,
-  laneReason: NativeReason | 'desktop-session',
+  delivery: NativeCandidate,
+  { prepared, probe, desktopTicket }: ProbedDelivery,
   options: NotifyOptions | undefined,
-): Promise<BackendResult> {
-  // Durable sessions already probed their own identity, not the legacy AUMID.
-  const probe = item.desktopTicket ? { ok: true as const } : await deps.native.ensureAvailable()
-  // A shared probe may outlive the plugin or the user's permission to send.
-  if (deps.isDisposed?.()) {
-    deps.metrics.increment('dropped')
-    return { ok: false, reason: 'unloaded' }
-  }
-  if (!settingFor(deps.config, intent, options).enabled) {
-    deps.metrics.increment('dropped')
-    return { ok: false, reason: 'kind-disabled' }
-  }
-  if (deps.native.fallbackBlocked()) {
-    deps.metrics.increment('dropped')
-    deps.log.debug(
-      { kind: intent.kind, reason: 'remote-native-blocked' },
-      'delivery.native-dropped',
-    )
-    return { ok: false, reason: 'remote-native-blocked' }
-  }
-  if (!deps.config.native) {
-    deps.metrics.increment('dropped')
-    deps.log.debug({ kind: intent.kind, reason: 'native-disabled' }, 'delivery.native-dropped')
-    return { ok: false, reason: 'native-disabled' }
-  }
+): Promise<NotifyOutcome> {
+  const { intent, backend, laneReason } = delivery
   if (!probe.ok) {
     // An inconclusive Windows probe permits one show for this intent. An OS
     // setting, registration, or helper failure is not retried as a show.
     if (!isInconclusiveProbe(backend, probe.reason)) {
       deps.metrics.increment('dropped')
       deps.log.warn({ reason: probe.reason, lane: laneReason }, 'delivery.native-disabled')
-      return { ok: false, reason: 'unavailable' }
+      return { lane: 'native', delivered: false, reason: 'unavailable' }
     }
     deps.log.warn({ reason: probe.reason, lane: laneReason }, 'delivery.native-probe-failed')
   }
-  // The first Windows probe is what learns whether `dsh://` exists. The item
-  // was assembled before that probe, so re-read the status here and drop a
-  // now-known-dead launch target without dropping the toast itself.
-  const shownItem =
-    deps.runtime() === 'desktop' &&
+  let activationUrl: string | null
+  const runtime = deps.runtime()
+  try {
+    activationUrl = desktopTicket ? null : activationUrlFor(deps, intent, backend, runtime)
+  } catch {
+    deps.metrics.increment('dropped')
+    deps.log.warn({ reason: 'origin-unavailable' }, 'delivery.native-failed')
+    return { lane: 'native', delivered: false, reason: 'origin-unavailable' }
+  }
+  const jump =
     backend.kind === 'win32-toast' &&
-    item.activationUrl === DESKTOP_OPEN_URL &&
-    backend.launchStatus?.() === 'unavailable'
-      ? { ...item, activationUrl: null }
-      : item
-  const result = await deps.native.show(shownItem)
+    runtime === 'web' &&
+    activationUrl &&
+    deps.config.experimentalNativeJump === true &&
+    isLoopbackHttpOrigin(activationUrl)
+      ? bindNativeJump(
+          deps.registry,
+          deps.hub,
+          intent.target,
+          () =>
+            deps.config.experimentalNativeJump === true &&
+            deps.runtime() === runtime &&
+            deps.token.audience === deps.origin() &&
+            recheckNative(deps, intent, options) === null,
+          deps.now,
+        )
+      : undefined
+  const item = {
+    ...nativeItem(deps, intent, prepared, activationUrl),
+    ...(jump ? { nativeJump: jump } : {}),
+    ...(desktopTicket ? { desktopTicket } : {}),
+  }
+  // Platform setup and process admission can both outlive the eligibility
+  // check performed after probing. Only the backend knows the last safe instant.
+  let withdrawal: NativeRefusal | null = null
+  const refresh = (): string | null => {
+    withdrawal = recheckNative(deps, intent, options)
+    if (
+      withdrawal === null &&
+      ((desktopTicket && deps.runtime() !== 'desktop') ||
+        (activationUrl !== null &&
+          (deps.runtime() !== runtime ||
+            (activationUrl !== DESKTOP_OPEN_URL && deps.origin() !== deps.token.audience))))
+    ) {
+      withdrawal = { lane: 'native', delivered: false, reason: 'activation-changed' }
+    }
+    return withdrawal === null ? displayBody(deps.config, intent) : null
+  }
+  let result: BackendResult
+  try {
+    result = await deps.native.show(item, refresh)
+  } catch {
+    result = { ok: false, reason: 'show-failed' }
+  }
+  // Registration status is shared and another toast may already have changed it.
+  if (activationUrl?.startsWith('dsh-notify:') && (!result.ok || !result.actionAttached)) {
+    deps.desktopActions?.forget(activationUrl)
+  }
   if (!result.ok) {
+    if (withdrawal) return refused(deps, intent, withdrawal)
     deps.metrics.increment('dropped')
     deps.log.warn(
       { deliveryId: item.deliveryId, reason: result.reason, lane: laneReason },
       'delivery.native-failed',
     )
-    return { ok: false, reason: result.reason }
+    return { lane: 'native', delivered: false, reason: result.reason }
   }
   deps.metrics.increment('deliveries')
   deps.metrics.increment('native')
@@ -259,7 +293,7 @@ async function showNative(
     { deliveryId: item.deliveryId, backend: backend.kind, kind: intent.kind, lane: laneReason },
     'delivery.native',
   )
-  return { ok: true }
+  return { lane: 'native', delivered: true }
 }
 
 /**
@@ -272,8 +306,10 @@ function sendBrowser(
   deps: NotifierDeps,
   intent: NotificationIntent,
   prepared: PreparedDelivery,
-  pageId: string,
+  selected: DeliveryPage,
+  options: NotifyOptions | undefined,
 ): NotifyOutcome {
+  const { pageId } = selected
   let deepLink: string
   try {
     // The page that receives this delivery already holds a session; putting
@@ -289,23 +325,21 @@ function sendBrowser(
     deliveryId: prepared.deliveryId,
     target: intent.target,
     title: intent.title,
-    body: intent.body,
+    body: displayBody(deps.config, intent),
     tag: prepared.tag,
     createdAtMs: prepared.createdAtMs,
     deepLink,
   }
   deps.log.debug({ lane: 'browser', pageId, kind: intent.kind }, 'lane.decided')
-  // Issuance follows the actual response write, not merely acceptance into a
-  // backpressure queue: a frame dropped before a drain was never delivered and
-  // must not make its delivery id eligible for acks.
-  const onWritten = (): void => {
-    try {
-      deps.onBrowserDelivered?.(prepared.deliveryId)
-    } catch {
-      // Ack issuance tracking is diagnostic and must not undo a sent delivery.
-    }
-  }
-  const sendResult = deps.hub.sendDelivery(pageId, delivery, onWritten)
+  const sendResult = deps.hub.sendDelivery(pageId, delivery, {
+    onWritten: () =>
+      deps.onBrowserDelivered?.(prepared.deliveryId, { pageId, targetKind: delivery.target.kind }),
+    refresh: () => {
+      if (!canFlushBrowser(deps, intent, options, selected)) return null
+      const body = displayBody(deps.config, intent)
+      return body === delivery.body ? delivery : { ...delivery, body }
+    },
+  })
   if (sendResult !== 'sent') {
     const reason =
       sendResult === 'missing'
@@ -326,18 +360,22 @@ function sendBrowser(
   return { lane: 'browser', delivered: true }
 }
 
-/**
- * Decide one intent's lane.
- *
- * Everything up to the native show happens here, once: the browser lane is
- * delivered, and every refusal returns an outcome. A native result leaves the
- * show to the caller, because `notify()` awaits it while `enqueue()` does not.
- */
+/** Only a Linux default action is a body click. A Windows button is not a substitute. */
+function preferDesktop(deps: NotifierDeps, probe?: BackendResult): boolean {
+  const { backend } = deps.native
+  if (!deps.config.native || backend?.kind !== 'linux-dbus' || probe?.ok === false) return false
+  if (deps.native.preferDesktop?.() === false) return false
+  const click = backend.clickStatus?.()
+  return click === 'ready' || (click === 'pending' && probe === undefined)
+}
+
+/** A desktop candidate is provisional until its on-demand probe completes. */
 function resolve(
   deps: NotifierDeps,
   intent: NotificationIntent,
   options: NotifyOptions | undefined,
-  desktopTicket?: string | null,
+  afterProbe?: ProbedDelivery,
+  skipDesktop = false,
 ): Resolution {
   if (deps.isDisposed?.()) {
     return { kind: 'done', outcome: { lane: 'silent', delivered: false, reason: 'unloaded' } }
@@ -350,8 +388,11 @@ function resolve(
       outcome: { lane: 'silent', delivered: false, reason: 'kind-disabled' },
     }
   }
+  const runtime = deps.runtime()
   const lane = decideLane({
-    runtime: deps.runtime(),
+    runtime,
+    preferDesktopNative:
+      runtime === 'desktop' && deps.config.browser && preferDesktop(deps, afterProbe?.probe),
     sessionId: sessionIdOf(intent.target),
     ...(intent.sessionIds === undefined ? {} : { sessionIds: intent.sessionIds }),
     mode: setting.silence,
@@ -375,36 +416,30 @@ function resolve(
     return { kind: 'done', outcome: { lane: 'browser', delivered: false, reason: lane.reason } }
   }
 
-  const backend = deps.native.backend
+  // Only a verified Desktop host can replace its own page notification.
   if (
-    desktopTicket !== null &&
+    !skipDesktop &&
+    !afterProbe &&
     deps.desktop &&
-    intent.target.kind === 'session' &&
-    deps.runtime() === 'desktop' &&
+    runtime === 'desktop' &&
     deps.config.native &&
-    backend?.kind === 'win32-toast' &&
-    (lane.kind === 'native' ||
-      deps.registry.nativeDesktopPages().some((page) => page.pageId === lane.pageId)) &&
+    intent.target.kind === 'session' &&
+    deps.native.backend?.kind === 'win32-toast' &&
+    (lane.kind === 'native' || lane.page.hostDesktop) &&
     !deps.native.fallbackBlocked()
   ) {
-    if (desktopTicket === undefined) return { kind: 'desktop', target: intent.target }
-    const item = nativeItem(intent, prepare(deps), null, deps.iconPath)
+    return { kind: 'native', intent, backend: deps.native.backend, laneReason: 'desktop-session' }
+  }
+  if (lane.kind === 'browser') {
     return {
-      kind: 'native',
-      intent,
-      item: { ...item, desktopTicket },
-      backend,
-      laneReason: 'desktop-session',
+      kind: 'done',
+      outcome: sendBrowser(deps, intent, afterProbe?.prepared ?? prepare(deps), lane.page, options),
     }
   }
 
-  const prepared = prepare(deps)
-
-  if (lane.kind === 'browser') {
-    return { kind: 'done', outcome: sendBrowser(deps, intent, prepared, lane.pageId) }
+  if (lane.reason !== 'desktop-actions' || afterProbe !== undefined) {
+    deps.log.debug({ lane: 'native', reason: lane.reason, kind: intent.kind }, 'lane.decided')
   }
-
-  deps.log.debug({ lane: 'native', reason: lane.reason, kind: intent.kind }, 'lane.decided')
   if (!deps.config.native) {
     deps.metrics.increment('dropped')
     deps.log.warn({ reason: 'native-disabled' }, 'delivery.native-disabled')
@@ -413,6 +448,7 @@ function resolve(
       outcome: { lane: 'native', delivered: false, reason: 'native-disabled' },
     }
   }
+  const backend = deps.native.backend
   if (backend === null) {
     deps.metrics.increment('dropped')
     deps.log.warn({ reason: 'backend-missing' }, 'delivery.native-disabled')
@@ -422,85 +458,116 @@ function resolve(
     }
   }
 
-  let activationUrl: string | null = null
-  if (intent.target.kind !== 'none') {
-    try {
-      activationUrl = activationUrlFor(deps, intent, backend)
-    } catch {
-      deps.metrics.increment('dropped')
-      deps.log.warn({ reason: 'origin-unavailable' }, 'delivery.native-failed')
-      return {
-        kind: 'done',
-        outcome: { lane: 'native', delivered: false, reason: 'origin-unavailable' },
-      }
-    }
+  return {
+    kind: 'native',
+    intent,
+    backend,
+    laneReason: lane.reason,
   }
-
-  const item = nativeItem(intent, prepared, activationUrl, deps.iconPath)
-  return { kind: 'native', intent, item, backend, laneReason: lane.reason }
 }
 
-/** Re-evaluate focus, preferences and locality after asynchronous preparation.
- * A legacy lane can be selected only before attempting the first OS show. */
-async function deliver(
+/** Re-select only before the first display attempt: never spill a failed show to another lane. */
+async function deliverNative(
   deps: NotifierDeps,
-  intent: NotificationIntent,
-  initial: Exclude<Resolution, { kind: 'done' }>,
+  candidate: NativeCandidate,
+  prepared: PreparedDelivery,
   options: NotifyOptions | undefined,
 ): Promise<NotifyOutcome> {
-  let resolved: Resolution = initial
-  if (initial.kind === 'desktop') {
+  if (
+    candidate.laneReason === 'desktop-session' &&
+    candidate.intent.target.kind === 'session' &&
+    deps.desktop
+  ) {
     let ticket: string | null = null
     try {
-      ticket = (await deps.desktop?.issue(initial.target)) ?? null
+      ticket = await deps.desktop.issue(candidate.intent.target)
     } catch {
       deps.log.warn({ reason: 'ticket-unavailable' }, 'delivery.desktop-unavailable')
     }
-    resolved = resolve(deps, intent, options, ticket)
-    if (ticket && (resolved.kind !== 'native' || resolved.item.desktopTicket !== ticket)) {
-      await deps.desktop?.discard(ticket)
+    // Setup may race with a new frontmost session, a remote report or an opt-out.
+    // Only a pre-show failure can fall back to another notification lane.
+    const selected = resolve(deps, candidate.intent, options, undefined, !ticket)
+    if (ticket) {
+      let keep = false
+      try {
+        if (selected.kind === 'native' && selected.laneReason === 'desktop-session') {
+          const result = await showNative(
+            deps,
+            selected,
+            { prepared, probe: { ok: true }, desktopTicket: ticket },
+            options,
+          )
+          keep =
+            result.delivered || result.reason === 'toast-timeout' || result.reason === 'show-failed'
+          return result
+        }
+      } finally {
+        if (!keep)
+          await deps.desktop
+            .discard(ticket)
+            .catch(() =>
+              deps.log.warn({ reason: 'discard-failed' }, 'delivery.desktop-unavailable'),
+            )
+      }
     }
-    if (resolved.kind === 'done') return resolved.outcome
+    if (selected.kind === 'done') return selected.outcome
+    candidate = selected
   }
-  if (resolved.kind !== 'native') throw new Error('unresolved notification')
-  const shown = await showNative(
-    deps,
-    intent,
-    resolved.item,
-    resolved.backend,
-    resolved.laneReason,
-    options,
-  )
-  return shown.ok
-    ? { lane: 'native', delivered: true }
-    : { lane: 'native', delivered: false, reason: shown.reason }
+  const afterProbe = { prepared, probe: await deps.native.ensureAvailable() }
+  let delivery = candidate
+  if (candidate.laneReason === 'desktop-actions') {
+    const resolved = resolve(deps, candidate.intent, options, afterProbe)
+    if (resolved.kind === 'done') return resolved.outcome
+    delivery = resolved
+  } else {
+    const refusal = recheckNative(deps, candidate.intent, options)
+    if (refusal) return refused(deps, candidate.intent, refusal)
+  }
+  return showNative(deps, delivery, afterProbe, options)
 }
 
-/** Build the notifier. */
-export function createNotifier(deps: NotifierDeps): Notifier {
-  return {
-    async notify(intent, options) {
-      const resolved = resolve(deps, intent, options)
-      if (resolved.kind === 'done') return resolved.outcome
-      return deliver(deps, intent, resolved, options)
-    },
+// Covers the shared probe, platform preparation and display together. The
+// platform's own limits can be tighter once preparation has completed.
+const MAX_PENDING_NATIVE = 32
 
-    enqueue(intent, options) {
-      const resolved = resolve(deps, intent, options)
-      if (resolved.kind === 'done') {
-        return { ...resolved.outcome, queued: resolved.outcome.delivered }
-      }
-      void deliver(deps, intent, resolved, options).catch((error: unknown) => {
+/** Both the synchronous API and the event listener use the same admission path. */
+export function createNotifier(deps: NotifierDeps): Notifier {
+  let pending = 0
+  const dispatch = (
+    intent: NotificationIntent,
+    options?: NotifyOptions,
+  ): NotifyOutcome | Promise<NotifyOutcome> => {
+    const resolved = resolve(deps, intent, options)
+    if (resolved.kind === 'done') return resolved.outcome
+    if (pending >= MAX_PENDING_NATIVE) {
+      return refused(deps, intent, { lane: 'native', delivered: false, reason: 'native-busy' })
+    }
+    const prepared = prepare(deps)
+    pending += 1
+    return deliverNative(deps, resolved, prepared, options)
+      .catch((error: unknown): NotifyOutcome => {
         deps.metrics.increment('dropped')
         deps.log.warn(
           {
-            ...(resolved.kind === 'native' ? { deliveryId: resolved.item.deliveryId } : {}),
+            deliveryId: prepared.deliveryId,
             error: error instanceof Error ? error.name : 'unknown',
           },
           'delivery.native-failed',
         )
+        return { lane: 'native', delivered: false, reason: 'internal' }
       })
-      return { lane: 'native', delivered: false, queued: true }
+      .finally(() => {
+        pending -= 1
+      })
+  }
+  return {
+    async notify(intent, options) {
+      return dispatch(intent, options)
+    },
+    enqueue(intent, options) {
+      const result = dispatch(intent, options)
+      if (result instanceof Promise) return { lane: 'native', delivered: false, queued: true }
+      return { ...result, queued: result.delivered }
     },
   }
 }

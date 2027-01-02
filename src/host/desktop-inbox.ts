@@ -6,10 +6,14 @@ import { constants, type FSWatcher, watch } from 'node:fs'
 import { lstat, mkdir, open, opendir, realpath, unlink, writeFile } from 'node:fs/promises'
 import { basename, dirname, join, relative, resolve } from 'node:path'
 import { pickAttachedPage } from '../domain/page-selection.ts'
-import { type AckReport, LIMITS, type NavigateCommand } from '../shared/contract.ts'
+import {
+  type AckReport,
+  type DesktopAck,
+  LIMITS,
+  type NavigateCommand,
+} from '../shared/contract.ts'
 import { type ClickTarget, SESSION_ID_PATTERN } from '../shared/target.ts'
 import type { DeepLink } from './entry-url.ts'
-import type { IssuedDeliveries } from './issued-deliveries.ts'
 import type { ClickRecord } from './ledger.ts'
 import { DESKTOP_HISTORY_MS as HISTORY_MS } from './native/win32-toast-config.ts'
 import type { PageRegistry } from './page-registry.ts'
@@ -26,8 +30,9 @@ interface InboxOptions {
   readonly secret: Uint8Array
   readonly now: () => number
   readonly registry: PageRegistry
-  readonly issued: IssuedDeliveries
+  readonly allowed: () => boolean
   readonly deepLink: DeepLink
+  readonly onFirstDispatch?: () => void
   readonly send: (page: string, command: NavigateCommand) => boolean
   readonly record: (row: ClickRecord) => void
   readonly warn: (reason: string) => void
@@ -46,6 +51,7 @@ interface Pending extends Entry {
   readonly target: SessionTarget
   readonly jti: string
   attempts: number
+  streamSeq: number | undefined
   pageId: string | null
   retryAt: number
 }
@@ -119,15 +125,21 @@ export class DesktopInbox {
   }
 
   async issue(target: SessionTarget): Promise<string> {
-    if (this.closed || this.writing >= 16 || !SESSION_ID_PATTERN.test(target.sessionId)) {
+    if (
+      this.closed ||
+      !this.options.allowed() ||
+      this.writing >= 16 ||
+      !SESSION_ID_PATTERN.test(target.sessionId)
+    ) {
       throw new Error('desktop-issue-refused')
     }
     this.writing++
     try {
       return await this.run(async () => {
         await this.entries('ticket', MAX_HISTORY - 1)
-        if (this.closed || !this.tokens) throw new Error('desktop-closed')
-        const raw = this.tokens.issue(target)
+        if (this.closed || !this.options.allowed() || !this.tokens)
+          throw new Error('desktop-closed')
+        const raw = this.tokens.issue(target, undefined, 'windows-desktop')
         const id = digest(raw)
         await writeFile(join(this.directory, `${id}.ticket`), raw, { flag: 'wx', mode: 0o600 })
         return id
@@ -200,7 +212,7 @@ export class DesktopInbox {
       await handle.close()
     }
     if (`${digest(raw)}.pending` !== entry.name) return
-    const verified = this.tokens?.consume(raw)
+    const verified = this.tokens?.consume(raw, undefined, 'windows-desktop')
     if (!verified?.ok || verified.target.kind !== 'session') return
     return {
       ...entry,
@@ -210,6 +222,7 @@ export class DesktopInbox {
       target: verified.target,
       attempts: 0,
       pageId: null,
+      streamSeq: undefined,
       retryAt: 0,
     }
   }
@@ -219,6 +232,11 @@ export class DesktopInbox {
     const entries = await this.entries('pending', MAX_HISTORY)
     if (this.closed) return
     clearTimeout(this.timer)
+    if (!this.options.allowed()) {
+      this.pending = undefined
+      for (const entry of entries) await this.remove(entry.name)
+      return
+    }
     const current = this.pending
     const now = this.options.now()
     if (current && now - current.at > HANDOFF_MS) this.finish(current, 'not-ready')
@@ -252,9 +270,17 @@ export class DesktopInbox {
   }
 
   private dispatch(item: Pending): void {
-    const { registry, now, deepLink, send, issued } = this.options
+    const { registry, now, deepLink, send } = this.options
     const time = now()
-    const page = pickAttachedPage(registry.nativeDesktopPages(), time)
+    if (!this.options.allowed() || time - item.at > HANDOFF_MS) {
+      this.finish(item, 'not-ready')
+      this.wake()
+      return
+    }
+    const page = pickAttachedPage(
+      registry.nativeDesktopPages().filter((p) => registry.desktopStream(p.pageId) !== undefined),
+      time,
+    )
     if (page && time >= item.retryAt && item.attempts < 4) {
       const command = {
         clickId: item.clickId,
@@ -264,9 +290,10 @@ export class DesktopInbox {
         deepLink: deepLink(item.target),
       }
       if (send(page.pageId, command)) {
-        issued.add(item.deliveryId)
+        item.streamSeq = registry.desktopStream(page.pageId)
         item.pageId = page.pageId
         item.attempts++
+        if (item.attempts === 1) this.options.onFirstDispatch?.()
         item.retryAt = time + 6000
       } else item.retryAt = time + 1000
     }
@@ -294,11 +321,16 @@ export class DesktopInbox {
     }).catch(() => this.options.warn('scan-failed'))
   }
 
-  ack(ack: AckReport): boolean {
+  ack(ack: DesktopAck): boolean {
     const item = this.pending
     if (
       this.closed ||
+      !this.options.allowed() ||
       !item?.pageId ||
+      ack.pageId !== item.pageId ||
+      ack.streamSeq !== item.streamSeq ||
+      this.options.registry.desktopStream(ack.pageId) !== ack.streamSeq ||
+      this.options.now() - item.at > HANDOFF_MS ||
       ack.entry !== 'desktop' ||
       ack.targetKind !== 'session' ||
       ack.clickId !== item.clickId ||
@@ -345,7 +377,7 @@ export class DesktopInbox {
     this.watcher?.close()
     clearTimeout(this.timer)
     await this.chain
-    if (this.pending) this.tokens?.release(this.pending.jti)
+    if (this.pending && !this.pending.attempts) this.tokens?.release(this.pending.jti)
     this.pending = undefined
   }
 }

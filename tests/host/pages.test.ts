@@ -267,6 +267,17 @@ describe('PageRegistry', () => {
     expect(registry.deliveryPages()[0]?.attentionMs).toBe(BASE)
   })
 
+  it('discards future attention on a heartbeat after the host clock moves back', () => {
+    const times = clock()
+    const registry = new PageRegistry({ now: times.now })
+    registry.attach(pageA)
+    registry.report(pageA, report(1, { focused: true, visibility: 'visible' }))
+    times.advance(-3_600_000)
+    registry.report(pageA, report(2, { focused: true, visibility: 'visible', beat: true }))
+    expect(registry.get(pageA)?.attentionMs).toBeNull()
+    expect(registry.bestPage()?.pageId).toBe(pageA)
+  })
+
   it('keeps a first-report beat out of attention', () => {
     const times = clock()
     const registry = new PageRegistry({ now: times.now })

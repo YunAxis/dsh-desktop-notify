@@ -44,6 +44,49 @@ describe('overall notification pipeline indicator', () => {
     })
   })
 
+  it.each([
+    [{ switches: { ...bothOn, browserOn: false } }, '宿主浏览器通知总开关已关闭'],
+    [{ browserEnabled: false }, '当前浏览器通知开关关闭'],
+    [{ permission: 'denied' }, '浏览器通知权限已被拒绝'],
+  ] satisfies [Partial<PipelineIndicatorInput>, string][])(
+    'distinguishes the reason for native-only on Desktop: %j',
+    (change, reason) => {
+      for (const desktopClick of ['action', 'button', 'window', 'display'] as const) {
+        const page = { ...local, host: { access: 'local', native: 'ready', desktopClick } } as const
+        const { tone, label } = state({ ...change, page })
+        expect(label).toContain(reason)
+        expect(label).toContain('仅原生通知')
+        expect(label).not.toContain('优先')
+        expect(tone).toBe('warn')
+      }
+    },
+  )
+
+  it.each(['unchecked', 'ready'] as const)(
+    'describes Windows buttons conditionally when %s',
+    (native) => {
+      const page = { ...local, host: { access: 'local', native, desktopClick: 'button' } } as const
+      const { label } = pipelineIndicator({ ...base, page })
+      expect(label.zh).toContain('页面通知点正文')
+      expect(label.zh).toContain('如有「打开会话」按钮')
+      expect(label.en).toContain('打开会话')
+      const alone = state({ page, browserEnabled: false })
+      expect(alone.label).not.toContain('页面通知点正文')
+      expect(alone.label.includes('尚未确认可用')).toBe(native === 'unchecked')
+    },
+  )
+
+  it('separates clickable page notifications from an unchecked display-only Desktop helper', () => {
+    const page = {
+      ...local,
+      host: { access: 'local', native: 'unchecked', desktopClick: 'display' },
+    } as const
+    const { label } = state({ page })
+    expect(label).toContain('页面通知点正文')
+    expect(label).toContain('原生通知仅显示')
+    expect(state({ page, browserEnabled: false }).label).toContain('尚未确认可用')
+  })
+
   it('does not treat initial unknowns or an unchecked native backend as ready', () => {
     expect(state({ switches: null })).toMatchObject({ tone: 'warn', label: '宿主通知配置尚未确认' })
     expect(state({ page: { ...local, host: null } })).toMatchObject({

@@ -114,6 +114,11 @@ catch {
     $duplicate = Ticket 'a.b_C-d' 7200
     Run $probe @($cls,$app,$duplicate)
     Assert ([IO.File]::ReadAllText("$dir\calls") -ceq 'xx' -and [IO.File]::GetLastWriteTimeUtc("$dir\$good.pending") -eq $before) 'pending not replaced'
+    $unknown = "$ck\LocalServer32\Extra"
+    $null = New-Item $unknown
+    Run $server $unregister 1
+    Assert ((Test-Path $unknown) -and (Test-Path $ak)) 'unrecognized registry subtree preserved'
+    Remove-Item -LiteralPath $unknown
     Run $server $unregister
     Run $server $unregister
     Assert (!(Test-Path $ak) -and !(Test-Path $ck)) 'unregistration'

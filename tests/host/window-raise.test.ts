@@ -1,14 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 苏拾柒 and 沐云Mvyvn
 
-import { type ChildProcess, execFile } from 'node:child_process'
+import { type ChildProcess, spawnSync } from 'node:child_process'
 import { EventEmitter } from 'node:events'
 import { readFile } from 'node:fs/promises'
-import { promisify } from 'node:util'
+import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { Launcher } from '../../src/host/launcher.ts'
 import { windowsPowerShellPath } from '../../src/host/native/system-paths.ts'
-import { POWERSHELL_FLAGS } from '../../src/host/native/win32-toast-config.ts'
 import { createWin32WindowRaiser } from '../../src/host/native/win32-window.ts'
 import { createWindowRaiser } from '../../src/host/window-raise.ts'
 
@@ -17,6 +16,7 @@ const SCRIPT = 'C:\\Program Files\\DDN\\assets\\raise-window.ps1'
 function child(): ChildProcess {
   const emitter = new EventEmitter() as ChildProcess
   emitter.kill = vi.fn(() => true) as unknown as ChildProcess['kill']
+  emitter.unref = vi.fn()
   return emitter
 }
 
@@ -82,6 +82,9 @@ describe('createWin32WindowRaiser', () => {
     await vi.advanceTimersByTimeAsync(101)
     await expect(pending).resolves.toEqual({ ok: false, reason: 'timeout' })
     expect(fake.kill).toHaveBeenCalled()
+    expect(fake.unref).toHaveBeenCalledOnce()
+    expect(() => fake.emit('error', new Error('late error'))).not.toThrow()
+    expect(() => fake.emit('error', new Error('late kill error'))).not.toThrow()
   })
 
   it('reports a child error without throwing', async () => {
@@ -113,6 +116,43 @@ describe('createWin32WindowRaiser', () => {
     await expect(Promise.all([first, second])).resolves.toEqual([{ ok: true }, { ok: true }])
   })
 
+  it('never merges a read-only check with an activation request', async () => {
+    const read = child()
+    const show = child()
+    const spawn = vi.fn().mockReturnValueOnce(read).mockReturnValueOnce(show)
+    const raise = createWin32WindowRaiser({
+      scriptPath: SCRIPT,
+      parentPid: 1,
+      spawn,
+      scriptExists: () => true,
+    })
+    const first = raise(true)
+    const second = raise()
+    read.emit('exit', 4)
+    show.emit('exit', 0)
+    await expect(Promise.all([first, second])).resolves.toEqual([
+      { ok: false, reason: 'foreground-unconfirmed' },
+      { ok: true },
+    ])
+    expect(spawn).toHaveBeenCalledTimes(2)
+  })
+
+  it('allows Windows PowerShell to finish a cold start beyond two seconds', async () => {
+    vi.useFakeTimers()
+    const fake = child()
+    const raise = createWin32WindowRaiser({
+      scriptPath: SCRIPT,
+      parentPid: 1,
+      spawn: () => fake,
+      scriptExists: () => true,
+    })
+    const result = raise()
+    await vi.advanceTimersByTimeAsync(2500)
+    fake.emit('exit', 0)
+    await expect(result).resolves.toEqual({ ok: true })
+    expect(fake.kill).not.toHaveBeenCalled()
+  })
+
   it('turns a spawn failure into a value', async () => {
     const raise = createWin32WindowRaiser({
       scriptPath: SCRIPT,
@@ -126,6 +166,107 @@ describe('createWin32WindowRaiser', () => {
 })
 
 describe('createWindowRaiser', () => {
+  it.each([0, 4])(
+    'shares the entire fallback and verifies the actual foreground (exit %i)',
+    async (verified) => {
+      const open = vi.fn(async () => ({ ok: true as const }))
+      const spawn = vi.fn((_command: string, args: readonly string[]) => {
+        const fake = child()
+        queueMicrotask(() => fake.emit('exit', args.includes('-VerifyOnly') ? verified : 4))
+        return fake
+      })
+      const raiser = createWindowRaiser({
+        platform: 'win32',
+        launcher: { open },
+        spawn,
+        scriptPath: SCRIPT,
+        parentPid: 1234,
+        scriptExists: () => true,
+      })
+      const both = await Promise.all([raiser.raise(), raiser.raise()])
+      expect(open).toHaveBeenCalledExactlyOnceWith('dsh://open')
+      expect(spawn).toHaveBeenCalledTimes(2)
+      expect(spawn.mock.calls[1]?.[1].slice(-3)).toEqual(['-ParentPid', '1234', '-VerifyOnly'])
+      const expected =
+        verified === 0 ? { ok: true } : { ok: false, reason: 'foreground-unconfirmed' }
+      expect(both).toEqual([expected, expected])
+      expect(raiser.last).toEqual({
+        path: 'shell',
+        result: verified === 0 ? 'foreground' : 'unconfirmed',
+        atMs: expect.any(Number),
+      })
+    },
+  )
+
+  it.each([false, true])(
+    'rechecks permission before fallback (second authorized caller %s)',
+    async (another) => {
+      let allowed = true
+      const primary = child()
+      const open = vi.fn(async () => ({ ok: false as const, reason: 'spawn-failed' as const }))
+      const raiser = createWindowRaiser({
+        platform: 'win32',
+        launcher: { open },
+        scriptPath: SCRIPT,
+        scriptExists: () => true,
+        spawn: () => primary,
+      })
+      const pending = raiser.raise(() => allowed)
+      if (another) expect(raiser.raise(() => true)).toBe(pending)
+      allowed = false
+      primary.emit('exit', 4)
+      await pending
+      expect(open).toHaveBeenCalledTimes(another ? 1 : 0)
+      const denied = await raiser.raise(() => false)
+      expect(denied.ok).toBe(false)
+      expect(open).toHaveBeenCalledTimes(another ? 1 : 0)
+    },
+  )
+
+  it('cancels a pending restore on unload without starting the shell later', async () => {
+    const fake = child()
+    const open = vi.fn(async () => ({ ok: true as const }))
+    const controller = new AbortController()
+    const raiser = createWindowRaiser({
+      platform: 'win32',
+      launcher: { open },
+      scriptPath: SCRIPT,
+      scriptExists: () => true,
+      spawn: () => fake,
+      signal: controller.signal,
+    })
+    const result = raiser.raise()
+    controller.abort()
+    fake.emit('exit', 4)
+    expect((await result).ok).toBe(false)
+    expect(fake.kill).toHaveBeenCalledOnce()
+    expect(open).not.toHaveBeenCalled()
+  })
+
+  it('preserves the launcher result when the shell may already have opened', async () => {
+    const raiser = createWindowRaiser({
+      platform: 'linux',
+      launcher: { open: async () => ({ ok: false, reason: 'timeout' }) },
+      scriptPath: SCRIPT,
+    })
+    await expect(raiser.raise()).resolves.toMatchObject({ ok: false, reason: 'timeout' })
+  })
+
+  it('preserves a Windows helper failure after spawn when the fallback never starts', async () => {
+    const fake = child()
+    const raiser = createWindowRaiser({
+      platform: 'win32',
+      launcher: { open: async () => ({ ok: false, reason: 'spawn-failed' }) },
+      scriptPath: SCRIPT,
+      scriptExists: () => true,
+      spawn: () => fake,
+    })
+    const result = raiser.raise()
+    fake.emit('spawn')
+    fake.emit('error', new Error('interrupted'))
+    await expect(result).resolves.toMatchObject({ ok: false, reason: 'launch-error' })
+  })
+
   it('uses the shell entrance on a non-Windows host', async () => {
     const launcher = {
       open: vi.fn(async () => ({ ok: true as const })),
@@ -135,7 +276,7 @@ describe('createWindowRaiser', () => {
     expect(launcher.open).toHaveBeenCalledWith('dsh://open')
   })
 
-  it('falls back to the shell entrance when the Windows helper fails', async () => {
+  it('never certifies foreground from a successful shell launch alone', async () => {
     const launcher = { open: vi.fn(async () => ({ ok: true as const })) } as unknown as Launcher
     const raiser = createWindowRaiser({
       platform: 'win32',
@@ -144,24 +285,8 @@ describe('createWindowRaiser', () => {
       spawn: () => child(),
       scriptExists: () => false,
     })
-    await expect(raiser.raise()).resolves.toEqual({ ok: true })
+    await expect(raiser.raise()).resolves.toEqual({ ok: false, reason: 'foreground-unconfirmed' })
     expect(launcher.open).toHaveBeenCalledWith('dsh://open')
-  })
-
-  it('tries dsh://open once when Windows leaves another process in front', async () => {
-    const fake = child()
-    const launcher = { open: vi.fn(async () => ({ ok: true as const })) } as unknown as Launcher
-    const raiser = createWindowRaiser({
-      platform: 'win32',
-      launcher,
-      scriptPath: SCRIPT,
-      spawn: () => fake,
-      scriptExists: () => true,
-    })
-    const pending = raiser.raise()
-    fake.emit('exit', 3)
-    await expect(pending).resolves.toEqual({ ok: true })
-    expect(launcher.open).toHaveBeenCalledExactlyOnceWith('dsh://open')
   })
 
   it('does not call the Windows helper when the script path is empty', async () => {
@@ -174,108 +299,47 @@ describe('createWindowRaiser', () => {
       scriptPath: '',
       spawn,
     })
-    await expect(raiser.raise()).resolves.toEqual({ ok: false, reason: 'helper-missing' })
+    // The missing helper did not run, but the shell fallback did start.
+    await expect(raiser.raise()).resolves.toEqual({ ok: false, reason: 'exit' })
     expect(spawn).not.toHaveBeenCalled()
   })
 })
 
 describe('raise helper asset', () => {
-  it('contains the fixed parent-pid and visibility contract', async () => {
+  it.skipIf(process.platform !== 'win32')(
+    'runs the packaged helper read-only on Windows PowerShell',
+    async () => {
+      const scriptPath = fileURLToPath(new URL('../../assets/raise-window.ps1', import.meta.url))
+      const result = spawnSync(
+        windowsPowerShellPath(),
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-ExecutionPolicy',
+          'Bypass',
+          '-File',
+          scriptPath,
+          '-ParentPid',
+          String(process.pid),
+          '-VerifyOnly',
+        ],
+        { windowsHide: true, timeout: 10000, encoding: 'utf8' },
+      )
+      expect(result.stderr).toBe('')
+      expect(result.status).toBe(2)
+    },
+    12000,
+  )
+
+  it('checks the restored window and its foreground owner without synthesizing user input', async () => {
     const script = await readFile(new URL('../../assets/raise-window.ps1', import.meta.url), 'utf8')
     expect(script).toContain('ParentPid')
     expect(script).toContain('Chrome_WidgetWin_1')
     expect(script).toContain('IsWindowVisible')
-    expect(script).toContain('exit 3')
+    expect(script).toContain('GetWindowPlacement')
+    expect(script).toContain('GetForegroundWindow')
+    expect(script).toContain('SendMessageTimeout')
+    expect(script).toContain('IsIconic')
+    expect(script).not.toMatch(/AttachThreadInput|SendInput|keybd_event|HWND_TOPMOST|ASFW_ANY/i)
   })
-
-  it.skipIf(process.platform !== 'win32')(
-    'raises the largest workspace without unnecessary restores and checks actual foreground ownership',
-    async () => {
-      // Run the whole helper with an in-memory workspace and smaller welcome window.
-      // Normal, maximized and fullscreen windows are all visible and non-iconic.
-      const fixture = String.raw`
-$ErrorActionPreference = 'Stop'
-Add-Type @'
-using System;
-using System.Text;
-public class DdnRaiseWindow {
-  public static bool Visible, Iconic;
-  public static string Mode;
-  static int reads;
-  public struct RECT { public int Left, Top, Right, Bottom; }
-  public static bool EnumWindows(Func<IntPtr, IntPtr, bool> f, IntPtr l) {
-    return f(new IntPtr(2), l) && f(new IntPtr(1), l);
-  }
-  public static void GetWindowThreadProcessId(IntPtr h, out uint pid) { pid = h.ToInt32() == 4 ? 99u : 42u; }
-  public static void GetClassName(IntPtr h, StringBuilder s, int n) { s.Append("Chrome_WidgetWin_1"); }
-  public static bool GetWindowRect(IntPtr h, out RECT r) {
-    r = h.ToInt32() == 2 ? new RECT { Right = 360, Bottom = 240 } :
-        Iconic ? new RECT { Right = 160, Bottom = 30 } : new RECT { Right = 800, Bottom = 600 };
-    return true;
-  }
-  public static bool GetWindowPlacement(IntPtr h, ref WINDOWPLACEMENT p) {
-    p.rcNormalPosition = new RECT { Right = 800, Bottom = 600 }; return true;
-  }
-  public struct WINDOWPLACEMENT { public int length; public RECT rcNormalPosition; }
-  public static bool IsWindowVisible(IntPtr h) { return h.ToInt32() != 1 || Visible; }
-  public static bool IsIconic(IntPtr h) { return h.ToInt32() == 1 && Iconic; }
-  public static void ShowWindow(IntPtr h, int cmd) {
-    Console.Write(cmd + " ");
-    Visible = true;
-    if (cmd == 9) Iconic = false;
-  }
-  public static bool SetForegroundWindow(IntPtr h) {
-    Console.WriteLine(h.ToInt32() == 1 ? "focus" : "wrong target"); reads = 0; return Mode != "denied";
-  }
-  public static IntPtr GetForegroundWindow() {
-    if (Mode == "denied" || Mode == "other") return new IntPtr(4);
-    if (Mode == "none" || (Mode == "delayed" && reads++ == 0)) return IntPtr.Zero;
-    return new IntPtr(Mode == "dialog" ? 3 : 1);
-  }
-}
-'@
-function Add-Type {} # Keep the fake binding when the helper loads.
-foreach ($state in 'visible', 'minimized', 'hidden', 'hidden-minimized') {
-  [DdnRaiseWindow]::Visible = $state -notlike 'hidden*'
-  [DdnRaiseWindow]::Iconic = $state -like '*minimized'
-  foreach ($click in 1, 2) {
-    [Console]::Write("$state #$click ")
-    & .\assets\raise-window.ps1 -ParentPid 42
-    if ($LASTEXITCODE -ne 0) { throw "Failed to raise $state on click $click" }
-  }
-}
-foreach ($mode in 'denied', 'other', 'none', 'dialog', 'delayed') {
-  [DdnRaiseWindow]::Mode = $mode
-  & .\assets\raise-window.ps1 -ParentPid 42
-  [Console]::WriteLine("$mode $LASTEXITCODE")
-}
-exit 0`
-      const { stdout } = await promisify(execFile)(
-        windowsPowerShellPath(),
-        [...POWERSHELL_FLAGS, '-Command', fixture],
-        { cwd: new URL('../../', import.meta.url), windowsHide: true, timeout: 8_000 },
-      )
-      expect(stdout.trim().split(/\r?\n/)).toEqual([
-        'visible #1 focus',
-        'visible #2 focus',
-        'minimized #1 9 focus',
-        'minimized #2 focus',
-        'hidden #1 5 focus',
-        'hidden #2 focus',
-        'hidden-minimized #1 9 focus',
-        'hidden-minimized #2 focus',
-        'focus',
-        'denied 3',
-        'focus',
-        'other 3',
-        'focus',
-        'none 3',
-        'focus',
-        'dialog 0',
-        'focus',
-        'delayed 0',
-      ])
-    },
-    10_000,
-  )
 })

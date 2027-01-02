@@ -349,6 +349,114 @@ it('leaves a claimed Ralph round to the Ralph notifier without hiding ordinary s
   expect(notify.mock.calls[0]?.[0]?.kind).toBe('subagent-end')
 })
 
+function listenForNotices() {
+  let receive: SessionListener | undefined
+  const ctx: SessionSource = {
+    on: (event: string, listener: SourceListener) => {
+      if (event === 'session/event') receive = listener as SessionListener
+      return () => undefined
+    },
+    effect: (execute) => {
+      execute()
+      return () => undefined
+    },
+  }
+  const notify = vi.fn<Notifier['notify']>(async () => ({ lane: 'silent', delivered: false }))
+  startSessions(ctx, { notify } as unknown as Notifier, logger)
+  return {
+    send: (id: string, type: string, data: Record<string, unknown>) =>
+      receive?.({ id }, event(type, data)),
+    notices: () => notify.mock.calls.map(([intent]) => intent),
+  }
+}
+
+describe('correlation between session events', () => {
+  it.each(['completed', 'aborted'])('consumes a preview when a turn ends as %s', (reason) => {
+    const { send, notices } = listenForNotices()
+    send('a', 'assistant/message', { message: { content: '上次的回复' } })
+    send('b', 'assistant/message', { message: { content: '另一会话' } })
+    send('a', 'turn/end', { reason: { kind: reason } })
+    send('a', 'turn/end', { reason: { kind: 'completed' } })
+    send('b', 'turn/end', { reason: { kind: 'completed' } })
+    expect(notices()[1]?.body).toBe('任务已完成')
+    expect(notices()[2]?.body).toBe('另一会话')
+  })
+
+  it('ignores an unfinished or interrupted previous reply even if an event was lost', () => {
+    const { send, notices } = listenForNotices()
+    send('a', 'assistant/message', { turn: 1, message: { content: '旧正文' } })
+    send('a', 'turn/start', { turn: 2 })
+    send('a', 'turn/end', {})
+    send('a', 'assistant/message', { turn: 3, message: { content: '旧摘要' } })
+    send('a', 'turn/end', { turn: 4 })
+    send('a', 'assistant/message', {
+      turn: 5,
+      interrupted: true,
+      message: { content: '未完成的片段' },
+    })
+    send('a', 'turn/end', { turn: 5 })
+    expect(notices().map((item) => item.body)).toEqual(Array(3).fill('任务已完成'))
+  })
+
+  it('matches approval decisions by originating session and request id', () => {
+    const { send, notices } = listenForNotices()
+    for (const id of ['a', 'b'])
+      send(id, 'approval/asked', { id: 'same', toolName: 'bash', reason: id })
+    for (const id of ['a', 'b']) send(id, 'approval/decided', { id: 'same', outcome: 'rejected' })
+    expect(
+      notices()
+        .slice(2)
+        .map((item) => item.body),
+    ).toEqual(['[bash]a', '[bash]b'])
+  })
+
+  it('does not lose the current reply when a previous turn arrives late', () => {
+    const { send, notices } = listenForNotices()
+    send('a', 'assistant/message', { turn: 3, message: { content: '当前回复' } })
+    send('a', 'assistant/message', { turn: 2, message: { content: '延迟到达' } })
+    send('a', 'turn/end', { turn: 2 })
+    send('a', 'turn/end', { turn: 3 })
+    expect(notices().map((item) => item.body)).toEqual(['任务已完成', '当前回复'])
+  })
+
+  it('isolates concurrent terminal calls and keeps labels until closure is confirmed', () => {
+    const { send, notices } = listenForNotices()
+    for (const id of ['a', 'b']) {
+      send(id, 'tool/call', {
+        callId: 'shared',
+        name: 'terminal_open',
+        arguments: JSON.stringify({ name: id }),
+      })
+    }
+    const result = (id: string, callId: string, content: string, isError = false) =>
+      send(id, 'tool/result', { message: { source: { callId }, content, isError } })
+    result('a', 'shared', 'started terminal session pty-1 [type: shell]')
+    result('b', 'shared', 'started terminal session pty-2 [type: shell]')
+    const close = (id: string, response: string, failed = false) => {
+      send(id, 'tool/call', {
+        callId: 'close',
+        name: 'terminal_close',
+        arguments: '{"sessionId":"pty-1"}',
+      })
+      result(id, 'close', response, failed)
+    }
+    close('b', 'unavailable', true)
+    close('a', 'closed terminal session other', true)
+    close('a', 'terminal session pty-1 was already closing')
+    close('a', 'closed terminal session pty-1')
+    expect(notices().map((item) => item.body)).toEqual([
+      'a已启动',
+      'b已启动',
+      'pty-1关闭失败',
+      'a关闭失败',
+      'a正在关闭',
+      'a已终止（已关闭）',
+    ])
+    expect(notices()[3]?.title).toContain('关闭失败')
+    expect(notices()[4]?.title).toContain('正在关闭')
+  })
+})
+
 describe('persistent terminals', () => {
   it('notifies terminal start and close from tool events', async () => {
     const listeners: SessionListener[] = []

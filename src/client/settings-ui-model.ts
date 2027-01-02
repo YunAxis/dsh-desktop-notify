@@ -16,7 +16,7 @@ import {
   type NotificationKind,
   normalizeKindSettings,
 } from '../shared/kinds.ts'
-import type { ConfigFormLike, ConfigFormSnapshotLike } from './dsh-ctx.ts'
+import type { ConfigFormSnapshotLike } from './dsh-ctx.ts'
 
 /** The bundle key used by the Plugin Manager page. */
 export const PACKAGE_NAME = '@yunaxis/dsh-desktop-notify'
@@ -43,6 +43,8 @@ export function hostValueOf(field: string, value: Readonly<Record<string, unknow
       return value.browser !== false
     case 'native':
       return value.native !== false
+    case 'experimentalNativeJump':
+      return value.experimentalNativeJump === true
     case 'defaultFocusGateEnabled':
       return value.defaultFocusGateEnabled !== false
     case 'debug':
@@ -69,11 +71,6 @@ export function sameSetting(left: unknown, right: unknown): boolean {
   }
 }
 
-/** Stable identity of a form wrapper, when the shell exposes one. */
-export function formKey(form: ConfigFormLike): string {
-  return form.namespace ?? form.id ?? form.name ?? ''
-}
-
 /** Return a new kind list with one row patched; never mutate the snapshot. */
 export function applyKindPatch(
   types: readonly KindSetting[],
@@ -93,6 +90,7 @@ export interface SettingsViewState {
   readonly types: readonly KindSetting[]
   readonly browserOn: boolean
   readonly nativeOn: boolean
+  readonly experimentalNativeJump: boolean
   readonly defaultFocusGateOn: boolean
   readonly debugOn: boolean
   readonly apiOn: boolean
@@ -114,10 +112,11 @@ export function deriveSettingsView(input: SettingsViewInput): SettingsViewState 
     return typeof next === 'boolean' ? next : hostValueOf(key, value) === true
   }
   return {
-    writable: snapshot.writable === true && incoming?.status !== 'unavailable',
+    writable: incoming?.status === 'ready' && incoming.writable && snapshot.writable,
     types: (optimistic.types as readonly KindSetting[] | undefined) ?? normalizedTypes(value),
     browserOn: flag('browser'),
     nativeOn: flag('native'),
+    experimentalNativeJump: flag('experimentalNativeJump'),
     defaultFocusGateOn: flag('defaultFocusGateEnabled'),
     debugOn: flag('debug'),
     apiOn: flag('api'),

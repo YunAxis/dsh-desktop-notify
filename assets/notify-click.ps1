@@ -12,15 +12,10 @@
 #
 #   dsh-notify:http://127.0.0.1:<port>/dnotify/activate?t=<token>
 #
-# The origin may be overridden for diagnostics with the environment variable
-# DSH_DDN_ACTIVATE_BASE (for example http://127.0.0.1:<port>). Only the port
-# and the loopback host are taken from it; the path and the token still come
-# from the URI, and the host must still be 127.0.0.1.
-#
 # Any page can invoke this protocol with any loopback port, so the host also
 # records the port it listens on in %LOCALAPPDATA%\dsh-desktop-notify\activate-port.
 # The URI port must match that record; a missing or mismatched record fails
-# closed unless the explicit diagnostic DSH_DDN_ACTIVATE_BASE override is set.
+# closed. No environment override can change the receiving origin.
 #
 # A failure writes one fixed reason to stderr and exits 1: no dialog, no
 # browser fallback, no retry. The host owns the click plan, including opening
@@ -41,7 +36,7 @@ function Fail([string]$reason) {
 }
 
 try {
-  if ($args.Count -lt 1) { Fail 'missing-uri' }
+  if ($args.Count -ne 1) { Fail 'argument-count' }
   $raw = [string]$args[0]
   if ($raw.Length -eq 0 -or $raw.Length -gt $maxUriLength) { Fail 'uri-length' }
   # A legal URI cannot contain a control character; rejecting them also keeps
@@ -68,41 +63,28 @@ try {
   # this forwarder disagree with the host's parsed request.
   if ($token.Contains('&')) { Fail 'target-query' }
   if ($token.Length -gt $maxTokenLength) { Fail 'target-token' }
-  if (-not ($token -cmatch '^[A-Za-z0-9._~-]+$')) { Fail 'target-token' }
+  # New desktop actions carry only a short ticket. Old signed capabilities
+  # retain their existing route while their original host is still listening.
+  if ($token -cnotmatch '\A(?:ddnw1\.[0-9a-f]{32}|ddn1\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)\z') { Fail 'target-token' }
 
-  $base = $parsed
-  $override = [string]$env:DSH_DDN_ACTIVATE_BASE
-  if ($override.Length -gt 0) {
-    if ($override.Length -gt 2048) { Fail 'base-length' }
-    $base = $null
-    if (-not [uri]::TryCreate($override, [System.UriKind]::Absolute, [ref]$base)) { Fail 'base-uri' }
-    if (-not $base.Scheme.Equals('http', [System.StringComparison]::OrdinalIgnoreCase)) { Fail 'base-scheme' }
-    if (-not $base.Host.Equals('127.0.0.1', [System.StringComparison]::Ordinal)) { Fail 'base-host' }
-    if ($base.IsDefaultPort -or $base.Port -lt 1 -or $base.Port -gt 65535) { Fail 'base-port' }
-  }
-
-  $port = $base.Port
-  if ($override.Length -eq 0) {
-    $localAppData = [string]$env:LOCALAPPDATA
-    if ($localAppData.Length -eq 0) { Fail 'target-port-unavailable' }
-    $portFile = Join-Path $localAppData 'dsh-desktop-notify\activate-port'
-    # The recorded port is the only proof that this process is the intended
-    # receiver. A missing record must fail closed: accepting the URI's port
-    # would let any page with a valid token direct the forwarder elsewhere on
-    # loopback.
-    if (-not [System.IO.File]::Exists($portFile)) { Fail 'target-port-unavailable' }
-    $recorded = ''
-    try { $recorded = ([System.IO.File]::ReadAllText($portFile)).Trim() } catch { Fail 'target-port-mismatch' }
-    if (-not ($recorded -cmatch '^[0-9]{1,5}$')) { Fail 'target-port-mismatch' }
-    $recordedPort = [int]$recorded
-    if ($recordedPort -lt 1 -or $recordedPort -gt 65535) { Fail 'target-port-mismatch' }
-    # The host only trusts the port it wrote; a stale or forged URI port is
-    # refused instead of sending the token somewhere else on loopback.
-    if ($recordedPort -ne $parsed.Port) { Fail 'target-port-mismatch' }
-    $port = $recordedPort
-  }
-
+  $port = $parsed.Port
   $target = 'http://127.0.0.1:' + $port + $activatePath + '?t=' + $token
+  # System.Uri normalizes alternate hosts, user info, dot segments and escapes.
+  if (-not [string]::Equals($inner, $target, [StringComparison]::Ordinal)) { Fail 'target-uri' }
+  $localAppData = [string]$env:LOCALAPPDATA
+  if ($localAppData.Length -eq 0) { Fail 'target-port-unavailable' }
+  $portFile = Join-Path $localAppData 'dsh-desktop-notify\activate-port'
+  if (-not [IO.File]::Exists($portFile)) { Fail 'target-port-unavailable' }
+  $file = [IO.File]::OpenRead($portFile)
+  try {
+    if ($file.Length -lt 1 -or $file.Length -gt 7) { Fail 'target-port-mismatch' }
+    $reader = [IO.StreamReader]::new($file, [Text.Encoding]::ASCII, $false)
+    try { $recorded = $reader.ReadToEnd() } finally { $reader.Dispose() }
+  } finally { $file.Dispose() }
+  if ($recorded -cnotmatch '\A[1-9][0-9]{0,4}(?:\r?\n)?\z' -or [int]$recorded -ne $port) {
+    Fail 'target-port-mismatch'
+  }
+
   try {
     $request = [System.Net.WebRequest]::Create($target)
     $request.Method = 'POST'
@@ -111,7 +93,8 @@ try {
     # loopback-looking hosts.
     $request.Proxy = [System.Net.GlobalProxySelection]::GetEmptyWebProxy()
     $request.AllowAutoRedirect = $false
-    $request.Timeout = 5000
+    # A slow window restore, protocol fallback and renderer wake share one POST.
+    $request.Timeout = 20000
     $request.ReadWriteTimeout = 5000
     $body = [System.Text.Encoding]::UTF8.GetBytes('{}')
     $request.ContentLength = $body.Length

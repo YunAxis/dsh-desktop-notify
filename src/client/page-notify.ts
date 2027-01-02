@@ -5,18 +5,23 @@
  * Page-level notifications.
  *
  * A notification created by the page keeps the click handler in the page, so
- * the click carries user activation and `window.focus()` can restore a
- * minimized Firefox window — `WindowClient.focus()` from the worker cannot.
- * This is the browser lane's primary path; the service-worker path remains a
- * fallback for an environment that cannot construct a page notification.
+ * the page can request focus in the click task. The OS and browser still
+ * decide whether to restore or foreground the window.
+ * Desktop browsers prefer this path. Mobile browsers use the worker directly.
  */
 
 import type { Delivery } from '../shared/contract.ts'
 import { type ClickId, makeClickId } from '../shared/ids.ts'
+import type { NotificationSound } from './notification-sound.ts'
+import {
+  closeNotification,
+  notificationPermission,
+  permissionFailure,
+  type ShowFailure,
+} from './notify.ts'
 
 /** Why a page notification was not created. */
-export type PageNotificationFailure =
-  'permission-denied' | 'permission-default' | 'unsupported' | 'show-failed'
+export type PageNotificationFailure = ShowFailure
 
 /** Whether a failed page show means the page lane should step aside for now. */
 export function pageLaneUnavailable(reason: PageNotificationFailure): boolean {
@@ -31,7 +36,9 @@ export type PageNotificationResult =
 /** The slice of `Notification` this module drives. */
 export interface NotificationLike {
   close(): void
-  onclick: (() => void) | null
+  readonly silent?: boolean | null
+  onshow: (() => void) | null
+  onclick: ((event: Pick<Event, 'isTrusted'>) => void) | null
   onclose: (() => void) | null
   onerror: (() => void) | null
 }
@@ -43,13 +50,15 @@ export type PageNotificationCtor = new (
 ) => NotificationLike
 
 /** Permission source, injectable for tests. */
-export type PermissionSource = () => 'granted' | 'denied' | 'default' | 'unsupported'
+export type PermissionSource = typeof notificationPermission
 
 /** Options of the page notifier. */
 export interface PageNotifierOptions {
   readonly ctor?: PageNotificationCtor
   readonly permission?: PermissionSource
-  readonly focus: () => void
+  readonly sound?: () => NotificationSound
+  readonly focus: (target: Delivery['target']) => void
+  readonly onShowError?: (delivery: Delivery) => void
   readonly onActivate: (delivery: Delivery, clickId: ClickId) => void
   readonly maxActive?: number
 }
@@ -63,72 +72,43 @@ export interface PageNotifier {
 
 const DEFAULT_MAX_ACTIVE = 32
 
-function defaultPermission(): ReturnType<PermissionSource> {
-  if (typeof Notification === 'undefined') return 'unsupported'
-  switch (Notification.permission) {
-    case 'granted':
-      return 'granted'
-    case 'denied':
-      return 'denied'
-    default:
-      return 'default'
-  }
-}
-
-function failureFor(
-  state: Exclude<ReturnType<PermissionSource>, 'granted'>,
-): PageNotificationFailure {
-  switch (state) {
-    case 'denied':
-      return 'permission-denied'
-    case 'default':
-      return 'permission-default'
-    case 'unsupported':
-      return 'unsupported'
-  }
-}
-
 /** Create the page notifier for one page life. */
 export function createPageNotifier(options: PageNotifierOptions): PageNotifier {
   const active = new Map<ClickId, NotificationLike>()
   const maxActive = options.maxActive ?? DEFAULT_MAX_ACTIVE
-  const permission = options.permission ?? defaultPermission
-  const ctor =
-    options.ctor ??
-    (typeof Notification === 'undefined'
-      ? undefined
-      : (Notification as unknown as PageNotificationCtor))
+  const permission = options.permission ?? notificationPermission
 
   const forget = (clickId: ClickId, notification: NotificationLike): void => {
+    notification.onshow = null
     notification.onclick = null
     notification.onclose = null
     notification.onerror = null
     active.delete(clickId)
   }
 
-  const closeAll = (): void => {
-    for (const [clickId, notification] of active) {
-      forget(clickId, notification)
-      notification.close()
-    }
-    active.clear()
+  const dismiss = (clickId: ClickId, notification: NotificationLike): void => {
+    forget(clickId, notification)
+    closeNotification(notification)
   }
 
   return {
     show(delivery) {
       const state = permission()
-      if (state !== 'granted') return { shown: false, reason: failureFor(state) }
-      if (ctor === undefined) return { shown: false, reason: 'unsupported' }
+      if (state !== 'granted') return { shown: false, reason: permissionFailure(state) }
       let notification: NotificationLike
       const clickId = makeClickId()
+      const { silent, onShown } = options.sound?.() ?? { silent: false }
       try {
+        const ctor =
+          options.ctor ??
+          (typeof Notification === 'undefined'
+            ? undefined
+            : (Notification as unknown as PageNotificationCtor))
+        if (ctor === undefined) return { shown: false, reason: 'unsupported' }
         notification = new ctor(delivery.title, {
           body: delivery.body,
           tag: delivery.tag,
-          // The platform's notification channel owns the sound: silent here
-          // would mute the browser lane even when the user asked for the
-          // system chime, and a custom sound is not part of this plugin.
-          silent: false,
+          silent,
         })
       } catch {
         return { shown: false, reason: 'show-failed' }
@@ -136,38 +116,47 @@ export function createPageNotifier(options: PageNotifierOptions): PageNotifier {
 
       if (active.size >= maxActive) {
         const oldest = active.entries().next()
-        if (!oldest.done) {
-          const [oldId, oldNotification] = oldest.value
-          forget(oldId, oldNotification)
-          oldNotification.close()
-        }
+        if (!oldest.done) dismiss(...oldest.value)
       }
       active.set(clickId, notification)
-      notification.onclick = () => {
+      // A constructor can succeed and then report a display error asynchronously.
+      // Once the browser has reported a show, never send the same item again.
+      let displayed = false
+      notification.onshow = () => {
+        if (displayed || active.get(clickId) !== notification) return
+        displayed = true
+        notification.onshow = null
+        if (!silent || !onShown) return
+        try {
+          if (notification.silent === true && permission() === 'granted') onShown()
+        } catch {
+          // An unknown mute state must not add a second sound.
+        }
+      }
+      notification.onclick = (event) => {
+        if (event?.isTrusted !== true || active.get(clickId) !== notification) return
         // Same order as the proven page-notification path: close the system
         // notification, then focus the page from its click task.
-        forget(clickId, notification)
+        dismiss(clickId, notification)
+        if (permission() !== 'granted') return
         try {
-          notification.close()
+          options.focus(delivery.target)
         } catch {
-          // The OS may already have dismissed this notification.
-        }
-        try {
-          options.focus()
-        } catch {
-          // A denied focus request must not swallow the click.
+          // A denied focus request must not consume the user's navigation.
         }
         options.onActivate(delivery, clickId)
       }
-      notification.onclose = () => {
-        forget(clickId, notification)
-      }
+      notification.onclose = () => forget(clickId, notification)
       notification.onerror = () => {
+        if (active.get(clickId) !== notification) return
         forget(clickId, notification)
+        if (!displayed && permission() === 'granted') options.onShowError?.(delivery)
       }
       return { shown: true, clickId }
     },
-    closeAll,
+    closeAll() {
+      for (const [clickId, notification] of active) dismiss(clickId, notification)
+    },
     get active() {
       return active.size
     },

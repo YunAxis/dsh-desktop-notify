@@ -26,6 +26,14 @@ describe('createRateLimiter', () => {
     expect(limiter.take('a', 4_000)).toEqual({ allowed: false, retryAfterSec: 6 })
   })
 
+  it('keeps the request count but bounds retry time after a clock rollback', () => {
+    const limiter = createRateLimiter({ windowMs: 10_000, limit: 1 })
+    expect(limiter.take('k', 3_600_000).allowed).toBe(true)
+    expect(limiter.take('k', 0)).toEqual({ allowed: false, retryAfterSec: 10 })
+    expect(limiter.take('k', 9_999)).toEqual({ allowed: false, retryAfterSec: 1 })
+    expect(limiter.take('k', 10_000).allowed).toBe(true)
+  })
+
   it('evicts the least recently used key at the table bound', () => {
     const limiter = createRateLimiter({ windowMs: 60_000, limit: 1 }, 2)
     limiter.take('a', 0)
@@ -40,5 +48,8 @@ describe('createRateLimiter', () => {
   it('rejects a malformed policy', () => {
     expect(() => createRateLimiter({ windowMs: 0, limit: 1 })).toThrow(RangeError)
     expect(() => createRateLimiter({ windowMs: 1, limit: 0 })).toThrow(RangeError)
+    for (const maxKeys of [0, -1, 1.5, Infinity, NaN]) {
+      expect(() => createRateLimiter({ windowMs: 10, limit: 1 }, maxKeys)).toThrow(RangeError)
+    }
   })
 })

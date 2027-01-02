@@ -21,7 +21,6 @@ import {
   type SelfCheckSnapshot,
   type StatusSnapshot,
 } from '../shared/contract.ts'
-import type { ClickTarget } from '../shared/target.ts'
 import { PLUGIN_VERSION } from '../shared/version.ts'
 import { type Activator, createActivator } from './activator.ts'
 import { isLocalOnlyDeployment, resolveBrowserOrigin } from './advertised-origin.ts'
@@ -31,19 +30,22 @@ import { isSupportedDshVersion } from './compat.ts'
 import { type PluginConfig, readKindSetting } from './config.ts'
 import { consumedLogPath } from './consumed-store.ts'
 import { currentRuntime, runtimeFromProfile } from './desktop.ts'
+import { createDesktopActions, createDesktopWake } from './desktop-actions.ts'
 import { DesktopInbox } from './desktop-inbox.ts'
 import type { HostContext, LoggerLike } from './dsh.ts'
 import { buildDeepLink, type DeepLink } from './entry-url.ts'
 import { createFirefoxPrefManager } from './firefox-pref.ts'
 import { IssuedDeliveries } from './issued-deliveries.ts'
 import { createLauncher } from './launcher.ts'
-import { ClickLedger, type ClickRecord, targetKindOfDetail } from './ledger.ts'
+import { ClickLedger, type ClickRecord } from './ledger.ts'
+import { HostLifecycle } from './lifecycle.ts'
 import { createSafeLogger } from './logger.ts'
+import { startMcpNotices } from './mcp-notices.ts'
 import { Metrics } from './metrics.ts'
 import type { NotificationBackend } from './native/backend.ts'
 import { selectBackend } from './native/select.ts'
 import { createNativeActivation } from './native-activation.ts'
-import { createNativeReadiness } from './native-readiness.ts'
+import { createNativeReadiness, desktopClick } from './native-readiness.ts'
 import { createNotifier, type Notifier } from './notifier.ts'
 import { PageRegistry } from './page-registry.ts'
 import {
@@ -71,6 +73,7 @@ import { buildSelfCheck } from './self-check.ts'
 import { createSessionNoticeSender, startSessions } from './sessions.ts'
 import { SseHub } from './sse-channel.ts'
 import { createStartupReporter } from './startup.ts'
+import { createStartupHistory } from './startup-history.ts'
 import { createSwAssetLoader } from './sw-asset.ts'
 import { startTimelineNotices } from './timeline-notices.ts'
 import { createTokenService, loadOrCreateSecret, type TokenService, tokenKeyPath } from './token.ts'
@@ -78,6 +81,7 @@ import { createWindowRaiser } from './window-raise.ts'
 
 /** The wired plugin. */
 export interface Composition {
+  readonly lifecycle: HostLifecycle
   readonly config: PluginConfig
   readonly token: TokenService
   readonly registry: PageRegistry
@@ -105,9 +109,13 @@ function resolveHome(ctx: HostContext): string {
 }
 
 /** DSH's own version, when the host exposes it; `unknown` rather than a guess. */
-function resolveDshVersion(ctx: HostContext): string {
+function resolveDshVersion(ctx: HostContext, profile: unknown): string {
   const provided = ctx.get('dshVersion')
   if (typeof provided === 'string' && provided.length > 0) return provided
+  if (typeof profile === 'object' && profile !== null && 'runtimeVersion' in profile) {
+    const version = profile.runtimeVersion
+    if (typeof version === 'string' && version.trim() !== '') return version
+  }
   const fromEnvironment = process.env.DSH_VERSION
   return fromEnvironment !== undefined && fromEnvironment.trim() !== ''
     ? fromEnvironment
@@ -136,14 +144,14 @@ function lazyTokenService(
     get audience() {
       return current().audience
     },
-    issue(target: ClickTarget, nowMs?: number) {
-      return current().issue(target, nowMs)
+    issue(target, nowMs, purpose) {
+      return current().issue(target, nowMs, purpose)
     },
-    verify(raw: string, nowMs?: number) {
-      return current().verify(raw, nowMs)
+    verify(raw, nowMs, purpose) {
+      return current().verify(raw, nowMs, purpose)
     },
-    consume(raw: string, nowMs?: number) {
-      return current().consume(raw, nowMs)
+    consume(raw, nowMs, purpose) {
+      return current().consume(raw, nowMs, purpose)
     },
     release(jti: string) {
       current().release(jti)
@@ -153,11 +161,29 @@ function lazyTokenService(
 
 /** Build the plugin's object graph around one host context. */
 export async function compose(ctx: HostContext, config: PluginConfig): Promise<Composition> {
+  const logger = createSafeLogger(ctx.logger, { debug: () => config.debug })
+  const lifecycle = new HostLifecycle(logger)
+  // Register the shutdown hook before the first asynchronous startup read.
+  ctx.effect(() => () => lifecycle.dispose(), 'dsh-desktop-notify: composition')
+  try {
+    return await assemble(lifecycle.bind(ctx), config, lifecycle, logger)
+  } catch (error) {
+    await lifecycle.dispose()
+    throw error
+  }
+}
+
+async function assemble(
+  ctx: HostContext,
+  config: PluginConfig,
+  lifecycle: HostLifecycle,
+  logger: LoggerLike,
+): Promise<Composition> {
   const now = Date.now
   const startedAtMs = now()
   const root = packageRootFrom(import.meta.url)
-  const logger: LoggerLike = createSafeLogger(ctx.logger, { debug: () => config.debug })
-  const dshVersion = resolveDshVersion(ctx)
+  const profile = ctx.get('profileContext')
+  const dshVersion = resolveDshVersion(ctx, profile)
   if (dshVersion !== 'unknown' && !isSupportedDshVersion(dshVersion)) {
     logger.error({ failed: ['dsh-version'] }, 'selfcheck.fatal')
     throw new Error('dsh-desktop-notify: startup self-check failed: dsh-version')
@@ -175,10 +201,12 @@ export async function compose(ctx: HostContext, config: PluginConfig): Promise<C
   )
 
   const secretResult = await loadOrCreateSecret(tokenKeyPath(home))
+  if (lifecycle.stopped) throw new Error('dsh-desktop-notify: mount stopped')
   const ledger = new ClickLedger({
     path: join(stateDir, 'clicks.jsonl'),
     persist: !secretResult.degraded,
   })
+  lifecycle.onDrain(() => ledger.flush())
   // A degraded key lives only in memory, so every token from before this
   // process already fails after a restart; a memory-only journal is then
   // equivalent. With a durable key the reservations must be durable too.
@@ -192,6 +220,7 @@ export async function compose(ctx: HostContext, config: PluginConfig): Promise<C
     getDefaultFocusGateEnabled: () => config.defaultFocusGateEnabled,
   })
   const hub = new SseHub({ now })
+  lifecycle.onStop(() => hub.closeAll('shutdown'))
   const metrics = new Metrics()
   const browserOrigin = (): string =>
     resolveBrowserOrigin(
@@ -206,10 +235,41 @@ export async function compose(ctx: HostContext, config: PluginConfig): Promise<C
       () => ctx.get('connection'),
     )
   const deepLink: DeepLink = (target) => buildDeepLink(browserOrigin(), target)
-  const profileRuntime = runtimeFromProfile(ctx.get('profileContext'))
+  const profileRuntime = runtimeFromProfile(profile)
+  const history =
+    profileRuntime !== 'desktop'
+      ? createStartupHistory(secretResult.degraded ? undefined : stateDir)
+      : undefined
+  if (history) lifecycle.onDrain(history.flush)
   const runtime = (): Runtime => profileRuntime ?? currentRuntime(registry)
-  const launcher = createLauncher()
+  const launchScope = new AbortController()
+  lifecycle.onStop(() => launchScope.abort())
+  const launcher = createLauncher({ signal: launchScope.signal })
+  const windowRaiser = createWindowRaiser({
+    platform: process.platform,
+    launcher: createLauncher({ signal: launchScope.signal, timeoutMs: 2_000 }),
+    signal: launchScope.signal,
+    scriptPath: raiseWindowScriptPath(root),
+  })
+
+  const wake = createDesktopWake(() => registry.hasAttachedDesktopPage())
+  const actions = createDesktopActions(token)
+  lifecycle.onStop(wake.dispose)
+  lifecycle.onStop(actions.clear)
+  const nativeActionBlocked = () => {
+    if (lifecycle.stopped || !config.native || nativeFallbackBlocked()) return true
+    // A listener change invalidates earlier OS actions even if both addresses
+    // are loopback. The signer retains the audience from its first use.
+    try {
+      return ctx.webServer.getOrigin() !== token.audience
+    } catch {
+      return true
+    }
+  }
   const activator = createActivator({
+    raiseWindow: (eligible) => windowRaiser.raise(eligible),
+    waitForDesktop: wake.wait,
+    isInactive: nativeActionBlocked,
     registry,
     hub,
     deepLink,
@@ -229,44 +289,66 @@ export async function compose(ctx: HostContext, config: PluginConfig): Promise<C
       logger.warn({ dropped: ledger.dropped }, 'click.ledger-dropped')
     })
   }
-  const nativeActivation = createNativeActivation({ token, activator, log: logger, recordClick })
+  const nativeActivation = createNativeActivation({
+    token,
+    runtime,
+    activator,
+    log: logger,
+    recordClick,
+  })
+  // Select the backend even when `native` starts false: the setting is live, so
+  // enabling it later must not require a remount. The notifier still checks the
+  // current value before showing anything.
   const desktopConfig =
-    !secretResult.degraded && (profileRuntime ?? process.env.DSH_PROFILE) === 'desktop'
+    process.platform === 'win32' && !secretResult.degraded && profileRuntime === 'desktop'
       ? {
           executable: join(root, 'lib', 'desktop-activator.exe'),
           directory: join(stateDir, 'desktop-clicks'),
           icon: notificationIconPath(root),
         }
       : undefined
-  // Select the backend even when `native` starts false: the setting is live, so
-  // enabling it later must not require a remount. The notifier still checks the
-  // current value before showing anything.
   const backend: NotificationBackend | null = selectBackend({
-    desktop: desktopConfig,
+    ...(desktopConfig ? { desktop: desktopConfig } : {}),
+    profile: profileRuntime,
     activationOrigin: () => ctx.webServer.getOrigin(),
     onActivate: (url) =>
-      nativeActivation(url).catch((error: unknown) => {
-        logger.warn(
-          { error: error instanceof Error ? error.name : 'unknown' },
-          'native.activation-failed',
-        )
-        // An unexpected rejection leaves the activation state unknown. Keep the
-        // mapping so a later click can retry under the token journal instead of
-        // silently losing a still-visible notification.
-        return true
-      }),
+      nativeActionBlocked()
+        ? false
+        : nativeActivation(url).catch((error: unknown) => {
+            logger.warn(
+              { error: error instanceof Error ? error.name : 'unknown' },
+              'native.activation-failed',
+            )
+            // An unexpected rejection leaves the activation state unknown. Keep the
+            // mapping so a later click can retry under the token journal instead of
+            // silently losing a still-visible notification.
+            return true
+          }),
     onError: (reason) => {
       logger.warn({ reason }, 'native.error')
     },
   })
-  const nativeReadiness = createNativeReadiness(backend, now)
+  if (backend !== null) {
+    lifecycle.onDrain(() => backend.dispose())
+    lifecycle.onDrain(async () => {
+      if ((await backend.clearHistory?.()) === false)
+        logger.debug({}, 'native.history-clear-failed')
+    })
+  }
+  const nativeReadiness = createNativeReadiness(backend)
   // Reports read the last observation; only delivery requests a probe.
   const nativeState = (access: PagePipelineDiagnostics['access']): NativePipelineState => {
     if (access === 'remote' || nativeFallbackBlocked()) return 'blocked'
     return nativeReadiness.snapshot().state
   }
-  let disposed = false
   const issuedDeliveries = new IssuedDeliveries()
+  let desktopEnabled = true
+  const allowed = () =>
+    desktopEnabled &&
+    !lifecycle.stopped &&
+    config.native &&
+    runtime() === 'desktop' &&
+    !nativeFallbackBlocked()
   const inbox =
     desktopConfig && backend?.kind === 'win32-toast' && backend.prepareDesktop
       ? new DesktopInbox({
@@ -275,50 +357,52 @@ export async function compose(ctx: HostContext, config: PluginConfig): Promise<C
           now,
           registry,
           deepLink,
-          issued: issuedDeliveries,
+          allowed,
           record: recordClick,
           send: (page, command) => hub.sendNavigate(page, command),
+          // The native grant is independent of the browser-only /raise route.
+          onFirstDispatch: () => {
+            void windowRaiser.raise(allowed).catch(() => logger.warn({}, 'desktop.raise-failed'))
+          },
           warn: (reason) => logger.warn({ reason }, 'desktop.click-unavailable'),
         })
       : undefined
-  let desktopEnabled = false
   if (inbox) {
     try {
       await inbox.start()
-      desktopEnabled = true
     } catch {
+      desktopEnabled = false
       await inbox.dispose()
       logger.warn({ reason: 'storage-unavailable' }, 'desktop.click-unavailable')
     }
+    if (lifecycle.stopped) {
+      await inbox.dispose()
+      throw new Error('dsh-desktop-notify: mount stopped')
+    }
+    lifecycle.onDrain(() => inbox.dispose())
   }
-  const prepareDesktop = async (): Promise<boolean> => {
-    if (
-      !desktopEnabled ||
-      disposed ||
-      !config.native ||
-      runtime() !== 'desktop' ||
-      nativeFallbackBlocked()
-    )
-      return false
-    return (await backend?.prepareDesktop?.()) === true
-  }
-  const desktopPageReady = (): void => {
-    if (!desktopEnabled || !registry.hasAttachedDesktopPage()) return
-    inbox?.wake()
-    void prepareDesktop().catch(() =>
-      logger.warn({ reason: 'registration-failed' }, 'desktop.click-unavailable'),
-    )
+  const desktopPageReady = () => {
+    if (!inbox || !desktopEnabled || !registry.hasAttachedDesktopPage()) return
+    inbox.wake()
+    if (allowed())
+      void backend
+        ?.prepareDesktop?.()
+        .catch(() => logger.warn({ reason: 'registration-failed' }, 'desktop.click-unavailable'))
   }
   const notifier = createNotifier({
-    isDisposed: () => disposed,
-    ...(inbox
+    ...(inbox && desktopEnabled
       ? {
           desktop: {
-            issue: async (target) => ((await prepareDesktop()) ? inbox.issue(target) : null),
+            issue: async (target) =>
+              allowed() && (await backend?.prepareDesktop?.()) && allowed()
+                ? inbox.issue(target)
+                : null,
             discard: (ticket) => inbox.discard(ticket),
           },
         }
       : {}),
+    desktopActions: actions,
+    isDisposed: () => lifecycle.stopped,
     registry,
     hub,
     token,
@@ -331,11 +415,12 @@ export async function compose(ctx: HostContext, config: PluginConfig): Promise<C
     runtime,
     origin: () => ctx.webServer.getOrigin(),
     iconPath: notificationIconPath(root),
-    onBrowserDelivered: (deliveryId) => {
-      issuedDeliveries.add(deliveryId)
+    onBrowserDelivered: (deliveryId, recipient) => {
+      issuedDeliveries.add(deliveryId, recipient)
     },
   })
   const api = createNotifyApi({ config, notifier, now })
+  lifecycle.onStop(() => api.close())
   const chatGptRelogin = createChatGptRelogin({
     enabled: () => config.activeIntegrations,
     request: (check) => hub.requestChatGptCheck(check),
@@ -343,29 +428,38 @@ export async function compose(ctx: HostContext, config: PluginConfig): Promise<C
     logger,
     now,
   })
+  lifecycle.onStop(() => chatGptRelogin.dispose())
+  const browserPageReady = () => registry.bestPage() !== undefined
+  const mcpPageReported = startMcpNotices(ctx, {
+    enabled: () => config.activeIntegrations,
+    waitingForPage: () => config.browser && !browserPageReady(),
+    notifier,
+    logger,
+  })
   const startupReporter = createStartupReporter({
     ctx,
     notifier,
     logger,
     browserEnabled: () => config.browser,
-    browserPageReady: () => registry.bestPage() !== undefined,
-    marketLinkEnabled: () =>
+    browserPageReady,
+    ...(history
+      ? {
+          pageTiming: history,
+          learnablePage: () => runtime() === 'web' && registry.bestPage()?.access === 'local',
+        }
+      : {}),
+    integrationsEnabled: () =>
       config.activeIntegrations && readKindSetting(config, 'startup').enabled,
     hasPage: () => registry.deliveryPages().some((page) => page.streams > 0),
   })
 
+  lifecycle.onStop(() => startupReporter.dispose())
   const reportLimiter = createRateLimiter({ windowMs: 60_000, limit: 120 })
   const ackLimiter = createRateLimiter({ windowMs: 60_000, limit: 120 })
   const clickLimiter = createRateLimiter({ windowMs: 60_000, limit: 30 })
   const activateLimiter = createRateLimiter({ windowMs: 60_000, limit: 30 })
   const firefoxLimiter = createRateLimiter({ windowMs: 60_000, limit: 12 })
   const raiseLimiter = createRateLimiter({ windowMs: 60_000, limit: 30 })
-  const windowRaiser = createWindowRaiser({
-    platform: process.platform,
-    launcher,
-    scriptPath: raiseWindowScriptPath(root),
-  })
-
   const snapshot = (): StatusSnapshot => {
     const pages = registry.snapshot()
     const native = nativeReadiness.snapshot()
@@ -389,6 +483,7 @@ export async function compose(ctx: HostContext, config: PluginConfig): Promise<C
         clickReady: page.clickReady,
       })),
       nativeFallbackBlocked: nativeFallbackBlocked(),
+      ...(windowRaiser.last === undefined ? {} : { lastWindowRaise: windowRaiser.last }),
       native: {
         backend: backend?.kind ?? 'none',
         available: native.state === 'ready',
@@ -416,7 +511,13 @@ export async function compose(ctx: HostContext, config: PluginConfig): Promise<C
     'startup-report': createStartupReportHandler(startupReporter),
     'chatgpt-relogin-report': createChatGptReloginReportHandler(chatGptRelogin),
     raise: createRaiseHandler({
-      raiseWindow: () => windowRaiser.raise(),
+      enabled: () => config.browser,
+      raiseWindow: (eligible) => {
+        // A local renderer click already chose its own target. It may share
+        // the OS restore with a native click but must not inherit its target.
+        if (eligible()) activator.cancelPending()
+        return windowRaiser.raise(eligible)
+      },
       runtime,
       limiter: raiseLimiter,
       now,
@@ -424,12 +525,13 @@ export async function compose(ctx: HostContext, config: PluginConfig): Promise<C
     'uninstall-windows': createUninstallWindowsHandler({
       unregister: async () => {
         desktopEnabled = false
+        actions.clear()
         const legacy = await backend?.unregister?.()
         if (!inbox) return legacy === true
         const desktop = await backend?.unregisterDesktop?.()
         try {
           await inbox.clear()
-          return desktop === true
+          return legacy === true && desktop === true
         } catch {
           logger.warn({ reason: 'cleanup-failed' }, 'desktop.click-unavailable')
           return false
@@ -439,8 +541,10 @@ export async function compose(ctx: HostContext, config: PluginConfig): Promise<C
     sw: createSwHandler(swLoader, logger),
     events: createEventsHandler(registry, hub, {
       onAttached: () => {
-        startupReporter.pageAttached()
         desktopPageReady()
+        wake.changed()
+        startupReporter.pageAttached()
+        mcpPageReported()
       },
       wantsMarketReport: () => startupReporter.wantsMarketReport(),
     }),
@@ -450,12 +554,18 @@ export async function compose(ctx: HostContext, config: PluginConfig): Promise<C
       now,
       logger,
       nativeState,
+      hostBrowserEnabled: () => config.browser,
+      desktopClick: () =>
+        runtime() === 'desktop' && config.native ? desktopClick(backend) : undefined,
       onAttachedReport: () => {
-        startupReporter.pageReported()
         desktopPageReady()
+        wake.changed()
+        startupReporter.pageReported()
+        mcpPageReported()
       },
     }),
     click: createClickHandler({
+      blocked: nativeActionBlocked,
       token,
       deepLink,
       limiter: clickLimiter,
@@ -464,6 +574,8 @@ export async function compose(ctx: HostContext, config: PluginConfig): Promise<C
       recordClick,
     }),
     activate: createActivateHandler({
+      blocked: nativeActionBlocked,
+      lookupAction: actions.lookup,
       token,
       activator,
       limiter: activateLimiter,
@@ -475,21 +587,9 @@ export async function compose(ctx: HostContext, config: PluginConfig): Promise<C
       limiter: ackLimiter,
       now,
       logger,
-      isIssuedDelivery: (deliveryId) => issuedDeliveries.has(deliveryId),
-      onAck: (ack) => {
-        if (ack.entry === 'desktop') {
-          inbox?.ack(ack)
-          return
-        }
-        recordClick({
-          clickId: ack.clickId,
-          entry: ack.entry,
-          result: ack.result,
-          targetKind: ack.targetKind ?? targetKindOfDetail(ack.detail),
-          pageId: null,
-          atMs: now(),
-        })
-      },
+      issued: issuedDeliveries,
+      onAck: recordClick,
+      ...(inbox ? { onDesktopAck: (ack) => inbox.ack(ack) } : {}),
     }),
   }
 
@@ -525,14 +625,8 @@ export async function compose(ctx: HostContext, config: PluginConfig): Promise<C
   chatGptRelogin.start(ctx)
   startupReporter.start()
 
-  ctx.effect(
-    () => () => {
-      hub.closeAll('shutdown')
-    },
-    'dsh-desktop-notify: streams',
-  )
-
   return {
+    lifecycle,
     config,
     token,
     registry,
@@ -546,29 +640,6 @@ export async function compose(ctx: HostContext, config: PluginConfig): Promise<C
       await swAssetReady
       return selfCheckFacts()
     },
-    dispose: async () => {
-      if (disposed) return
-      disposed = true
-      api.close()
-      chatGptRelogin.dispose()
-      startupReporter.dispose()
-      hub.closeAll('shutdown')
-      await inbox?.dispose()
-      // Only ephemeral notifications are cleared. Desktop COM history and
-      // its tickets must outlive the process so the OS can start a new one.
-      try {
-        const cleared = await backend?.clearHistory?.()
-        if (cleared === false) logger.debug({}, 'native.history-clear-failed')
-      } catch {
-        logger.debug({}, 'native.history-clear-failed')
-      }
-      try {
-        await backend?.dispose()
-      } catch {
-        logger.warn({}, 'native.dispose-failed')
-      } finally {
-        await ledger.flush()
-      }
-    },
+    dispose: () => lifecycle.dispose(),
   }
 }

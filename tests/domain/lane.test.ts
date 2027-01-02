@@ -37,7 +37,7 @@ describe('decideLane', () => {
     const input = { ...base, runtime: 'web' as const, mode: 'tab' as const }
     expect(decideLane({ ...input, pages: [local, other, remote] })).toEqual({
       kind: 'browser',
-      pageId: remote.pageId,
+      page: remote,
     })
     expect(
       decideLane({ ...input, pages: [local, other, { ...remote, receiverId: 'other' }] }).kind,
@@ -47,7 +47,7 @@ describe('decideLane', () => {
   it('uses the browser lane when a web page is attached', () => {
     expect(decideLane({ ...base, runtime: 'web' })).toEqual({
       kind: 'browser',
-      pageId: 'p_0000000000000001',
+      page: focused,
     })
   })
 
@@ -92,7 +92,7 @@ describe('decideLane', () => {
   it('uses the browser lane on desktop while a page is attached', () => {
     expect(decideLane({ ...base, runtime: 'desktop' })).toEqual({
       kind: 'browser',
-      pageId: 'p_0000000000000001',
+      page: focused,
     })
   })
 
@@ -145,7 +145,7 @@ describe('decideLane', () => {
   it('does not silence another session in session mode', () => {
     expect(decideLane({ ...base, runtime: 'web', sessionId: 'session-b' })).toEqual({
       kind: 'browser',
-      pageId: 'p_0000000000000001',
+      page: focused,
     })
   })
 
@@ -168,7 +168,7 @@ describe('decideLane', () => {
           sessionId: 'session-a',
           pages: [watching, other],
         }),
-      ).toEqual({ kind: 'browser', pageId: other.pageId })
+      ).toEqual({ kind: 'browser', page: other })
     }
   })
 
@@ -190,7 +190,7 @@ describe('decideLane', () => {
     const web = page({ pageId: 'p_web', receiverId: 'r_web', permission: 'granted' })
     expect(decideLane({ ...base, runtime: 'web', mode: 'tab', pages: [lan, web] })).toEqual({
       kind: 'browser',
-      pageId: web.pageId,
+      page: web,
     })
     expect(decideLane({ ...base, runtime: 'web', mode: 'tab', pages: [lan] })).toEqual({
       kind: 'blocked',
@@ -237,7 +237,7 @@ describe('decideLane', () => {
     const remote = { ...focused, access: 'remote' as const, receiverId: 'r_shared' }
     expect(decideLane({ ...base, runtime: 'web', pages: [remote, local], mode: 'tab' })).toEqual({
       kind: 'browser',
-      pageId: local.pageId,
+      page: local,
     })
   })
 
@@ -245,7 +245,7 @@ describe('decideLane', () => {
     const other = page({ pageId: 'p_other' })
     expect(decideLane({ ...base, runtime: 'web', mode: 'tab', pages: [focused, other] })).toEqual({
       kind: 'browser',
-      pageId: other.pageId,
+      page: other,
     })
   })
 
@@ -264,7 +264,7 @@ describe('decideLane', () => {
     const input = { ...base, runtime: 'web' as const }
     expect(decideLane({ ...input, pages: [optedOut, other] })).toEqual({
       kind: 'browser',
-      pageId: other.pageId,
+      page: other,
     })
     expect(decideLane({ ...input, pages: [optedOut] })).toEqual({
       kind: 'native',
@@ -282,7 +282,7 @@ describe('decideLane', () => {
     const other = page({ pageId: 'p_other', focused: true })
     expect(decideLane({ ...base, runtime: 'web', pages: [optOut, other], mode: 'tab' })).toEqual({
       kind: 'browser',
-      pageId: optOut.pageId,
+      page: optOut,
     })
     expect(decideLane({ ...base, runtime: 'web', pages: [other], mode: 'tab' })).toEqual({
       kind: 'silent',
@@ -302,7 +302,7 @@ describe('decideLane', () => {
       const input = { ...base, runtime: 'web' as const, mode }
       expect(decideLane({ ...input, pages: [watcher, other] })).toEqual({
         kind: 'browser',
-        pageId: 'p_other',
+        page: other,
       })
       expect(
         decideLane({ ...input, pages: [watcher, { ...other, focusGateEnabled: true }] }),
@@ -330,7 +330,7 @@ describe('decideLane', () => {
   it('never silences in never mode', () => {
     expect(decideLane({ ...base, runtime: 'web', mode: 'never' })).toEqual({
       kind: 'browser',
-      pageId: 'p_0000000000000001',
+      page: focused,
     })
   })
 
@@ -355,7 +355,7 @@ describe('decideLane', () => {
     })
     expect(
       decideLane({ ...base, runtime: 'web', sessionId: 'session-b', pages: [beatOnly] }),
-    ).toEqual({ kind: 'browser', pageId: 'p_0000000000000007' })
+    ).toEqual({ kind: 'browser', page: beatOnly })
   })
 
   it('produces exactly one lane kind for every input combination', () => {
@@ -379,7 +379,7 @@ describe('decideLane', () => {
               now: NOW,
             })
             expect(['browser', 'native', 'silent']).toContain(lane.kind)
-            if (lane.kind === 'browser') expect(lane.pageId).toMatch(/^p_/)
+            if (lane.kind === 'browser') expect(lane.page.pageId).toMatch(/^p_/)
           }
         }
       }

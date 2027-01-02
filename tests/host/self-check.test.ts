@@ -56,7 +56,7 @@ describe('buildSelfCheck', () => {
     expect(result.checks.find((check) => check.name === 'dsh-version')?.ok).toBe(false)
   })
 
-  it('accepts the supported 0.3 versions and DSH 0.4.0-rc.1', () => {
+  it('accepts supported DSH releases and release candidates', () => {
     for (const dshVersion of [
       '0.3.0-rc.1',
       '0.3.0-rc.2',
@@ -64,7 +64,9 @@ describe('buildSelfCheck', () => {
       '0.3.0-rc.4',
       '0.3.0',
       '0.3.1',
-      '0.4.0-rc.1',
+      '0.3.2',
+      '0.4.0-rc.2',
+      '0.5.0',
     ]) {
       const result = buildSelfCheck({ ...good, dshVersion })
       expect(result.ok, dshVersion).toBe(true)
@@ -72,8 +74,8 @@ describe('buildSelfCheck', () => {
     }
   })
 
-  it('fails a 0.3 version above the declared ceiling', () => {
-    const result = buildSelfCheck({ ...good, dshVersion: '0.3.2' })
+  it('fails a DSH version above the declared ceiling', () => {
+    const result = buildSelfCheck({ ...good, dshVersion: '0.5.1' })
     expect(result.ok).toBe(false)
     expect(result.checks.find((check) => check.name === 'dsh-version')?.ok).toBe(false)
   })

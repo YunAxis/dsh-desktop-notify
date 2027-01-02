@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 苏拾柒 and 沐云Mvyvn
 
+import * as fc from 'fast-check'
 import { describe, expect, it } from 'vitest'
 import {
+  buildMcpFailureNotice,
   buildNotification,
   locationPrefix,
   NOTIFICATION_KINDS,
   type NotificationEvent,
+  normalizedPreview,
   normalizeText,
   truncateCodePoints,
 } from '../../src/domain/notification.ts'
@@ -18,6 +21,26 @@ const base: NotificationEvent = {
   sessionTitle: '重构通知链',
   detail: null,
 }
+
+describe('MCP failure copy', () => {
+  it.each([
+    ['failed', 'load', '加载失败'],
+    ['failed', 'cleanup', '连接清理失败'],
+    ['failed', 'unclosed-generation', '上次连接未关闭'],
+    ['failed', 'gave-up', '已达重试上限'],
+    ['failed', 'reconnect-disabled', '连接失败，未开启自动重连'],
+    ['failed', 'https://secret.invalid', '连接失败'],
+    ['waiting-credentials', '', '缺少凭据'],
+    ['waiting-authorization', 'expired', '授权已过期'],
+    ['waiting-authorization', 'binding', '授权与服务器不匹配'],
+    ['waiting-authorization', 'scope', '授权范围不足'],
+    ['waiting-authorization', 'rejected', '授权被拒绝'],
+  ])('maps %s/%s to a fixed label', (state, reason, expected) => {
+    expect(buildMcpFailureNotice('my_server-1', { state, reason })?.body).toBe(
+      `my_server-1：${expected}`,
+    )
+  })
+})
 
 describe('buildNotification', () => {
   it('produces bounded text for every kind', () => {
@@ -196,6 +219,39 @@ describe('text helpers', () => {
 
   it('collapses mixed control characters and Unicode whitespace in the same run', () => {
     expect(normalizeText('\u007f\u3000鲸🐋\r\u0000\u00a0\u2028\t鱼\u001f')).toBe('鲸🐋 鱼')
+  })
+
+  it('preserves split surrogate pairs, space runs and an exact fit after trimming', () => {
+    const padding = '\u0000\r\u2028'.repeat(10_000)
+    expect(normalizedPreview(`${' '.repeat(11)}🐋中${padding}😀鱼${padding}`, 5)).toBe('🐋中 😀鱼')
+    expect(normalizedPreview(`${padding}🐋中${padding}😀鱼x`, 5)).toBe('🐋中 😀…')
+    expect(normalizedPreview(padding, 5)).toBe('')
+  })
+
+  it('matches full normalization followed by code point truncation', () => {
+    const atom = fc.constantFrom(
+      '🐋',
+      '🙂',
+      '中',
+      'a',
+      ' ',
+      '\u0000',
+      '\u007f',
+      '\r',
+      '\u00a0',
+      '\t'.repeat(23),
+    )
+    fc.assert(
+      fc.property(
+        fc.array(atom, { minLength: 20, maxLength: 128 }),
+        fc.integer({ min: 0, max: 30 }),
+        (parts, max) => {
+          const value = parts.join('')
+          expect(normalizedPreview(value, max)).toBe(truncateCodePoints(normalizeText(value), max))
+        },
+      ),
+      { numRuns: 500 },
+    )
   })
 
   it('truncateCodePoints appends one ellipsis when cutting', () => {

@@ -18,7 +18,7 @@
  * working.
  */
 
-import type { SessionListStateLike, SessionsLike, SnapshotStore } from './dsh-ctx.ts'
+import type { SessionsLike, SnapshotStore } from './dsh-ctx.ts'
 
 /** Inputs of the tracker. */
 export interface SessionTrackerOptions {
@@ -29,6 +29,7 @@ export interface SessionTrackerOptions {
 /** The running tracker. */
 export interface SessionTracker {
   current(): string | null
+  bind(sessions: SessionsLike | undefined): void
   dispose(): void
 }
 
@@ -42,32 +43,27 @@ const MAX_FALLBACK_TRACKED = 256
 
 /** Create the tracker; disposal removes every subscription it added. */
 export function createSessionTracker(options: SessionTrackerOptions): SessionTracker {
-  const sessions = options.sessions
+  let sessions: SessionsLike | undefined
   let currentId: string | null = null
   const entries = new Map<string, Entry>()
   let listUnsubscribe: (() => void) | undefined
   let disposed = false
 
-  /** `mainView` retention of one id, from the list row or the fallback source. */
-  const retentionOf = (id: string, state: SessionListStateLike): number => {
-    const row = state.byId?.[id]
-    if (row !== undefined) return row.retainedBy?.mainView ?? 0
-    return entries.get(id)?.store.getSnapshot().retainedBy?.mainView ?? 0
-  }
-
-  const recompute = (): void => {
-    if (disposed || sessions === undefined) return
-    const state = sessions.list.getSnapshot()
-    let next: string | null = null
-    for (const id of state.ids) {
-      if (retentionOf(id, state) > 0) {
-        next = id
-        break
-      }
-    }
+  const publish = (next: string | null): void => {
     if (next === currentId) return
     currentId = next
     options.onChange(next)
+  }
+
+  const recomputeLegacy = (): void => {
+    if (disposed || sessions === undefined) return
+    for (const [id, entry] of entries) {
+      if ((entry.store.getSnapshot().retainedBy?.mainView ?? 0) > 0) {
+        publish(id)
+        return
+      }
+    }
+    publish(null)
   }
 
   const releaseEntries = (): void => {
@@ -78,11 +74,19 @@ export function createSessionTracker(options: SessionTrackerOptions): SessionTra
   const sync = (): void => {
     if (disposed || sessions === undefined) return
     const state = sessions.list.getSnapshot()
-    if (state.byId !== undefined) {
-      // The list row carries the counts; a per-id source would be allocated
-      // for the lifetime of the DSH client root.
+    if (state.phase === 'pending') {
       releaseEntries()
-      recompute()
+      publish(null)
+      return
+    }
+    if (state.byId !== undefined) {
+      if (entries.size) releaseEntries()
+      // The workspace retains the new row before releasing the previous one.
+      // Keep the current row through that overlap and skip a full catalog scan
+      // on every unrelated row update.
+      const rows = state.byId
+      if (currentId !== null && (rows[currentId]?.retainedBy?.mainView ?? 0) > 0) return
+      publish(state.ids.find((id) => (rows[id]?.retainedBy?.mainView ?? 0) > 0) ?? null)
       return
     }
     const ids = new Set(state.ids)
@@ -96,27 +100,41 @@ export function createSessionTracker(options: SessionTrackerOptions): SessionTra
       if (entries.has(id)) continue
       try {
         const store = sessions.retainInfo(id)
-        entries.set(id, { store, unsubscribe: store.subscribe(recompute) })
+        entries.set(id, { store, unsubscribe: store.subscribe(recomputeLegacy) })
       } catch {
         // A session that disappeared between snapshot and subscription is not
         // an error; the next list snapshot will add it if it comes back.
       }
     }
-    recompute()
+    recomputeLegacy()
   }
 
-  if (sessions !== undefined) {
-    listUnsubscribe = sessions.list.subscribe(sync)
+  const unbind = (): void => {
+    sessions = undefined
+    listUnsubscribe?.()
+    listUnsubscribe = undefined
+    releaseEntries()
+  }
+  const bind = (next: SessionsLike | undefined): void => {
+    if (disposed || sessions === next) return
+    unbind()
+    if (!next) {
+      publish(null)
+      return
+    }
+    sessions = next
+    listUnsubscribe = next.list.subscribe(sync)
     sync()
   }
+  bind(options.sessions)
 
   return {
+    bind,
     current: () => currentId,
     dispose() {
       if (disposed) return
       disposed = true
-      listUnsubscribe?.()
-      releaseEntries()
+      unbind()
     },
   }
 }

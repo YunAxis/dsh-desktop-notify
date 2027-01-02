@@ -23,11 +23,12 @@
     "build": "node scripts/clean.mjs && tsc -p tsconfig.host.json && node scripts/build-client.mjs && node scripts/build-activator.mjs",
     "check": "biome check . && tsc -p tsconfig.host.json --noEmit && tsc -p tsconfig.client.json && tsc -p tsconfig.test.json",
     "check:arch": "node scripts/check-layers.mjs src",
+    "check:bundles": "node scripts/check-bundles.mjs",
     "check:budget": "node scripts/check-budget.mjs",
     "test": "vitest run",
     "test:coverage": "vitest run --coverage",
     "audit": "npm audit --omit=dev --audit-level=high",
-    "verify": "npm run check && npm run check:arch && npm run test:coverage && npm run build && npm run check:budget",
+    "verify": "npm run check && npm run check:arch && npm run test:coverage && npm run build && npm run check:bundles && npm run check:budget",
     "prepare": "npm run build"
   },
   "dsh": {
@@ -44,16 +45,16 @@
   },
   "engines": {
     "node": "^24.9.0 || >=26.0.0",
-    "dsh": ">=0.2.2-rc.2 <=0.3.1 || 0.4.0-rc.1"
+    "dsh": ">=0.2.2-rc.2 <=0.5.0"
   },
   "devDependencies": {
-    "@biomejs/biome": "2.6.11",
+    "@biomejs/biome": "2.6.12",
     "@types/node": "^24.19.5",
     "@types/semver": "^7.8.0",
     "@vitest/coverage-v8": "5.1.2",
     "esbuild": "0.28.2",
     "fast-check": "^5.0.1",
-    "typescript": "7.1.1-rc",
+    "typescript": "7.1.2",
     "vitest": "5.1.2"
   },
   "author": "沐云Mvyvn <mvyvn@qq.com> (https://github.com/Mvyvn)",

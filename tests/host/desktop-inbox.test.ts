@@ -17,7 +17,6 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { DesktopInbox } from '../../src/host/desktop-inbox.ts'
-import { IssuedDeliveries } from '../../src/host/issued-deliveries.ts'
 import { PageRegistry } from '../../src/host/page-registry.ts'
 import type { NavigateCommand } from '../../src/shared/contract.ts'
 import { makePageId } from '../../src/shared/ids.ts'
@@ -38,16 +37,18 @@ async function setup() {
   let time = Date.now()
   const now = () => time
   const registry = new PageRegistry({ now })
-  const issued = new IssuedDeliveries()
+  const allowed = vi.fn(() => true)
   const send = vi.fn((_pageId: string, _command: NavigateCommand) => true)
   const record = vi.fn()
+  const onFirstDispatch = vi.fn()
   const open = async () => {
     const inbox = new DesktopInbox({
       directory,
       secret: Buffer.alloc(32, 7),
       now,
       registry,
-      issued,
+      allowed,
+      onFirstDispatch,
       send,
       deepLink: () => 'http://127.0.0.1:2843/#test',
       record,
@@ -59,10 +60,23 @@ async function setup() {
   }
   const attach = (runtime: 'web' | 'desktop', local = true) => {
     const page = makePageId()
-    registry.attach(page, local)
+    const stream = registry.prepareStream(page, local, {
+      seq: 1,
+      reportAfter: 0,
+      bindReports: true,
+    })
+    if (!stream.ok || !stream.attach()) throw new Error('attach failed')
     registry.report(
       page,
-      { runtime, seq: 1, focused: false, visibility: 'hidden', path: '/', sessionId: null },
+      {
+        runtime,
+        streamSeq: 1,
+        seq: 1,
+        focused: false,
+        visibility: 'hidden',
+        path: '/',
+        sessionId: null,
+      },
       local,
     )
     return page
@@ -78,7 +92,9 @@ async function setup() {
     directory,
     open,
     send,
-    issued,
+    allowed,
+    onFirstDispatch,
+    registry,
     record,
     attach,
     click,
@@ -110,8 +126,9 @@ describe('Windows desktop activation inbox', () => {
     const command = t.send.mock.calls[0]?.[1]
     if (!command?.deliveryId) throw new Error('No desktop command')
     expect(t.send).toHaveBeenCalledWith(page, expect.objectContaining({ target }))
-    expect(t.issued.has(command.deliveryId)).toBe(true)
     const ack = {
+      pageId: page,
+      streamSeq: 1,
       clickId: command.clickId,
       deliveryId: command.deliveryId,
       entry: 'desktop',
@@ -119,7 +136,8 @@ describe('Windows desktop activation inbox', () => {
       targetKind: 'session',
     } as const
     expect(second.ack({ ...ack, clickId: 'c_0000000000000000' })).toBe(false)
-    expect(second.ack({ ...ack, entry: 'browser-page' })).toBe(false)
+    expect(second.ack({ ...ack, pageId: makePageId() })).toBe(false)
+    expect(second.ack({ ...ack, streamSeq: 2 })).toBe(false)
     expect(second.ack(ack)).toBe(true)
     expect(second.ack(ack)).toBe(false)
     await second.dispose()
@@ -130,6 +148,50 @@ describe('Windows desktop activation inbox', () => {
     expect(t.send).toHaveBeenCalledTimes(1)
   })
 
+  it('rejects late receipts after stream replacement and drops pending work on revocation', async () => {
+    const t = await setup()
+    const inbox = await t.open()
+    const page = t.attach('desktop')
+    await t.click(await inbox.issue(target))
+    await inbox.refresh()
+    const command = t.send.mock.calls[0]?.[1]
+    if (!command?.deliveryId) throw new Error('expected delivery')
+    const ack = {
+      pageId: page,
+      streamSeq: 1,
+      entry: 'desktop',
+      targetKind: 'session',
+      clickId: command.clickId,
+      deliveryId: command.deliveryId,
+      result: 'navigated',
+    } as const
+    t.registry.detach(page)
+    expect(inbox.ack(ack)).toBe(false)
+    const next = t.registry.prepareStream(page, true, { seq: 2, reportAfter: 1, bindReports: true })
+    expect(next.ok && next.attach()).toBe(true)
+    t.registry.report(
+      page,
+      {
+        runtime: 'desktop',
+        seq: 2,
+        streamSeq: 2,
+        focused: false,
+        visibility: 'hidden',
+        sessionId: null,
+        path: '/',
+      },
+      true,
+    )
+    expect(inbox.ack(ack)).toBe(false)
+    expect(inbox.ack({ ...ack, streamSeq: 2 })).toBe(false)
+    t.allowed.mockReturnValue(false)
+    await inbox.refresh()
+    await expect(inbox.issue(target)).rejects.toThrow()
+    t.allowed.mockReturnValue(true)
+    t.advance(7000)
+    await inbox.refresh()
+    expect(t.send).toHaveBeenCalledTimes(1)
+  })
   it('observes real file moves, retries a missing stream, but does not create a second notification', async () => {
     const t = await setup()
     const inbox = await t.open()
@@ -207,6 +269,7 @@ describe('Windows desktop activation inbox', () => {
       t.advance(6100)
     }
     expect(t.send).toHaveBeenCalledTimes(4)
+    expect(t.onFirstDispatch).toHaveBeenCalledTimes(1)
     expect(new Set(t.send.mock.calls.map(([, command]) => command.clickId)).size).toBe(1)
     expect(t.record).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({ result: 'not-ready', entry: 'desktop' }),

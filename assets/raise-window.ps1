@@ -1,82 +1,121 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# raise-window.ps1 - bring the parent process's Electron window to the front.
-#
-# Electron hides its window instead of destroying it. The Host runs as a child
-# of the Electron main process, so its parent pid identifies the window owner.
-# This script enumerates that process's top-level Chrome widget windows, picks
-# the largest one (the workspace window rather than a small welcome dialog),
-# and preserves its display mode. It accepts no URL and writes no log.
-
-param([Parameter(Mandatory = $true)][int]$ParentPid)
+# Only the Desktop host supplies the Electron parent PID. No URL or window
+# title crosses this interface. 0 = confirmed, 2 = absent, 3 = unavailable,
+# 4 = restored but foreground could not be confirmed.
+param(
+  [Parameter(Mandatory = $true)][uint32]$ParentPid,
+  [switch]$VerifyOnly
+)
 $ErrorActionPreference = 'Stop'
 
-Add-Type @"
+Add-Type -TypeDefinition @'
 using System;
 using System.Text;
 using System.Runtime.InteropServices;
-public class DdnRaiseWindow {
-  public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
-  [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc f, IntPtr l);
-  [DllImport("user32.dll")] public static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
-  [DllImport("user32.dll")] public static extern int GetClassName(IntPtr h, StringBuilder s, int n);
-  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
-  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
-  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
-  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
-  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
-  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
-  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
-  [DllImport("user32.dll")] public static extern bool GetWindowPlacement(IntPtr h, ref WINDOWPLACEMENT p);
-  public struct WINDOWPLACEMENT {
-    public int length, flags, showCmd, minX, minY, maxX, maxY;
-    public RECT rcNormalPosition;
-  }
-  public struct RECT { public int Left, Top, Right, Bottom; }
-}
-"@
 
-$windows = New-Object System.Collections.Generic.List[object]
-$callback = {
-  param($handle, $state)
-  [uint32]$ownerPid = 0
-  [void][DdnRaiseWindow]::GetWindowThreadProcessId($handle, [ref]$ownerPid)
-  if ($ownerPid -ne $ParentPid) { return $true }
-  $className = New-Object System.Text.StringBuilder 128
-  [void][DdnRaiseWindow]::GetClassName($handle, $className, 128)
-  if ($className.ToString() -ne 'Chrome_WidgetWin_1') { return $true }
-  $rect = New-Object DdnRaiseWindow+RECT
-  if ([DdnRaiseWindow]::IsIconic($handle)) {
-    # GetWindowRect reports the icon, which can be smaller than the welcome window.
-    $placement = New-Object DdnRaiseWindow+WINDOWPLACEMENT
-    $placement.length = [Runtime.InteropServices.Marshal]::SizeOf($placement)
-    if (-not [DdnRaiseWindow]::GetWindowPlacement($handle, [ref]$placement)) { return $true }
-    $rect = $placement.rcNormalPosition
-  } elseif (-not [DdnRaiseWindow]::GetWindowRect($handle, [ref]$rect)) { return $true }
-  $area = ([math]::Max(0, $rect.Right - $rect.Left)) * ([math]::Max(0, $rect.Bottom - $rect.Top))
-  if ($area -le 0) { return $true }
-  $windows.Add([pscustomobject]@{ Handle = $handle; Area = $area })
-  return $true
-}
-[void][DdnRaiseWindow]::EnumWindows($callback, [IntPtr]::Zero)
+public static class DdnRaiseWindow {
+    private delegate bool EnumProc(IntPtr h, IntPtr data);
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Rect { public int left, top, right, bottom; }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Placement {
+        public uint length, flags, showCmd;
+        public int minX, minY, maxX, maxY;
+        public Rect normal;
+    }
 
-$target = $windows | Sort-Object -Property Area -Descending | Select-Object -First 1
-if ($null -eq $target) { exit 2 }
-# SW_RESTORE also unmaximizes a visible window. Losing focus is not minimizing.
-if ([DdnRaiseWindow]::IsIconic($target.Handle)) {
-  [void][DdnRaiseWindow]::ShowWindow($target.Handle, 9) # SW_RESTORE
-} elseif (-not [DdnRaiseWindow]::IsWindowVisible($target.Handle)) {
-  [void][DdnRaiseWindow]::ShowWindow($target.Handle, 5) # SW_SHOW keeps the current size
+    [DllImport("user32.dll")] private static extern bool EnumWindows(EnumProc proc, IntPtr data);
+    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] private static extern int GetClassName(IntPtr h, StringBuilder name, int length);
+    [DllImport("user32.dll")] private static extern IntPtr GetWindow(IntPtr h, uint relation);
+    [DllImport("user32.dll")] private static extern int GetWindowLongW(IntPtr h, int index);
+    [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr h, out Rect rect);
+    [DllImport("user32.dll")] private static extern bool GetWindowPlacement(IntPtr h, ref Placement placement);
+    [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr h);
+    [DllImport("user32.dll")] private static extern bool IsWindowEnabled(IntPtr h);
+    [DllImport("user32.dll")] private static extern bool IsIconic(IntPtr h);
+    [DllImport("user32.dll")] private static extern bool ShowWindow(IntPtr h, int command);
+    [DllImport("user32.dll")] private static extern IntPtr GetLastActivePopup(IntPtr h);
+    [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr h);
+    [DllImport("user32.dll")] private static extern IntPtr SendMessageTimeoutW(IntPtr h, uint message,
+        IntPtr wParam, IntPtr lParam, uint flags, uint timeout, out UIntPtr result);
+
+    private static bool Owned(IntPtr h, uint pid) {
+        uint actual;
+        return h != IntPtr.Zero && GetWindowThreadProcessId(h, out actual) != 0 && actual == pid;
+    }
+    private static bool Shown(IntPtr h, uint pid) {
+        return Owned(h, pid) && IsWindowVisible(h) && !IsIconic(h);
+    }
+    private static long Area(Rect r) {
+        return Math.Max(0L, (long)r.right - r.left) * Math.Max(0L, (long)r.bottom - r.top);
+    }
+    private static IntPtr MainWindow(uint pid) {
+        IntPtr best = IntPtr.Zero;
+        long largest = 0;
+        var name = new StringBuilder(128);
+        EnumWindows(delegate(IntPtr h, IntPtr ignored) {
+            // Exclude owned dialogs, tooltips, and non-activating Chromium helpers.
+            if (!Owned(h, pid) || GetWindow(h, 4) != IntPtr.Zero ||
+                (GetWindowLongW(h, -20) & (0x80 | 0x08000000)) != 0) return true;
+            if (GetClassName(h, name, name.Capacity) == 0 || name.ToString() != "Chrome_WidgetWin_1")
+                return true;
+            // A minimized window's current rectangle may be a tiny icon.
+            var placement = new Placement();
+            placement.length = (uint)Marshal.SizeOf(typeof(Placement));
+            long area = GetWindowPlacement(h, ref placement) ? Area(placement.normal) : 0;
+            Rect rect;
+            if (area == 0 && GetWindowRect(h, out rect)) area = Area(rect);
+            if (area > largest) { best = h; largest = area; }
+            return true;
+        }, IntPtr.Zero);
+        return best;
+    }
+    private static IntPtr Target(IntPtr main, uint pid) {
+        if (IsWindowEnabled(main)) return main;
+        // Respect a modal dialog. Never enable a window disabled by its owner.
+        IntPtr popup = GetLastActivePopup(main);
+        if (!Shown(popup, pid) || !IsWindowEnabled(popup)) return IntPtr.Zero;
+        // GA_ROOTOWNER may return an owned overlapped window itself. Follow
+        // explicit GW_OWNER links, including nested dialogs, within this PID.
+        IntPtr owner = popup;
+        for (int depth = 0; depth < 16; ++depth) {
+            owner = GetWindow(owner, 4);
+            if (!Owned(owner, pid)) break;
+            if (owner == main) return popup;
+        }
+        return IntPtr.Zero;
+    }
+    private static bool Foreground(IntPtr main, uint pid) {
+        if (!Shown(main, pid)) return false;
+        IntPtr target = Target(main, pid);
+        return Shown(target, pid) && target == GetForegroundWindow();
+    }
+
+    public static int Run(uint pid, bool verifyOnly) {
+        IntPtr main = MainWindow(pid);
+        if (!Owned(main, pid)) return 2;
+        if (Foreground(main, pid)) return 0;
+        if (!verifyOnly) {
+            // SW_RESTORE is only for an iconic window. SW_SHOW retains maximization.
+            if (IsIconic(main)) ShowWindow(main, 9);
+            else if (!IsWindowVisible(main)) ShowWindow(main, 5);
+            if (Foreground(main, pid)) return 0;
+            if (!Shown(main, pid)) return 3;
+            IntPtr target = Target(main, pid);
+            if (!Shown(target, pid)) return 3;
+            if (SetForegroundWindow(target)) {
+                // Cross-thread activation is asynchronous. A bounded WM_NULL
+                // synchronizes with the receiving queue without polling it.
+                UIntPtr ignored;
+                SendMessageTimeoutW(target, 0, IntPtr.Zero, IntPtr.Zero, 0x23, 300, out ignored);
+            }
+        }
+        if (Foreground(main, pid)) return 0;
+        return Shown(main, pid) ? 4 : 3;
+    }
 }
-# Activation can be asynchronous, denied, or redirected to an Electron modal.
-# Request it once; visible alone does not mean foreground. Exit 3 triggers dsh://open.
-[void][DdnRaiseWindow]::SetForegroundWindow($target.Handle)
-for ($attempt = 0; $attempt -lt 6; $attempt++) {
-  if ($attempt -gt 0) { Start-Sleep -Milliseconds 40 }
-  $front = [DdnRaiseWindow]::GetForegroundWindow()
-  if ($front -eq [IntPtr]::Zero) { continue }
-  [uint32]$frontPid = 0
-  [void][DdnRaiseWindow]::GetWindowThreadProcessId($front, [ref]$frontPid)
-  if ($frontPid -eq $ParentPid -and [DdnRaiseWindow]::IsWindowVisible($target.Handle) -and
-      -not [DdnRaiseWindow]::IsIconic($target.Handle)) { exit 0 }
-}
-exit 3
+'@
+
+exit [DdnRaiseWindow]::Run($ParentPid, [bool]$VerifyOnly)

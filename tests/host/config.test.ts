@@ -23,6 +23,18 @@ function throughLoader(raw: unknown) {
 }
 
 describe('live plugin config', () => {
+  it('requires explicit opt-in for experimental Windows tab selection and reads live revocations', () => {
+    expect(throughLoader({}).experimentalNativeJump).toBe(false)
+    expect(throughLoader({ experimentalNativeJump: true }).experimentalNativeJump).toBe(true)
+    let enabled: unknown = false
+    const config = parseConfig({ experimentalNativeJump: volatile(() => enabled) })
+    enabled = true
+    expect(config.experimentalNativeJump).toBe(true)
+    enabled = 'true'
+    expect(config.experimentalNativeJump).toBe(false)
+    enabled = undefined
+    expect(config.experimentalNativeJump).toBe(false)
+  })
   it('reads volatile fields through the accepted wrappers on every access', () => {
     let browser = true
     let native = true

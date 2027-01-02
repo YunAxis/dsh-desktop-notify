@@ -17,7 +17,12 @@
  */
 
 import { LIMITS } from '../shared/contract.ts'
-import { CHATGPT_RELOGIN_KIND, type IntentKind, type NotificationKind } from '../shared/kinds.ts'
+import {
+  CHATGPT_RELOGIN_KIND,
+  type IntentKind,
+  MCP_FAILURE_KIND,
+  type NotificationKind,
+} from '../shared/kinds.ts'
 import { CHATGPT_SUB_PAGE, type ClickTarget } from '../shared/target.ts'
 
 export { NOTIFICATION_KINDS, type NotificationKind } from '../shared/kinds.ts'
@@ -51,6 +56,8 @@ export interface NotificationIntent {
   readonly sessionIds?: readonly string[]
   readonly title: string
   readonly body: string
+  /** Host-only fallback when integrations are disabled before actual display. */
+  readonly unlinkedBody?: string
 }
 
 interface Template {
@@ -74,7 +81,8 @@ const TEMPLATES: Record<NotificationKind, Template> = {
     defaultTitle: '🖥️ DSH 持久终端已终止',
     titles: {
       success: '🖥️ DSH 持久终端已启动',
-      failure: '🖥️ DSH 持久终端已终止',
+      failure: '🖥️ DSH 持久终端关闭失败',
+      pending: '🖥️ DSH 持久终端正在关闭',
     },
     fallback: '持久终端状态已变化',
   },
@@ -130,10 +138,32 @@ const TEMPLATES: Record<NotificationKind, Template> = {
   },
 }
 
+// biome-ignore lint/suspicious/noControlCharactersInRegex: control characters are part of the run to collapse
+const SPACE_RUN = /[\s\u0000-\u001f\u007f]+/g
+
 /** Collapse every whitespace/control run to one space and trim the ends. */
 export function normalizeText(value: string): string {
-  // biome-ignore lint/suspicious/noControlCharactersInRegex: control characters are part of the run to collapse
-  return value.replace(/[\s\u0000-\u001f\u007f]+/g, ' ').trim()
+  return value.replace(SPACE_RUN, ' ').trim()
+}
+
+/** Keep enough normalized text to distinguish a full preview from a truncated one. */
+function normalizedHead(value: string, max: number): string {
+  // Two UTF-16 units per point, including one lookahead. Trimming can
+  // remove at most one final space, leaving more than max code points.
+  const width = (max + 1) * 2
+  if (value.length <= width) return normalizeText(value)
+  let head = ''
+  for (let start = 0; start < value.length && head.length < width; start += width) {
+    const chunk = value.slice(start, start + width).replace(SPACE_RUN, ' ')
+    head += head === '' || head.endsWith(' ') ? chunk.trimStart() : chunk
+  }
+  return head.trimEnd()
+}
+
+/** Normalize a preview without transforming an entire long log first. */
+export function normalizedPreview(value: string, max: number): string {
+  if (max < 1) return ''
+  return truncateCodePoints(normalizedHead(value, max), max)
 }
 
 function countCodePointsUpTo(value: string, limit: number): number {
@@ -169,9 +199,13 @@ export function truncateCodePoints(value: string, max: number): string {
  * The workspace is the short name of the directory the session runs in; the
  * session title comes from DSH's own title service. Either may be absent.
  */
-export function locationPrefix(workspace: string | null, sessionTitle: string | null): string {
-  const root = workspace === null ? '' : normalizeText(workspace)
-  const title = sessionTitle === null ? '' : normalizeText(sessionTitle)
+export function locationPrefix(
+  workspace: string | null,
+  sessionTitle: string | null,
+  max = Infinity,
+): string {
+  const root = workspace === null ? '' : normalizedHead(workspace, max)
+  const title = sessionTitle === null ? '' : normalizedHead(sessionTitle, max)
   if (root.length > 0 && title.length > 0) return `${root}/${title}`
   return root.length > 0 ? root : title
 }
@@ -180,9 +214,63 @@ export function locationPrefix(workspace: string | null, sessionTitle: string | 
 export function buildChatGptReloginNotice(): NotificationIntent {
   return {
     kind: CHATGPT_RELOGIN_KIND,
-    title: '🔑 DSH ChatGPT 需要重新登录',
-    body: '请在插件页重新登录 ChatGPT 账号。',
+    title: '🔑 DSH ChatGPT账户 需要重新登录',
+    body: '点击跳转dsh-chatgpt-sub重新绑定 ChatGPT 订阅',
     target: { kind: 'page', page: CHATGPT_SUB_PAGE },
+  }
+}
+
+interface ConnectionStatus {
+  readonly state: string
+  readonly reason?: string | undefined
+}
+
+// Missing authorization also describes a new connector or a deliberate sign-out.
+export function mcpFailureLabel({ state, reason }: ConnectionStatus): string | null {
+  if (state === 'waiting-credentials') return '缺少凭据'
+  if (state === 'waiting-authorization') {
+    switch (reason) {
+      case 'expired':
+        return '授权已过期'
+      case 'binding':
+        return '授权与服务器不匹配'
+      case 'scope':
+        return '授权范围不足'
+      case 'rejected':
+        return '授权被拒绝'
+      default:
+        return null
+    }
+  }
+  if (state !== 'failed') return null
+  switch (reason) {
+    case 'load':
+      return '加载失败'
+    case 'cleanup':
+      return '连接清理失败'
+    case 'unclosed-generation':
+      return '上次连接未关闭'
+    case 'gave-up':
+      return '已达重试上限'
+    case 'reconnect-disabled':
+      return '连接失败，未开启自动重连'
+    default:
+      return '连接失败'
+  }
+}
+
+/** A validated MCP key and fixed error category, never the upstream error text. */
+export function buildMcpFailureNotice(
+  name: string,
+  status: ConnectionStatus,
+): NotificationIntent | null {
+  const label = mcpFailureLabel(status)
+  if (label === null) return null
+  return {
+    kind: MCP_FAILURE_KIND,
+    title: '⚠️ DSH MCP服务器无法连接',
+    body: `${name}：${label}`,
+    target: { kind: 'page', page: 'plugins' },
   }
 }
 
@@ -190,10 +278,10 @@ export function buildChatGptReloginNotice(): NotificationIntent {
 export function buildNotification(event: NotificationEvent): NotificationIntent {
   const template = TEMPLATES[event.kind]
   const variant = event.variant ?? 'neutral'
-  const detail = normalizeText(event.detail ?? '')
-  const message = detail.length === 0 ? template.fallback : detail
-  let prefix = locationPrefix(event.workspace ?? null, event.sessionTitle)
   const limit = LIMITS.bodyCodePoints
+  const detail = normalizedHead(event.detail ?? '', limit)
+  const message = detail.length === 0 ? template.fallback : detail
+  let prefix = locationPrefix(event.workspace ?? null, event.sessionTitle, limit)
   // Reserve up to half the body for the message, even with a very long location.
   if (prefix.length + 1 + message.length > limit && prefix.length >= limit / 2) {
     const reserve = countCodePointsUpTo(message, Math.floor(limit / 2))

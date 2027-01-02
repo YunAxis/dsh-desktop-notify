@@ -9,7 +9,7 @@ import { mutedReceiverOf, type SilenceMode, type SilenceReason, silenceReason } 
 
 /** The one channel a notification takes. */
 export type Lane =
-  | { readonly kind: 'browser'; readonly pageId: string }
+  | { readonly kind: 'browser'; readonly page: DeliveryPage }
   | { readonly kind: 'native'; readonly reason: NativeReason }
   | { readonly kind: 'silent'; readonly reason: SilenceReason }
   | {
@@ -19,7 +19,7 @@ export type Lane =
     }
 
 /** Why a notification took the native channel. */
-export type NativeReason = PageRefusal | 'browser-disabled' | 'desktop-no-page'
+export type NativeReason = PageRefusal | 'browser-disabled' | 'desktop-no-page' | 'desktop-actions'
 
 /** Inputs of one lane decision. */
 export interface LaneInput {
@@ -34,6 +34,8 @@ export interface LaneInput {
   readonly pages: readonly DeliveryPage[]
   /** Read live deployment evidence only when considering a host-native destination. */
   readonly nativeFallbackBlocked?: () => boolean
+  /** Consider the same local renderer's OS surface before a page notification. */
+  readonly preferDesktopNative?: boolean
   readonly now: number
 }
 
@@ -62,7 +64,12 @@ export function decideLane(input: LaneInput): Lane {
   const choice = chooseBrowserPage(input.pages, input.now, mutedReceiverOf(input))
   switch (choice.kind) {
     case 'selected':
-      return { kind: 'browser', pageId: choice.page.pageId }
+      if (input.preferDesktopNative && input.runtime === 'desktop' && choice.page.hostDesktop) {
+        const desktop = nativeLane(input, 'desktop-actions')
+        // When only OS display is blocked, the selected page is still eligible.
+        if (desktop.kind !== 'blocked') return desktop
+      }
+      return { kind: 'browser', page: choice.page }
     case 'unavailable':
       return nativeLane(input, choice.reason)
     case 'silenced':

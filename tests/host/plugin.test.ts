@@ -1,25 +1,29 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 苏拾柒 and 沐云Mvyvn
 
-import { mkdtemp, readdir, rename, rm } from 'node:fs/promises'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { compose } from '../../src/host/composition.ts'
 import { parseConfig } from '../../src/host/config.ts'
-import { DesktopInbox } from '../../src/host/desktop-inbox.ts'
 import { asHostContext, type HostContext, type WebRouteLike } from '../../src/host/dsh.ts'
 import type { NotificationBackend } from '../../src/host/native/backend.ts'
 import { selectBackend } from '../../src/host/native/select.ts'
 import { apply } from '../../src/host/plugin.ts'
+import { createWindowRaiser } from '../../src/host/window-raise.ts'
 import { NOTIFY_API_VERSION } from '../../src/shared/api.ts'
 import type { PageReport, PageReportResponse, StatusSnapshot } from '../../src/shared/contract.ts'
 import { NOTIFICATION_KINDS } from '../../src/shared/kinds.ts'
 import { FakeResponse, fakeRequest } from './fake-http.ts'
 
+vi.mock('../../src/host/window-raise.ts', () => ({ createWindowRaiser: vi.fn() }))
 vi.mock('../../src/host/native/select.ts', () => ({ selectBackend: vi.fn() }))
 
 beforeEach(() => {
+  vi.mocked(createWindowRaiser).mockReturnValue({
+    raise: vi.fn(async () => ({ ok: true as const })),
+  })
   vi.mocked(selectBackend).mockReset().mockReturnValue(null)
 })
 
@@ -246,8 +250,9 @@ describe('asHostContext', () => {
 describe('plugin load', () => {
   it('registers every implemented exact route plus the deny fallback and logs plugin.started', async () => {
     const dir = await home()
-    const test = harness(dir)
+    const test = harness(dir, { profileContext: { name: 'web', runtimeVersion: '0.4.0-rc.2' } })
     await apply(test.ctx, { silence: 'tab' })
+    expect((await statusOf(test)).dsh).toBe('0.4.0-rc.2')
     const exact = test.routes.filter((route) => route.kind === 'exact')
     expect(exact.map((route) => route.path).sort()).toEqual([
       '/dnotify/ack',
@@ -280,6 +285,7 @@ describe('plugin load', () => {
         'tools/result',
         'credentials/record-updated',
         'credentials/reference-updated',
+        'mcp-manager/status',
       ]),
     )
     expect(test.events.filter((event) => event === 'tools/execute')).toHaveLength(2)
@@ -311,14 +317,289 @@ describe('plugin load', () => {
     expect(test.routes).toHaveLength(0)
   })
 
-  it('refuses to stay loaded when the host version is known incompatible', async () => {
-    const dir = await home()
-    const test = harness(dir, { dshVersion: '0.2.2-rc.1' })
+  it.each([
+    { dshVersion: '0.2.2-rc.1' },
+    { profileContext: { name: 'web', runtimeVersion: '0.5.1-rc.1' } },
+  ])('refuses to load an incompatible host %j', async (services) => {
+    const test = harness(await home(), services)
     await expect(apply(test.ctx, {})).rejects.toThrow(/self-check failed: dsh-version/)
     expect(test.provided.has('desktopNotify')).toBe(false)
     expect(test.routes).toHaveLength(0)
     test.disposeAll()
   })
+
+  it('continues route rollback if one disposer throws and preserves the original error', async () => {
+    const test = harness(await home())
+    const register = test.ctx.webServer.register
+    vi.spyOn(test.ctx.webServer, 'register').mockImplementation((route) => {
+      if (test.routes.length === 3) throw new Error('cannot mount')
+      const release = register(route)
+      const broken = test.routes.length === 2
+      return () => {
+        release()
+        if (broken) throw new Error('cannot unmount')
+      }
+    })
+    await expect(apply(test.ctx, {})).rejects.toThrow('cannot mount')
+    expect(test.routes).toHaveLength(0)
+    test.disposeAll()
+  })
+
+  it('rolls back partial observers, routes and native resources on startup failure', async () => {
+    const test = harness(await home())
+    const dispose = vi.fn(async () => undefined)
+    vi.mocked(selectBackend).mockReturnValue({
+      kind: 'linux-dbus',
+      probe: async () => true,
+      show: async () => ({ ok: true }),
+      dispose,
+    })
+    const register = test.ctx.on
+    vi.spyOn(test.ctx, 'on').mockImplementation((event, listener, options) => {
+      if (String(event) === 'workflow/agent-end') throw new Error('observer failed')
+      return register(event, listener, options)
+    })
+    await expect(apply(test.ctx, {})).rejects.toThrow('observer failed')
+    expect(test.events).toEqual([])
+    expect(test.routes).toEqual([])
+    expect(test.provided.size).toBe(0)
+    expect(test.logs).not.toContain('plugin.started')
+    expect(dispose).toHaveBeenCalledOnce()
+    test.disposeAll()
+    expect(dispose).toHaveBeenCalledOnce()
+  })
+
+  it('does not publish services or routes after unload during asynchronous startup', async () => {
+    const test = harness(await home())
+    const starting = apply(test.ctx, {})
+    test.disposeAll()
+    await starting.catch(() => undefined)
+    expect(test.provided.size).toBe(0)
+    expect(test.logs).not.toContain('plugin.started')
+    expect(test.routes).toEqual([])
+    expect(test.events).toEqual([])
+  })
+
+  it('closes admission synchronously and shares one ordered cleanup even when a hook fails', async () => {
+    const test = harness(await home())
+    const clearing = Promise.withResolvers<boolean>()
+    const clearHistory = vi.fn(() => clearing.promise)
+    const dispose = vi.fn(async () => undefined)
+    vi.mocked(selectBackend).mockReturnValue({
+      kind: 'win32-toast',
+      probe: async () => true,
+      show: async () => ({ ok: true }),
+      clearHistory,
+      dispose,
+    })
+    const app = await compose(test.ctx, parseConfig({}))
+    const first = app.dispose()
+    const second = app.dispose()
+    expect(test.events).toEqual([])
+    expect(test.routes).toEqual([])
+    expect(second).toBe(first)
+    expect(app.notifier.enqueue(NATIVE_INTENT).reason).toBe('unloaded')
+    expect(dispose).not.toHaveBeenCalled()
+    clearing.reject(new Error('clear failed'))
+    await second
+    expect(clearHistory).toHaveBeenCalledOnce()
+    expect(dispose).toHaveBeenCalledOnce()
+    test.disposeAll()
+    expect(dispose).toHaveBeenCalledOnce()
+  })
+
+  it.each([
+    ['win32-toast', 'pending', 'button'],
+    ['win32-toast', 'ready', 'button'],
+    ['win32-toast', 'failed', 'window'],
+    ['linux-dbus', 'ready', 'action'],
+    ['linux-dbus', 'unsupported', 'display'],
+    ['macos-osascript', 'unsupported', 'display'],
+  ] as const)(
+    'only announces %s click evidence %s to the local renderer',
+    async (kind, click, expected) => {
+      const test = harness(await home(), { profileContext: { name: 'desktop' } })
+      const probe = vi.fn(async () => true)
+      vi.mocked(selectBackend).mockReturnValue({
+        kind,
+        probe,
+        clickStatus: () => click,
+        launchStatus: () => 'available',
+        show: async () => ({ ok: true }),
+        dispose: async () => undefined,
+      })
+      const app = await compose(test.ctx, parseConfig({ browser: false }))
+      try {
+        const report = await reportPage(test, { runtime: 'desktop' })
+        expect(report).toHaveProperty('hostBrowserDisabled', true)
+        const initial = report.diagnostics
+        if (expected === 'button' || expected === 'display')
+          expect(initial).toMatchObject({ native: 'unchecked', desktopClick: expected })
+        else expect(initial).not.toHaveProperty('desktopClick')
+        expect(probe).not.toHaveBeenCalled()
+        await app.notifier.notify(NATIVE_INTENT)
+        expect((await reportPage(test, { seq: 2, runtime: 'desktop' })).diagnostics).toHaveProperty(
+          'desktopClick',
+          expected,
+        )
+        expect((await reportPage(test, { seq: 3 })).diagnostics).not.toHaveProperty('desktopClick')
+        expect(
+          (await reportPage(test, { seq: 4, runtime: 'desktop' }, { forwarded: 'for=example' }))
+            .diagnostics,
+        ).not.toHaveProperty('desktopClick')
+        expect(probe).toHaveBeenCalledOnce()
+      } finally {
+        await app.dispose()
+      }
+    },
+  )
+
+  it('routes a one-use Windows action through a local renderer that registers after wake', async () => {
+    const test = harness(await home(), { profileContext: { name: 'desktop' } })
+    const { show } = mockNativeBackend('win32-toast')
+    show.mockResolvedValueOnce({ ok: true, actionAttached: true })
+    const raised = Promise.withResolvers<void>()
+    const raise = vi.fn(async () => {
+      raised.resolve()
+      return { ok: true as const }
+    })
+    vi.mocked(createWindowRaiser).mockReturnValue({ raise })
+    const app = await compose(test.ctx, parseConfig({ browser: false }))
+    try {
+      const target = { kind: 'session', sessionId: 'precise-session' } as const
+      await app.notifier.notify({ ...NATIVE_INTENT, target })
+      const launch = show.mock.calls[0]?.[0]?.activationUrl ?? ''
+      expect(launch).toMatch(
+        /^dsh-notify:http:\/\/127\.0\.0\.1:1\/dnotify\/activate\?t=ddnw1\.[a-f0-9]{32}$/,
+      )
+      expect(launch).not.toContain('precise-session')
+      const route = test.routes.find(({ path }) => path === '/dnotify/activate')
+      if (route === undefined) throw new Error('missing activation route')
+      const callback = async (uri: string) => {
+        const response = new FakeResponse()
+        const url = new URL(uri.slice('dsh-notify:'.length))
+        await route.handler(
+          fakeRequest({
+            url: url.pathname + url.search,
+            method: 'POST',
+            headers: { host: url.host },
+          }),
+          response.asResponse(),
+        )
+        return response
+      }
+      expect((await callback(launch.replace(/\.[a-f0-9]{32}$/, '.bad'))).statusCode).toBe(403)
+      // The second toast was displayed without a button. Its unused ticket
+      // must be retired without revoking the first toast's working action.
+      await app.notifier.notify({ ...NATIVE_INTENT, target })
+      const omitted = show.mock.calls[1]?.[0]?.activationUrl ?? ''
+      expect(omitted).toContain('ddnw1.')
+      expect((await callback(omitted)).statusCode).toBe(403)
+      expect(raise).not.toHaveBeenCalled()
+      const clicked = callback(launch)
+      await Promise.race([
+        raised.promise,
+        clicked.then((response) => {
+          throw new Error(`Activation returned ${response.statusCode} before wake`)
+        }),
+      ])
+      const events = test.routes.find(({ path }) => path === '/dnotify/events')
+      if (events === undefined) throw new Error('missing events route')
+      const stream = new FakeResponse()
+      await events.handler(
+        fakeRequest({
+          url: `${events.path}?pageId=${REPORT_PAGE_ID}`,
+          headers: { host: 'localhost', 'x-ddn-client': '1' },
+        }),
+        stream.asResponse(),
+        { id: 'owner', principal: { kind: 'owner' } },
+      )
+      await reportPage(test, { runtime: 'desktop', browserEnabled: false, permission: 'denied' })
+      expect(JSON.parse((await clicked).body)).toMatchObject({
+        delivered: true,
+        pageId: REPORT_PAGE_ID,
+      })
+      expect(stream.body).toContain('event: navigate')
+      expect(stream.body).toContain(JSON.stringify(target))
+      expect((await statusOf(test)).recentClicks.at(-1)).toMatchObject({
+        result: 'dispatched',
+        pageId: REPORT_PAGE_ID,
+      })
+      expect((await callback(launch)).statusCode).toBe(409)
+      expect(raise).toHaveBeenCalledOnce()
+      expect(test.logs.join(' ')).not.toContain('ddnw1')
+    } finally {
+      await app.dispose()
+    }
+  })
+
+  it('revokes in-flight writes and retained handlers as soon as the mount stops', async () => {
+    const test = harness(await home())
+    const unregister = vi.fn(async () => true)
+    vi.mocked(selectBackend).mockReturnValue({
+      kind: 'win32-toast',
+      probe: async () => true,
+      show: async () => ({ ok: true }),
+      dispose: async () => undefined,
+      unregister,
+    })
+    const app = await compose(test.ctx, parseConfig({}))
+    const handler = test.routes.find(({ path }) => path === '/dnotify/uninstall-windows')?.handler
+    if (!handler) throw new Error('missing uninstall route')
+    const submit = async () => {
+      const response = new FakeResponse()
+      await handler(
+        fakeRequest({
+          url: '/dnotify/uninstall-windows',
+          method: 'POST',
+          body: '{"confirm":true}',
+          headers: { host: 'localhost', 'x-ddn-client': '1', 'content-type': 'application/json' },
+        }),
+        response.asResponse(),
+        { id: 'owner', principal: { kind: 'owner' } },
+      )
+      return response.statusCode
+    }
+    const pending = submit()
+    await app.dispose()
+    expect(await pending).toBe(403)
+    expect(await submit()).toBe(403)
+    expect(unregister).not.toHaveBeenCalled()
+  })
+
+  it.each(['native-off', 'remote', 'listener-change'] as const)(
+    'blocks a late Linux action after %s',
+    async (gate) => {
+      const connection = { allowsRemoteAuthorities: false }
+      const test = harness(await home(), { profileContext: { name: 'desktop' }, connection })
+      const { show } = mockNativeBackend()
+      let native = true
+      const raise = vi.fn(async () => ({ ok: false as const, reason: 'spawn-failed' as const }))
+      vi.mocked(createWindowRaiser).mockReturnValue({ raise })
+      const app = await compose(
+        test.ctx,
+        parseConfig({ browser: false, native: { get: () => native } }),
+      )
+      try {
+        await app.notifier.notify({
+          ...NATIVE_INTENT,
+          target: { kind: 'session', sessionId: 'session-a' },
+        })
+        const issued = show.mock.calls[0]?.[0]?.activationUrl
+        const click = vi.mocked(selectBackend).mock.calls[0]?.[0]?.onActivate
+        if (!click || !issued) throw new Error('missing Linux action')
+        if (gate === 'native-off') native = false
+        else if (gate === 'listener-change')
+          vi.spyOn(test.ctx.webServer, 'getOrigin').mockReturnValue('http://127.0.0.1:2')
+        else connection.allowsRemoteAuthorities = true
+        await click(issued)
+        expect(raise).not.toHaveBeenCalled()
+        expect((await statusOf(test)).recentClicks).toEqual([])
+      } finally {
+        await app.dispose()
+      }
+    },
+  )
 
   it('wires a verifiable token service and disposes the composition', async () => {
     const dir = await home()
@@ -335,113 +616,125 @@ describe('plugin load', () => {
 })
 
 describe('composition', () => {
-  it('hands a desktop click across a real host teardown, changed port, SSE attachment and acknowledged navigation', async () => {
-    const dir = await home()
-    const directory = join(dir, 'state', 'dsh-desktop-notify', 'desktop-clicks')
-    const services = { profileContext: { name: 'desktop' } }
-    const show = vi.fn<NotificationBackend['show']>().mockResolvedValue({ ok: true })
-    const unregisterDesktop = vi.fn(async () => true)
-    vi.mocked(selectBackend).mockReturnValue({
-      kind: 'win32-toast',
-      probe: async () => true,
-      prepareDesktop: async () => true,
-      unregisterDesktop,
-      show,
-      dispose: async () => undefined,
-    })
-    const test = harness(dir, services)
-    const original = await compose(test.ctx, parseConfig({}))
-    const target = { kind: 'session', sessionId: 'session-b' } as const
+  it.each([
+    ['web', 'web', 'win32-toast', true],
+    ['desktop', 'web', 'win32-toast', false],
+    ['web', 'desktop', 'win32-toast', false],
+    ['desktop', 'desktop', 'win32-toast', false],
+    ['web', 'web', 'linux-dbus', false],
+  ] as const)(
+    'limits the experiment to local Windows Web (profile %s, renderer %s, backend %s)',
+    async (profile, runtime, kind, eligible) => {
+      const test = harness(await home(), { profileContext: { name: profile } })
+      const { show } = mockNativeBackend(kind)
+      const app = await compose(
+        test.ctx,
+        parseConfig({ browser: false, experimentalNativeJump: true }),
+      )
+      try {
+        const events = test.routes.find((route) => route.path === '/dnotify/events')
+        if (!events) throw new Error('missing events')
+        const stream = new FakeResponse()
+        await events.handler(
+          fakeRequest({
+            url: `${events.path}?pageId=${REPORT_PAGE_ID}&seq=1&reportAfter=0&bindReports=1&nativeJump=chrome`,
+            headers: { host: 'localhost', 'x-ddn-client': '1' },
+          }),
+          stream.asResponse(),
+          { id: 'owner-peer', principal: { kind: 'owner' } },
+        )
+        const { diagnostics } = await reportPage(test, {
+          runtime,
+          streamSeq: 1,
+          receiverId: 'r_0123456789abcdef0123456789abcdef',
+          focused: false,
+          visibility: 'hidden',
+        })
+        expect(diagnostics?.access).toBe('local')
+        const result = await app.notifier.notify({
+          ...NATIVE_INTENT,
+          target: { kind: 'session', sessionId: 'session-b' },
+        })
+        expect(result).toMatchObject({ lane: 'native', delivered: true })
+        const item = show.mock.calls[0]?.[0]
+        expect(Boolean(item?.nativeJump)).toBe(eligible)
+        if (profile === 'desktop') expect(item?.activationUrl).toMatch(/^dsh(?:-notify)?:/)
+        if (eligible) {
+          const job = item?.nativeJump?.begin()
+          expect(stream.body).toContain('"step":"mark"')
+          job?.finish(true)
+          expect(stream.body).toContain('"step":"open"')
+        } else expect(stream.body).not.toContain('event: native-jump')
+      } finally {
+        await app.dispose()
+      }
+    },
+  )
+
+  it('records one browser outcome with the original recipient and target, even after disconnect', async () => {
+    const test = harness(await home())
+    const app = await compose(test.ctx, parseConfig({}))
+    const events = test.routes.find((route) => route.path === '/dnotify/events')
+    const ack = test.routes.find((route) => route.path === '/dnotify/ack')
+    const owner = { id: 'owner-peer', principal: { kind: 'owner' } }
+    const headers = { host: 'localhost', 'x-ddn-client': '1' }
     try {
-      await original.notifier.notify({ ...NATIVE_INTENT, target })
-    } finally {
-      await original.dispose()
-      test.disposeAll()
-    }
-    expect(unregisterDesktop).not.toHaveBeenCalled()
-    const ticket = show.mock.calls[0]?.[0].desktopTicket
-    expect(ticket).toMatch(/^[0-9a-f]{64}$/)
-    await rename(join(directory, `${ticket}.ticket`), join(directory, `${ticket}.pending`))
-    const next = harness(dir, services, 'http://127.0.0.1:2843')
-    const restarted = await compose(next.ctx, parseConfig({}))
-    const peer = { id: 'owner-peer', principal: { kind: 'owner' } } as const
-    const headers = { host: 'localhost', 'x-ddn-client': '1', 'content-type': 'application/json' }
-    try {
-      const events = next.routes.find((r) => r.path === '/dnotify/events')
-      const ack = next.routes.find((r) => r.path === '/dnotify/ack')
-      if (!events || !ack) throw new Error('Missing notification route')
+      if (!events || !ack) throw new Error('routes missing')
       const stream = new FakeResponse()
       await events.handler(
-        fakeRequest({ url: `${events.path}?pageId=${REPORT_PAGE_ID}`, headers }),
-        stream.asResponse(),
-        peer,
-      )
-      expect(stream.body).not.toContain('event: navigate')
-      await reportPage(next, { runtime: 'desktop' })
-      await vi.waitFor(() => expect(stream.body).toContain('event: navigate'))
-      const command = JSON.parse(/event: navigate\ndata: ([^\n]+)/.exec(stream.body)?.[1] ?? '{}')
-      expect(command.target).toEqual(target)
-      expect(command.deepLink).toContain(':2843/')
-      expect(stream.body).not.toContain(ticket)
-      const body = JSON.stringify({
-        clickId: command.clickId,
-        deliveryId: command.deliveryId,
-        entry: 'desktop',
-        targetKind: 'session',
-        result: 'navigated',
-      })
-      for (const h of [{ ...headers, 'x-forwarded-for': '192.0.2.1' }, headers, headers]) {
-        const response = new FakeResponse()
-        await ack.handler(
-          fakeRequest({ url: ack.path, method: 'POST', headers: h, body }),
-          response.asResponse(),
-          peer,
-        )
-        if ('x-forwarded-for' in h) expect((await statusOf(next)).recentClicks).toHaveLength(0)
-      }
-      expect((await statusOf(next)).recentClicks).toMatchObject([
-        { entry: 'desktop', result: 'navigated', pageId: REPORT_PAGE_ID },
-      ])
-      await vi.waitFor(async () => expect(await readdir(directory)).toEqual([]))
-      expect(show).toHaveBeenCalledTimes(1)
-    } finally {
-      await restarted.dispose()
-      next.disposeAll()
-    }
-  })
-
-  it('reports incomplete removal if the desktop inbox cannot be cleared', async () => {
-    vi.mocked(selectBackend).mockReturnValue({
-      kind: 'win32-toast',
-      probe: async () => true,
-      prepareDesktop: async () => true,
-      unregisterDesktop: async () => true,
-      show: async () => ({ ok: true }),
-      dispose: async () => undefined,
-    })
-    const test = harness(await home(), { profileContext: { name: 'desktop' } })
-    const composition = await compose(test.ctx, parseConfig({}))
-    const clear = vi.spyOn(DesktopInbox.prototype, 'clear').mockRejectedValueOnce(new Error('busy'))
-    try {
-      const route = test.routes.find((r) => r.path === '/dnotify/uninstall-windows')
-      if (!route) throw new Error('Missing uninstall route')
-      const response = new FakeResponse()
-      await route.handler(
         fakeRequest({
-          url: route.path,
-          method: 'POST',
-          headers: { host: 'localhost', 'content-type': 'application/json', 'x-ddn-client': '1' },
-          body: '{"confirm":true}',
+          url: `${events.path}?pageId=${REPORT_PAGE_ID}&seq=1&bindReports=1`,
+          headers,
         }),
-        response.asResponse(),
-        { id: 'owner', principal: { kind: 'owner' } },
+        stream.asResponse(),
+        owner,
       )
-      expect(clear).toHaveBeenCalledTimes(1)
-      expect(JSON.parse(response.body)).toEqual({ removed: false })
+      expect(stream.body).toContain('"streamSeq":1')
+      expect((await reportPage(test, { streamSeq: 1 })).accepted).toBe(true)
+      await app.notifier.notify({
+        ...NATIVE_INTENT,
+        target: { kind: 'session', sessionId: 'session-b' },
+      })
+      const id = /"deliveryId":"(d_[0-9a-f]{16})"/.exec(stream.body)?.[1]
+      expect(id).toBeDefined()
+      stream.destroy()
+      stream.emit('close')
+      const post = async (entry: string, clickId: string) => {
+        const res = new FakeResponse()
+        await ack.handler(
+          fakeRequest({
+            url: ack.path,
+            method: 'POST',
+            headers: { ...headers, 'content-type': 'application/json' },
+            body: JSON.stringify({
+              deliveryId: id,
+              clickId,
+              entry,
+              result: 'navigated',
+              targetKind: 'url',
+              detail: 'url',
+            }),
+          }),
+          res.asResponse(),
+          owner,
+        )
+        return res.statusCode
+      }
+      expect(await post('protocol', 'c_1111111111111111')).toBe(400)
+      expect(await post('browser-sw', 'c_1111111111111111')).toBe(204)
+      expect(await post('browser-page', 'c_2222222222222222')).toBe(204)
+      const status = await statusOf(test)
+      expect(status.recentClicks).toEqual([
+        expect.objectContaining({
+          clickId: 'c_1111111111111111',
+          entry: 'browser-sw',
+          targetKind: 'session',
+          pageId: REPORT_PAGE_ID,
+        }),
+      ])
+      expect(status.counters.clicks).toBe(1)
     } finally {
-      clear.mockRestore()
-      await composition.dispose()
-      test.disposeAll()
+      await app.dispose()
     }
   })
 
@@ -533,6 +826,7 @@ describe('composition', () => {
         })
         expect(await reportPage(test)).toEqual({
           accepted: true,
+          hostBrowserDisabled: true,
           diagnostics: { access: 'local', native: 'blocked', defaultFocusGateEnabled: true },
         })
         expect(composition.registry.remoteObserved).toBe(false)
@@ -567,6 +861,37 @@ describe('composition', () => {
     } finally {
       settled.resolve(false)
       await composition.dispose()
+      test.disposeAll()
+    }
+  })
+
+  it('cancels an admitted show if remote access starts while the platform prepares it', async () => {
+    const { show } = mockNativeBackend('macos-osascript')
+    const waiting = Promise.withResolvers<void>()
+    const resume = Promise.withResolvers<void>()
+    show.mockImplementationOnce(async (_item, refresh) => {
+      waiting.resolve()
+      await resume.promise
+      return refresh?.() === null ? { ok: false, reason: 'delivery-withdrawn' } : { ok: true }
+    })
+    const test = harness(await home())
+    const app = await compose(test.ctx, parseConfig({ browser: false }))
+    try {
+      const pending = app.notifier.notify(NATIVE_INTENT)
+      await waiting.promise
+      await reportPage(test, {}, { 'x-forwarded-proto': 'https' })
+      resume.resolve()
+      expect(await pending).toEqual({
+        lane: 'native',
+        delivered: false,
+        reason: 'remote-native-blocked',
+      })
+      const status = await statusOf(test)
+      expect(status.counters).toMatchObject({ deliveries: 0, native: 0, dropped: 1 })
+      expect(status.native.available).toBe(true)
+    } finally {
+      resume.resolve()
+      await app.dispose()
       test.disposeAll()
     }
   })
@@ -626,12 +951,14 @@ describe('composition', () => {
       try {
         expect(await reportPage(test)).toEqual({
           accepted: true,
+          hostBrowserDisabled: true,
           diagnostics: { access: 'local', native: 'unchecked', defaultFocusGateEnabled: true },
         })
         expect(probe).not.toHaveBeenCalled()
         const delivery = composition.notifier.notify(NATIVE_INTENT)
         expect(await reportPage(test, { seq: 2 })).toEqual({
           accepted: true,
+          hostBrowserDisabled: true,
           diagnostics: { access: 'local', native: 'unchecked', defaultFocusGateEnabled: true },
         })
         expect(probe).toHaveBeenCalledTimes(1)
@@ -640,6 +967,7 @@ describe('composition', () => {
         expect(await delivery).toMatchObject({ lane: 'native', delivered: available })
         expect(await reportPage(test, { seq: 3 })).toEqual({
           accepted: true,
+          hostBrowserDisabled: true,
           diagnostics: { access: 'local', native, defaultFocusGateEnabled: true },
         })
         expect(probe).toHaveBeenCalledTimes(1)

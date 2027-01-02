@@ -1,7 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 苏拾柒 and 沐云Mvyvn
 
-import { linkSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  linkSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -69,21 +77,6 @@ describe('ConsumedStore', () => {
     expect(store.reserve('0123456789abcdef', 5_000, 1_000)).toBe('unusable')
   })
 
-  it.each([true, false])(
-    'does not read or append to a multi-linked journal (exists before startup: %s)',
-    (early) => {
-      const other = join(directory, 'other')
-      const line = '{"j":"aaaaaaaaaaaaaaaa","e":9000}\n'
-      writeFileSync(other, line)
-      if (early) linkSync(other, path)
-      const store = new ConsumedStore({ path, now: () => 1000 })
-      if (!early) linkSync(other, path)
-      expect(store.has('aaaaaaaaaaaaaaaa')).toBe(false)
-      expect(store.reserve('0123456789abcdef', 5000, 1000)).toBe('unusable')
-      expect(readFileSync(other, 'utf8')).toBe(line)
-    },
-  )
-
   it('repairs a partial last line before accepting an append', () => {
     const original = new ConsumedStore({ path, now: () => 1_000 })
     expect(original.reserve('0123456789abcdef', 9_000, 1_000)).toBe('reserved')
@@ -115,15 +108,87 @@ describe('ConsumedStore', () => {
     expect(store.reserve('0123456789abcdef', 5_000, 1_000)).toBe('reserved')
   })
 
-  it('compacts the journal instead of growing without bound', () => {
+  it('compacts only past the live-set threshold and preserves every unexpired reservation', () => {
+    // Preload the ordinary append history. The next reservation crosses the
+    // compaction boundary and exercises the real write, fsync and rename.
+    const lines = Array.from({ length: 300 }, (_, i) =>
+      JSON.stringify({ j: i.toString(16).padStart(16, '0'), e: i < 226 ? 1_050 : 100_000 }),
+    )
+    writeFileSync(path, `${lines.join('\n')}\n`)
     const store = new ConsumedStore({ path, now: () => 1_000 })
-    for (let index = 0; index < 300; index += 1) {
-      expect(store.reserve(index.toString(16).padStart(16, '0'), 9_000, 1_000)).toBe('reserved')
-    }
     expect(store.size).toBe(300)
-    const lines = readFileSync(path, 'utf8').trimEnd().split('\n')
-    expect(lines.length).toBe(300)
+    expect(readFileSync(path, 'utf8').trimEnd().split('\n')).toHaveLength(300)
+    const last = 'ffffffffffffffff'
+    expect(store.reserve(last, 100_000, 1_100)).toBe('reserved')
+    expect(readFileSync(path, 'utf8').trimEnd().split('\n')).toEqual([
+      ...lines.slice(226),
+      JSON.stringify({ j: last, e: 100_000 }),
+    ])
     const replayed = new ConsumedStore({ path, now: () => 1_100 })
-    expect(replayed.size).toBe(300)
+    expect(replayed.size).toBe(75)
+    expect(replayed.has(last)).toBe(true)
+    expect(replayed.reserve('aaaaaaaaaaaaaaaa', 100_000, 1_100)).toBe('reserved')
+  })
+
+  it.each(['truncate', 'replace', 'missing', 'link', 'other writer'])(
+    'refuses to append to a different journal after %s',
+    (change) => {
+      const store = new ConsumedStore({ path, now: () => 1_000 })
+      expect(store.reserve('0123456789abcdef', 5_000, 1_000)).toBe('reserved')
+      if (change === 'truncate') writeFileSync(path, '')
+      if (change === 'missing') renameSync(path, `${path}.moved`)
+      if (change === 'link') linkSync(path, `${path}.link`)
+      if (change === 'replace') {
+        renameSync(path, `${path}.moved`)
+        writeFileSync(path, readFileSync(`${path}.moved`))
+      }
+      if (change === 'other writer') {
+        const other = new ConsumedStore({ path, now: () => 1_000 })
+        expect(other.reserve('0000000000000001', 5_000, 1_000)).toBe('reserved')
+      }
+      const original = change === 'missing' ? null : readFileSync(path, 'utf8')
+      expect(store.reserve('0000000000000002', 5_000, 1_100)).toBe('unusable')
+      expect(store.has('0000000000000002')).toBe(false)
+      if (original === null) expect(() => readFileSync(path)).toThrow()
+      else expect(readFileSync(path, 'utf8')).toBe(original)
+    },
+  )
+
+  it('keeps a reservation when its release could not be recorded', () => {
+    const store = new ConsumedStore({ path, now: () => 1_000 })
+    const id = '0123456789abcdef'
+    expect(store.reserve(id, 5_000, 1_000)).toBe('reserved')
+    renameSync(path, `${path}.moved`)
+    store.release(id)
+    expect(store.has(id)).toBe(true)
+    expect(store.reserve('0000000000000001', 5_000, 1_100)).toBe('unusable')
+  })
+
+  it.skipIf(process.platform === 'win32')(
+    'never follows a journal symlink during replay or append',
+    () => {
+      const destination = join(directory, 'other')
+      writeFileSync(destination, '')
+      symlinkSync(destination, path)
+      const store = new ConsumedStore({ path, now: () => 1_000 })
+      expect(store.reserve('0123456789abcdef', 5_000, 1_000)).toBe('unusable')
+      expect(readFileSync(destination, 'utf8')).toBe('')
+    },
+  )
+
+  it('refuses oversized input before attempting recovery or replacement', () => {
+    writeFileSync(path, ' '.repeat(2 * 1024 * 1024 + 1))
+    const store = new ConsumedStore({ path, now: () => 1_000 })
+    expect(store.reserve('0123456789abcdef', 5_000, 1_000)).toBe('unusable')
+    expect(readFileSync(path)).toHaveLength(2 * 1024 * 1024 + 1)
+  })
+
+  it('rejects contradictory records instead of releasing a reservation', () => {
+    const id = '0123456789abcdef'
+    const row = JSON.stringify({ j: id, e: 5_000, r: 1 })
+    writeFileSync(path, `${row}\n`)
+    const store = new ConsumedStore({ path, now: () => 1_000 })
+    expect(store.reserve(id, 5_000, 1_000)).toBe('unusable')
+    expect(readFileSync(path, 'utf8')).toBe(`${row}\n`)
   })
 })

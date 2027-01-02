@@ -63,6 +63,27 @@ function activationUrl(raw: string): string {
 }
 
 describe('createNativeActivation', () => {
+  it('checks the exact action origin, path, single query and platform before reservation', async () => {
+    const test = setup()
+    const raw = test.token.issue({ kind: 'session', sessionId: 's' }, NOW, 'linux-web')
+    const url = activationUrl(raw)
+    for (const invalid of [
+      url.replace(ORIGIN, 'https://example.org'),
+      url.replace('activate', 'click'),
+      `${url}&t=extra`,
+      `${url}#other`,
+      url.replace('127.0.0.1', 'x@127.0.0.1'),
+    ]) {
+      await test.handler(invalid)
+    }
+    for (const purpose of ['windows-web', 'windows-desktop', 'linux-desktop'] as const) {
+      await test.handler(activationUrl(test.token.issue({ kind: 'none' }, NOW, purpose)))
+    }
+    expect(test.activate).not.toHaveBeenCalled()
+    await test.handler(url)
+    expect(test.activate).toHaveBeenCalledOnce()
+  })
+
   it('verifies the token and runs the shared activator', async () => {
     const test = setup()
     const raw = test.token.issue({ kind: 'session', sessionId: 'session-a' })
@@ -79,6 +100,14 @@ describe('createNativeActivation', () => {
       pageId: null,
       atMs: NOW,
     })
+  })
+
+  it('records a successful SSE write without claiming a UI confirmation', async () => {
+    const test = setup()
+    test.setOutcome({ kind: 'delivered', clickId: CLICK_ID, focused: true, pageId: 'renderer' })
+    const raw = test.token.issue({ kind: 'session', sessionId: 'session-a' })
+    await test.handler(activationUrl(raw))
+    expect(test.recordClick).toHaveBeenCalledWith(expect.objectContaining({ result: 'dispatched' }))
   })
 
   it('records a window-only activation as focused', async () => {

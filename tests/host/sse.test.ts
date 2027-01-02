@@ -172,6 +172,70 @@ describe('SseHub', () => {
     expect(second.chunks.some((frame) => frame.includes('event: bye'))).toBe(true)
   })
 
+  it('refuses a blocked navigation instead of replaying it after desktop access can change', () => {
+    const hub = new SseHub()
+    const res = response()
+    res.shouldBlock = true
+    hub.open(pageId, res)
+    const { target, deepLink } = delivery(1)
+    const command = { clickId: 'c_0000000000000001', target, deepLink, atMs: 1 }
+    try {
+      expect(hub.sendNavigate(pageId, command)).toBe(false)
+      res.shouldBlock = false
+      res.emit('drain')
+      expect(res.chunks).toHaveLength(1)
+      expect(hub.sendNavigate(pageId, command)).toBe(true)
+      expect(res.chunks[1]).toContain('event: navigate')
+    } finally {
+      hub.closeAll('shutdown')
+    }
+  })
+
+  it('fails closed per item if delayed checks throw or return an oversized replacement', () => {
+    const hub = new SseHub()
+    const res = response()
+    res.shouldBlock = true
+    hub.open(pageId, res)
+    try {
+      const rejected = vi.fn()
+      const written = vi.fn()
+      hub.sendDelivery(pageId, delivery(1), {
+        onWritten: rejected,
+        refresh: () => {
+          throw new Error('unavailable')
+        },
+      })
+      hub.sendDelivery(pageId, delivery(2), {
+        onWritten: rejected,
+        refresh: () => ({ ...delivery(2), body: 'x'.repeat(40_000) }),
+      })
+      hub.sendDelivery(pageId, delivery(3), { onWritten: written, refresh: () => delivery(3) })
+      expect(written).not.toHaveBeenCalled()
+      res.shouldBlock = false
+      res.emit('drain')
+      expect(rejected).not.toHaveBeenCalled()
+      expect(written).toHaveBeenCalledOnce()
+      expect(res.chunks).toHaveLength(2)
+      expect(dataOf(res.chunks[1] as string)).toEqual(delivery(3))
+      expect(hub.dropped).toBe(2)
+    } finally {
+      hub.closeAll('shutdown')
+    }
+  })
+
+  it('counts the frame being flushed as well as the tail when drain hits a broken socket', () => {
+    const hub = new SseHub()
+    const res = response()
+    res.shouldBlock = true
+    hub.open(pageId, res)
+    hub.send(pageId, delivery(1))
+    hub.send(pageId, delivery(2))
+    res.failWrites = true
+    res.emit('drain')
+    expect(hub.size).toBe(0)
+    expect(hub.dropped).toBe(2)
+  })
+
   it('buffers bounded frames under backpressure and refuses the overflow', () => {
     const hub = new SseHub({ pingMs: 60_000, queueDepth: 2 })
     const res = response()
@@ -342,15 +406,15 @@ describe('SseHub', () => {
     const res = response()
     hub.open(pageId, res)
     const written = vi.fn()
-    expect(hub.sendDelivery(pageId, delivery(1), written)).toBe('sent')
+    expect(hub.sendDelivery(pageId, delivery(1), { onWritten: written })).toBe('sent')
     expect(written).toHaveBeenCalledTimes(1)
 
     res.shouldBlock = true
     const accepted = vi.fn()
-    expect(hub.sendDelivery(pageId, delivery(2), accepted)).toBe('sent')
+    expect(hub.sendDelivery(pageId, delivery(2), { onWritten: accepted })).toBe('sent')
     expect(accepted).toHaveBeenCalledTimes(1)
     const queued = vi.fn()
-    expect(hub.sendDelivery(pageId, delivery(3), queued)).toBe('sent')
+    expect(hub.sendDelivery(pageId, delivery(3), { onWritten: queued })).toBe('sent')
     expect(queued).not.toHaveBeenCalled()
     res.shouldBlock = false
     res.emit('drain')
@@ -365,7 +429,7 @@ describe('SseHub', () => {
     hub.open(pageId, res)
     expect(hub.sendDelivery(pageId, delivery(0))).toBe('sent')
     const queued = vi.fn()
-    expect(hub.sendDelivery(pageId, delivery(1), queued)).toBe('sent')
+    expect(hub.sendDelivery(pageId, delivery(1), { onWritten: queued })).toBe('sent')
     hub.closeAll('shutdown')
     expect(queued).not.toHaveBeenCalled()
   })
@@ -375,8 +439,10 @@ describe('SseHub', () => {
     const res = response()
     hub.open(pageId, res)
     expect(
-      hub.sendDelivery(pageId, delivery(1), () => {
-        throw new Error('listener failed')
+      hub.sendDelivery(pageId, delivery(1), {
+        onWritten: () => {
+          throw new Error('listener failed')
+        },
       }),
     ).toBe('sent')
     expect(res.chunks.some((frame) => frame.includes('event: deliver'))).toBe(true)

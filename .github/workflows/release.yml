@@ -9,9 +9,13 @@ permissions:
   contents: read
 
 jobs:
-  verify-windows:
-    runs-on: windows-latest
+  verify-desktop:
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -80,6 +84,8 @@ jobs:
             package/lib/sw.js \
             package/lib/host/routes/raise.js \
             package/lib/host/native/linux-notify.js \
+            package/lib/host/native/macos-notify.js \
+            package/lib/host/native/process-runner.js \
             package/lib/host/native/win32-toast.js \
             package/cordis.patch.yml \
             package/assets/raise-window.ps1 \
@@ -114,7 +120,7 @@ jobs:
           compression-level: 0
 
   release:
-    needs: [verify-windows, build-package]
+    needs: [verify-desktop, build-package]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

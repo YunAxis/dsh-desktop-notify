@@ -1,103 +1,62 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 苏拾柒 and 沐云Mvyvn
 
-/**
- * Show the DSH Desktop window from the Host process on Windows.
- *
- * Electron hides its window when the user closes it. A renderer focus call
- * cannot show a hidden window, and the registered `dsh://open` protocol does
- * not reliably reach the owning process when it is launched from the Host's
- * job object. The fixed PowerShell helper instead enumerates the windows of
- * the Electron parent process and focuses the largest Chrome widget window.
- * Only minimized or hidden windows need `ShowWindow`; no URL is accepted.
- */
-
-import { type ChildProcess, spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
+import type { LaunchResult } from '../launcher.ts'
+import { type LaunchProcessOptions, runLaunchProcess } from './launch-process.ts'
 import { windowsPowerShellPath } from './system-paths.ts'
 
-/** Result of one window raise. */
-export interface WindowRaiseResult {
-  readonly ok: boolean
-  readonly reason?: 'exit' | 'spawn-failed' | 'timeout' | 'helper-missing'
-}
+export type { SpawnLike as WindowSpawnLike } from './launch-process.ts'
 
-/** Spawn shape used by tests. */
-export type WindowSpawnLike = (
-  command: string,
-  args: readonly string[],
-  options: { readonly stdio: 'ignore'; readonly windowsHide: boolean },
-) => ChildProcess
+export type WindowRaiseResult =
+  | LaunchResult
+  | { readonly ok: false; readonly reason: 'helper-missing' }
+  | { readonly ok: false; readonly reason: 'foreground-unconfirmed' }
 
-/** Construction seam for the Windows raise helper. */
-export interface Win32WindowRaiserOptions {
+export interface Win32WindowRaiserOptions extends LaunchProcessOptions {
   readonly scriptPath: string
   readonly parentPid?: number
-  readonly spawn?: WindowSpawnLike
-  readonly timeoutMs?: number
-  /** Test seam; production checks the packaged asset on disk. */
   readonly scriptExists?: () => boolean
 }
 
-/** Build the Windows-only raise function. */
-export function createWin32WindowRaiser(
-  options: Win32WindowRaiserOptions,
-): () => Promise<WindowRaiseResult> {
-  const spawnImpl = options.spawn ?? spawn
-  const timeoutMs = options.timeoutMs ?? 8_000
+/** A second pass after shell activation can observe the window, never activate it again. */
+export function createWin32WindowRaiser(options: Win32WindowRaiserOptions) {
+  const parentPid = options.parentPid ?? process.ppid
   const scriptExists = options.scriptExists ?? (() => existsSync(options.scriptPath))
-  let inFlight: Promise<WindowRaiseResult> | undefined
-  const run = (): Promise<WindowRaiseResult> => {
-    if (options.scriptPath.length === 0 || !scriptExists()) {
-      return Promise.resolve({ ok: false, reason: 'helper-missing' })
-    }
-    const parentPid = options.parentPid ?? process.ppid
-    let child: ChildProcess
-    try {
-      child = spawnImpl(
-        windowsPowerShellPath(),
-        [
-          '-NoProfile',
-          '-NonInteractive',
-          '-WindowStyle',
-          'Hidden',
-          '-ExecutionPolicy',
-          'Bypass',
-          '-File',
-          options.scriptPath,
-          '-ParentPid',
-          String(parentPid),
-        ],
-        { stdio: 'ignore', windowsHide: true },
-      )
-    } catch {
-      return Promise.resolve({ ok: false, reason: 'spawn-failed' })
-    }
-    return new Promise<WindowRaiseResult>((resolve) => {
-      let settled = false
-      const finish = (result: WindowRaiseResult): void => {
-        if (settled) return
-        settled = true
-        clearTimeout(timer)
-        resolve(result)
-      }
-      const timer = setTimeout(() => {
-        child.kill()
-        finish({ ok: false, reason: 'timeout' })
-      }, timeoutMs)
-      child.once('error', () => {
-        finish({ ok: false, reason: 'spawn-failed' })
-      })
-      child.once('exit', (code) => {
-        finish(code === 0 ? { ok: true } : { ok: false, reason: 'exit' })
-      })
-    })
+  // Cold Windows PowerShell startup and Add-Type can exceed two seconds.
+  const launch = { ...options, timeoutMs: options.timeoutMs ?? 4_000 }
+  const run = async (verifyOnly: boolean): Promise<WindowRaiseResult> => {
+    if (!options.scriptPath || !scriptExists()) return { ok: false, reason: 'helper-missing' }
+    if (!Number.isSafeInteger(parentPid) || parentPid < 1 || parentPid > 0xffffffff)
+      return { ok: false, reason: 'spawn-failed' }
+    const result = await runLaunchProcess(
+      windowsPowerShellPath(),
+      [
+        '-NoProfile',
+        '-NonInteractive',
+        '-WindowStyle',
+        'Hidden',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-File',
+        options.scriptPath,
+        '-ParentPid',
+        String(parentPid),
+        ...(verifyOnly ? ['-VerifyOnly'] : []),
+      ],
+      launch,
+    )
+    if (!('code' in result)) return result
+    if (result.code === 0) return { ok: true }
+    return { ok: false, reason: result.code === 4 ? 'foreground-unconfirmed' : 'exit' }
   }
-  return () => {
-    if (inFlight !== undefined) return inFlight
-    inFlight = run().finally(() => {
-      inFlight = undefined
+  let active: Promise<WindowRaiseResult> | undefined
+  return (verifyOnly = false): Promise<WindowRaiseResult> => {
+    if (verifyOnly) return run(true)
+    if (active) return active
+    active = run(false).finally(() => {
+      active = undefined
     })
-    return inFlight
+    return active
   }
 }

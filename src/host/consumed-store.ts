@@ -19,6 +19,7 @@
  */
 
 import {
+  type BigIntStats,
   closeSync,
   constants,
   fstatSync,
@@ -26,7 +27,7 @@ import {
   lstatSync,
   mkdirSync,
   openSync,
-  readFileSync,
+  readSync,
   renameSync,
   unlinkSync,
   writeSync,
@@ -50,8 +51,11 @@ export const MAX_RESERVED = 4096
 /** Pruning runs on use at most this often. */
 const PRUNE_INTERVAL_MS = 60_000
 
-/** Rewrite the journal once it carries this many more lines than live entries. */
+/** Compact only above both this floor and four times the live set. */
 const COMPACT_MIN_LINES = 256
+// Even four records for each of 4096 live ids fit in under 1 MiB.
+const MAX_JOURNAL_BYTES = 2 * 1024 * 1024
+const SAFE_OPEN = (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0)
 
 const JTI_PATTERN = /^[0-9a-f]{16}$/
 
@@ -73,6 +77,7 @@ function parseRecord(line: string): ReservationRecord | null {
   const record = parsed as Record<string, unknown>
   const jti = record.j
   if (typeof jti !== 'string' || !JTI_PATTERN.test(jti)) return null
+  if (Object.keys(record).length !== 2) return null
   if (record.r === 1) return { jti, expiresAtMs: 0, release: true }
   const expiresAtMs = record.e
   if (typeof expiresAtMs !== 'number' || !Number.isSafeInteger(expiresAtMs)) return null
@@ -83,6 +88,38 @@ function errorCode(error: unknown): unknown {
   return typeof error === 'object' && error !== null && 'code' in error ? error.code : undefined
 }
 
+/** Refuse a stale snapshot before appending or replacing another writer's file. */
+function checkJournal(actual: BigIntStats, expected?: BigIntStats, added = 0): BigIntStats {
+  if (!actual.isFile() || actual.nlink !== 1n || actual.size > MAX_JOURNAL_BYTES)
+    throw new Error('unsafe notification journal')
+  if (
+    expected &&
+    (actual.dev !== expected.dev ||
+      actual.ino !== expected.ino ||
+      actual.size !== expected.size + BigInt(added))
+  )
+    throw new Error('notification journal changed')
+  return actual
+}
+
+function readJournal(path: string, expected: BigIntStats): string {
+  const handle = openSync(path, constants.O_RDONLY | SAFE_OPEN)
+  try {
+    checkJournal(fstatSync(handle, { bigint: true }), expected)
+    const bytes = Buffer.alloc(Number(expected.size))
+    let offset = 0
+    while (offset < bytes.length) {
+      const count = readSync(handle, bytes, offset, bytes.length - offset, null)
+      if (!count) throw new Error('incomplete notification journal')
+      offset += count
+    }
+    checkJournal(fstatSync(handle, { bigint: true }), expected)
+    return bytes.toString('utf8')
+  } finally {
+    closeSync(handle)
+  }
+}
+
 function writeAll(handle: number, text: string): void {
   const bytes = Buffer.from(text, 'utf8')
   let offset = 0
@@ -90,34 +127,6 @@ function writeAll(handle: number, text: string): void {
     const written = writeSync(handle, bytes, offset, bytes.length - offset)
     if (written <= 0) throw new Error('short write in the token journal')
     offset += written
-  }
-}
-
-/** The journal is private to this instance; never read or append through a link. */
-function openJournal(path: string, append: boolean): number {
-  const before = lstatSync(path, { throwIfNoEntry: false })
-  if (before && (!before.isFile() || before.nlink !== 1)) throw new Error('invalid journal')
-  const operation = append ? constants.O_WRONLY | constants.O_APPEND : constants.O_RDONLY
-  const create = append && !before ? constants.O_CREAT | constants.O_EXCL : 0
-  const handle = openSync(
-    path,
-    operation | create | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
-    0o600,
-  )
-  try {
-    const info = fstatSync(handle)
-    if (
-      !info.isFile() ||
-      info.nlink !== 1 ||
-      (!before && !append) ||
-      (before && (before.ino !== info.ino || before.dev !== info.dev))
-    ) {
-      throw new Error('journal changed')
-    }
-    return handle
-  } catch (error) {
-    closeSync(handle)
-    throw error
   }
 }
 
@@ -132,6 +141,7 @@ export class ConsumedStore {
   private nextPruneAt = 0
   private lines = 0
   private unusable = false
+  private journal: BigIntStats | undefined
 
   constructor(options: ConsumedStoreOptions = {}) {
     this.path = options.path
@@ -176,24 +186,26 @@ export class ConsumedStore {
 
   /** Return a reservation whose click produced no effect. */
   release(jti: string): void {
-    if (!this.entries.delete(jti)) return
-    if (this.path === undefined || this.unusable) return
-    if (!this.append({ jti, expiresAtMs: 0, release: true })) this.unusable = true
+    if (this.unusable || !this.entries.has(jti)) return
+    if (!this.append({ jti, expiresAtMs: 0, release: true })) {
+      this.unusable = true
+      return
+    }
+    this.entries.delete(jti)
     this.compactIfNeeded()
   }
 
   /** Replay the journal, dropping expired reservations and partial tail lines. */
   private replay(): void {
+    const path = this.path
+    if (!path) return
     let text: string
     try {
-      const handle = openJournal(this.path as string, false)
-      try {
-        text = readFileSync(handle, 'utf8')
-      } finally {
-        closeSync(handle)
-      }
-    } catch (error) {
-      if (errorCode(error) === 'ENOENT') return
+      const info = lstatSync(path, { bigint: true, throwIfNoEntry: false })
+      if (!info) return
+      this.journal = checkJournal(info)
+      text = readJournal(path, info)
+    } catch {
       this.unusable = true
       return
     }
@@ -242,12 +254,24 @@ export class ConsumedStore {
     const directory = dirname(path)
     let handle: number | undefined
     try {
-      mkdirSync(directory, { recursive: true, mode: 0o700 })
-      handle = openJournal(path, true)
-      writeAll(handle, `${line}\n`)
+      const previous = this.journal
+      if (!previous) mkdirSync(directory, { recursive: true, mode: 0o700 })
+      else checkJournal(lstatSync(path, { bigint: true }), previous)
+      // An absent path is created exclusively. Never recreate a journal
+      // removed after replay or adopt a file created by a different writer.
+      const create = previous ? 0 : constants.O_CREAT | constants.O_EXCL
+      handle = openSync(path, constants.O_WRONLY | constants.O_APPEND | SAFE_OPEN | create, 0o600)
+      const before = checkJournal(fstatSync(handle, { bigint: true }), previous)
+      const recordLine = `${line}\n`
+      writeAll(handle, recordLine)
       fsyncSync(handle)
+      this.journal = checkJournal(
+        lstatSync(path, { bigint: true }),
+        before,
+        Buffer.byteLength(recordLine),
+      )
       // The first record may also have created the journal's directory entry.
-      if (this.lines === 0) this.syncDirectory(directory)
+      if (!previous) this.syncDirectory(directory)
       return true
     } catch {
       return false
@@ -283,14 +307,18 @@ export class ConsumedStore {
     try {
       const handle = openSync(temporary, 'wx', 0o600)
       ownsTemporary = true
+      let replacement: BigIntStats
       try {
         writeAll(handle, body)
         fsyncSync(handle)
+        replacement = checkJournal(fstatSync(handle, { bigint: true }))
       } finally {
         closeSync(handle)
       }
+      checkJournal(lstatSync(path, { bigint: true }), this.journal)
       renameSync(temporary, path)
       ownsTemporary = false
+      this.journal = checkJournal(lstatSync(path, { bigint: true }), replacement)
       this.syncDirectory(dirname(path))
       this.lines = this.entries.size
     } catch {

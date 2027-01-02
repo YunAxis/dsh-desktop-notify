@@ -16,7 +16,6 @@ import {
 import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { DesktopInbox } from '../src/host/desktop-inbox.ts'
-import { IssuedDeliveries } from '../src/host/issued-deliveries.ts'
 import { windowsPowerShellPath } from '../src/host/native/system-paths.ts'
 import { createSpawnRunner } from '../src/host/native/win32-process-runner.ts'
 import { createWin32ToastBackend } from '../src/host/native/win32-toast.ts'
@@ -118,7 +117,7 @@ async function show() {
     secret,
     now: Date.now,
     registry: new PageRegistry({ now: Date.now }),
-    issued: new IssuedDeliveries(),
+    allowed: () => true,
     send: () => false,
     deepLink: () => '',
     record: assert.fail,
@@ -162,7 +161,7 @@ async function activateAfterShutdown(launch) {
     secret,
     now: Date.now,
     registry,
-    issued: new IssuedDeliveries(),
+    allowed: () => true,
     send(page, command) {
       commands.push({ page, command })
       return true
@@ -175,11 +174,13 @@ async function activateAfterShutdown(launch) {
     await inbox.start()
     assert.equal(commands.length, 0)
     const page = makePageId()
-    registry.attach(page, true)
+    const stream = registry.prepareStream(page, true, { seq: 1, reportAfter: 0, bindReports: true })
+    assert(stream.ok && stream.attach())
     registry.report(
       page,
       {
         runtime: 'desktop',
+        streamSeq: 1,
         seq: 1,
         focused: false,
         visibility: 'hidden',
@@ -196,6 +197,8 @@ async function activateAfterShutdown(launch) {
     assert(
       inbox.ack({
         entry: 'desktop',
+        pageId: page,
+        streamSeq: 1,
         targetKind: 'session',
         result: 'navigated',
         clickId: command.clickId,

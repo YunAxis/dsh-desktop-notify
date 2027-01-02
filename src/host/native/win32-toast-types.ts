@@ -8,6 +8,11 @@
  * process runner exchange them without depending on the backend class.
  */
 
+import type { NativeProcessRunner } from './process-runner.ts'
+
+export type { ProcessOutcome, ProcessOutcomeKind, ProcessRequest } from './process-runner.ts'
+export type Win32ProcessRunner = NativeProcessRunner
+
 /** One value the backend must write for a toast to be shown and clicked. */
 export interface RegistryWrite {
   /** Full HKCU key path understood by `reg.exe`. */
@@ -16,31 +21,6 @@ export interface RegistryWrite {
   readonly value: string | null
   /** `REG_SZ` data. Never includes notification text. */
   readonly data: string
-}
-
-/** A process the backend may start, described as data rather than as a shell line. */
-export interface ProcessRequest {
-  readonly file: string
-  readonly args: readonly string[]
-  /** Written to stdin; `undefined` closes stdin immediately. */
-  readonly stdin?: string
-  readonly timeoutMs: number
-}
-
-/** Final state of one child process. */
-export type ProcessOutcomeKind = 'ok' | 'exit' | 'timeout' | 'cancelled' | 'error' | 'overloaded'
-
-/** Result of one child process, without stderr (it may quote user text). */
-export interface ProcessOutcome {
-  readonly kind: ProcessOutcomeKind
-  readonly code: number | null
-  /** Bounded stdout; registry read-back uses it. */
-  readonly stdout: string
-}
-
-/** The OS boundary, injectable so tests never start PowerShell or reg.exe. */
-export interface Win32ProcessRunner {
-  run(request: ProcessRequest, signal: AbortSignal): Promise<ProcessOutcome>
 }
 
 /** File operations for the loopback port record, injectable for controlled tests. */
@@ -64,7 +44,7 @@ export interface Win32ToastOptions {
   readonly processes?: Win32ProcessRunner
   /** Defaults to the shipped click forwarder; tests inject a fixture path. */
   readonly clickScriptPath?: string
-  /** Defaults to `Date.now`; only the registration retry window reads it. */
+  /** Monotonic time for registration cooldowns. Diagnostics use wall time. */
   readonly now?: () => number
   /**
    * File that records the loopback port this process serves. Production passes

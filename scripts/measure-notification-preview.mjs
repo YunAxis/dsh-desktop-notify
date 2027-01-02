@@ -5,6 +5,7 @@ import { resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 const rounds = 5
+const batches = 64
 const events = 32
 const text = '🐋'.repeat(262_144)
 const input = {
@@ -35,12 +36,12 @@ async function measure(root) {
   }
   startSessions(ctx, { notify: async () => undefined }, { warn: noop, error: noop })
   if (typeof receive !== 'function') throw new Error('session listener missing')
-  for (let index = 0; index < 4; index++) receive(session, input)
+  for (let index = 0; index < 512; index++) receive(session, input)
   const samples = []
   for (let round = 0; round < rounds; round++) {
     const started = performance.now()
-    for (let index = 0; index < events; index++) receive(session, input)
-    samples.push(performance.now() - started)
+    for (let index = 0; index < events * batches; index++) receive(session, input)
+    samples.push((performance.now() - started) / batches)
   }
   samples.sort((left, right) => left - right)
   return samples[Math.floor(samples.length / 2)]
@@ -49,5 +50,5 @@ async function measure(root) {
 const roots = process.argv.slice(2)
 for (const [index, root] of (roots.length === 0 ? ['.'] : roots).entries()) {
   const ms = await measure(root)
-  console.log(`Build ${index + 1}: median ${ms.toFixed(2)} ms / ${events} synthetic 1 MiB messages`)
+  console.log(`Build ${index + 1}: median ${ms.toFixed(3)} ms / ${events} synthetic 1 MiB messages`)
 }

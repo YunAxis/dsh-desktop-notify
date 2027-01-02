@@ -44,7 +44,13 @@ export const Config = Schema.object({
   native: Schema.boolean()
     .default(true)
     .description(
-      '本机 Windows 桌面会话提醒可从通知中心重新打开；其他本机提醒可使用 Windows Toast 或 Linux D-Bus 后备。',
+      '允许本机使用 Windows Toast、Linux D-Bus 或 macOS 桌面端通知。远程访问仅使用浏览器通知。',
+    )
+    .volatile(),
+  experimentalNativeJump: Schema.boolean()
+    .default(false)
+    .description(
+      'Windows 本机网页的原生通知可通过 UI Automation 选中已有的 Firefox 或 Chrome 标签，标题会短暂显示随机标记。',
     )
     .volatile(),
   // Deliberately no schema default: parseConfig must still be able to tell
@@ -94,6 +100,7 @@ export interface PluginConfig {
   readonly defaultFocusGateEnabled: boolean
   /** Whether native delivery is enabled within the host-local boundary. */
   readonly native: boolean
+  readonly experimentalNativeJump?: boolean
   /** Extra diagnostic logging; never enables token logging. */
   readonly debug: boolean
   /** Whether other plugins may push through the `desktopNotify` service. */
@@ -124,6 +131,7 @@ const ConfigSchema = z
     silence: z.enum(SILENCE_MODES).default('session'),
     defaultFocusGateEnabled: z.boolean().default(DEFAULT_FOCUS_GATE_ENABLED),
     native: z.boolean().default(true),
+    experimentalNativeJump: z.boolean().default(false),
     debug: z.boolean().default(false),
     api: z.boolean().default(true),
     activeIntegrations: z.boolean().default(true),
@@ -161,6 +169,7 @@ export function parseConfig(raw: unknown): PluginConfig {
     silence: unwrap(source.silence),
     defaultFocusGateEnabled: unwrap(source.defaultFocusGateEnabled),
     native: unwrap(source.native),
+    experimentalNativeJump: unwrap(source.experimentalNativeJump),
     debug: unwrap(source.debug),
     api: unwrap(source.api),
     activeIntegrations: unwrap(source.activeIntegrations),
@@ -204,6 +213,9 @@ export function parseConfig(raw: unknown): PluginConfig {
     },
     get native() {
       return read('native', parsed.data.native)
+    },
+    get experimentalNativeJump() {
+      return readOptional('experimentalNativeJump') === true
     },
     get debug() {
       return read('debug', parsed.data.debug)

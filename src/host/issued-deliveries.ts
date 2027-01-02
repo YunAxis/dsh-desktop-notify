@@ -1,39 +1,55 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 苏拾柒 and 沐云Mvyvn
 
-/**
- * Delivery ids this process actually handed to a browser page.
- *
- * The ack route accepts diagnostics for real browser deliveries only. A page
- * that runs with the owner's authority must not be able to invent click rows
- * for deliveries the host never issued. The set is bounded and lives for the
- * process lifetime; an ack that arrives after the host restarted is ignored.
- */
+import type { AckReport } from '../shared/contract.ts'
+import type { TargetKind } from '../shared/target.ts'
+import type { ClickRecord } from './ledger.ts'
+
+/** Only host-observed facts, never the notification text, target value or receiver identity. */
+export interface BrowserRecipient {
+  readonly pageId: string
+  readonly targetKind: TargetKind
+}
+
+/** One outstanding receipt per frame that reached a browser transport. */
 export class IssuedDeliveries {
-  private readonly ids = new Set<string>()
+  private readonly pending = new Map<string, BrowserRecipient>()
+  private readonly accepted = new Set<string>()
   private readonly limit: number
 
   constructor(limit = 4096) {
+    if (!Number.isSafeInteger(limit) || limit < 1) throw new RangeError('invalid receipt capacity')
     this.limit = limit
   }
 
-  add(deliveryId: string): void {
-    // Re-adding moves the id to the young end so the oldest issued id is
-    // forgotten first.
-    this.ids.delete(deliveryId)
-    this.ids.add(deliveryId)
-    while (this.ids.size > this.limit) {
-      const oldest = this.ids.values().next()
-      if (oldest.done === true) break
-      this.ids.delete(oldest.value)
+  add(deliveryId: string, { pageId, targetKind }: BrowserRecipient): void {
+    this.pending.delete(deliveryId)
+    if (this.pending.size >= this.limit) {
+      const oldest = this.pending.keys().next()
+      if (!oldest.done) this.pending.delete(oldest.value)
     }
+    this.pending.set(deliveryId, { pageId, targetKind })
+  }
+
+  /** Claim both identifiers synchronously. Duplicates must not consume another pending delivery. */
+  acknowledge(report: AckReport, atMs: number): ClickRecord | null {
+    const { deliveryId, clickId, entry, result } = report
+    const recipient = this.pending.get(deliveryId)
+    if (!recipient || this.accepted.has(clickId)) return null
+    this.pending.delete(deliveryId)
+    this.accepted.add(clickId)
+    if (this.accepted.size > 256) {
+      const oldest = this.accepted.keys().next()
+      if (!oldest.done) this.accepted.delete(oldest.value)
+    }
+    return { clickId, entry, result, ...recipient, atMs }
   }
 
   has(deliveryId: string): boolean {
-    return this.ids.has(deliveryId)
+    return this.pending.has(deliveryId)
   }
 
   get size(): number {
-    return this.ids.size
+    return this.pending.size
   }
 }

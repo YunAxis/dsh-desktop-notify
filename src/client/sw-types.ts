@@ -41,10 +41,11 @@ export interface SwNotification {
 /** Window client reachable from the worker; `WindowClient` satisfies this shape. */
 export interface SwWindowClient {
   readonly url: string
+  readonly frameType?: 'auxiliary' | 'nested' | 'none' | 'top-level'
   /** True for the tab the user is looking at; used to prefer an already active window. */
   readonly focused: boolean
   focus(): Promise<unknown>
-  postMessage(message: unknown): void
+  postMessage(message: unknown, transfer: MessagePort[]): void
 }
 
 /** The `clients` global surface the worker uses. */
@@ -63,6 +64,7 @@ export interface SwExtendableEvent {
 
 /** One notification click; only the fields this plugin reads. */
 export interface SwNotificationClickEvent {
+  readonly isTrusted: boolean
   readonly notification: SwNotification
   waitUntil(promise: Promise<unknown>): void
 }

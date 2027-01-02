@@ -9,8 +9,9 @@
  * permission watcher, and Firefox compatibility state into the view.
  */
 
-import type { BrowserPreferences, BrowserPreferencesStore } from './browser-preferences.ts'
-import { type ClientContext, type ConfigFormLike, type LocaleLike, serviceOf } from './dsh-ctx.ts'
+import type { BrowserPreferencesStore, BrowserSound } from './browser-preferences.ts'
+import { importSound } from './custom-sound.ts'
+import { type ClientContext, type LocaleLike, serviceOf } from './dsh-ctx.ts'
 import { isFirefoxOnWindows, isWindows } from './firefox-pref.ts'
 import type { PagePipelineSource } from './page-pipeline.ts'
 import {
@@ -22,16 +23,12 @@ import { detectRuntime } from './runtime.ts'
 import { firefoxStatus, useFirefoxPref } from './settings-ui-firefox.ts'
 import { useSettingsForm } from './settings-ui-form.ts'
 import { deriveFirefoxCompatibility, deriveSettingsView, hostValueOf } from './settings-ui-model.ts'
-import type { PageFormLike, ReactLike } from './settings-ui-types.ts'
+import type { PageFormLike, ReactLike, SettingsUiOptions } from './settings-ui-types.ts'
 import { renderSettingsView } from './settings-ui-view.ts'
 import { useSettingsWriter } from './settings-ui-writer.ts'
 
-export interface SettingsPageOptions {
-  readonly react: ReactLike
+export interface SettingsPageOptions extends SettingsUiOptions {
   readonly ctx: ClientContext
-  readonly forms: { get(id: string): ConfigFormLike | null }
-  readonly browserPreferences: BrowserPreferencesStore
-  readonly pipeline: PagePipelineSource
 }
 
 function useSettingsLocale(React: ReactLike, ctx: ClientContext, visible: boolean) {
@@ -87,11 +84,57 @@ function useBrowserPreferences(React: ReactLike, store: BrowserPreferencesStore,
   }, [store, visible])
   return {
     ...local,
-    set(field: keyof BrowserPreferences, next: boolean): void {
-      store.set(field, next)
-    },
+    set: store.set,
     resetFocusGate(): void {
       store.resetFocusGate()
+    },
+  }
+}
+
+function useSoundControls(options: SettingsPageOptions, sound: BrowserSound, visible: boolean) {
+  const { react, browserPreferences: store, pipeline } = options
+  const [status, setStatus] = react.useState<'idle' | 'loading' | 'preview-error' | 'import-error'>(
+    'idle',
+  )
+  const generation = react.useRef(0)
+  const local = () =>
+    visible && pipeline.get().host?.access === 'local' && store.get().sound === sound
+  react.useEffect(() => {
+    setStatus('idle')
+    return () => {
+      generation.current += 1
+    }
+  }, [sound, visible])
+  return {
+    soundStatus: status,
+    onSound: (next: BrowserSound) => {
+      if (!local()) return
+      generation.current += 1
+      setStatus('idle')
+      store.set('sound', next)
+    },
+    onImport: (file: File) => {
+      if (!local()) return
+      const current = ++generation.current
+      setStatus('loading')
+      void importSound(file).then(
+        (clip) => {
+          if (current !== generation.current || !local()) return
+          setStatus('idle')
+          store.set('sound', clip)
+        },
+        () => {
+          if (current === generation.current && local()) setStatus('import-error')
+        },
+      )
+    },
+    onPreview: () => {
+      if (!local()) return
+      const current = ++generation.current
+      setStatus('idle')
+      void options.previewSound(sound).then((ok) => {
+        if (current === generation.current && local()) setStatus(ok ? 'idle' : 'preview-error')
+      })
     },
   }
 }
@@ -112,20 +155,27 @@ function usePagePipeline(React: ReactLike, source: PagePipelineSource, visible: 
 export function createSettingsPage(
   options: SettingsPageOptions,
 ): (props: { readonly view?: string; readonly form?: PageFormLike }) => unknown {
-  const { react: React, ctx, forms, browserPreferences, pipeline } = options
+  const { react: React, ctx, browserPreferences, pipeline } = options
 
   function Settings(props: { readonly view?: string; readonly form?: PageFormLike }): unknown {
-    const form = useSettingsForm(React, { ctx, form: props.form, forms })
     const visible = props.view !== 'summary'
+    const form = useSettingsForm(React, { ctx, form: props.form, visible })
     const locale = useSettingsLocale(React, ctx, visible)
     const permission = useBrowserPermission(React, visible)
     const preferences = useBrowserPreferences(React, browserPreferences, visible)
     const pipelineSnapshot = usePagePipeline(React, pipeline, visible)
+    const soundControls = useSoundControls(
+      options,
+      preferences.value.sound,
+      visible && pipelineSnapshot.host?.access === 'local',
+    )
     const firefox = useFirefoxPref(React, visible)
     const writer = useSettingsWriter(React, {
       form: props.form,
       fullForm: form.fullForm,
       snapshot: form.snapshot,
+      incoming: form.incoming,
+      visible,
     })
 
     if (props.view === 'summary') {
@@ -141,7 +191,7 @@ export function createSettingsPage(
           })
     // An optimistic host switch is not yet the default that delivery uses.
     const committed =
-      form.incoming?.status === 'unavailable' || form.snapshot === null
+      !form.incoming || form.incoming.status === 'unavailable' || form.snapshot === null
         ? null
         : (form.snapshot.value ?? {})
     const defaultFocusGateEnabled =
@@ -149,12 +199,13 @@ export function createSettingsPage(
         ? (pipelineSnapshot.host?.defaultFocusGateEnabled ?? true)
         : hostValueOf('defaultFocusGateEnabled', committed) === true
     return renderSettingsView({
-      react: React,
       windowsDesktop:
         typeof location !== 'undefined' && detectRuntime(location) === 'desktop' && isWindows(),
+      react: React,
       permission: permission.state,
       permissionBusy: permission.busy,
       browserPreferences: preferences.value,
+      ...soundControls,
       pageOnly: preferences.pageOnly,
       defaultFocusGateEnabled,
       host,

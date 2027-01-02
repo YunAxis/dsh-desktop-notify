@@ -24,8 +24,8 @@ function fakeReact(): ReactLike {
 }
 
 const browserPreferences: BrowserPreferencesStore = {
-  get: () => ({ browserEnabled: true, focusGateEnabled: true }),
-  getPageOnly: () => ({ browserEnabled: false, focusGateEnabled: false }),
+  get: () => ({ browserEnabled: true, focusGateEnabled: true, sound: 'system' }),
+  getPageOnly: () => ({ browserEnabled: false, focusGateEnabled: false, sound: false }),
   set: () => 'saved',
   resetFocusGate: () => 'saved',
   subscribe: () => () => undefined,
@@ -142,6 +142,7 @@ describe('settings page registration', () => {
       registerSettingsUi(test.ctx, {
         react: fakeReact(),
         browserPreferences,
+        previewSound: vi.fn(),
         pipeline: createPagePipeline(),
       }),
     ).toBe(true)
@@ -160,6 +161,7 @@ describe('settings page registration', () => {
       registerSettingsUi(test.ctx, {
         react: fakeReact(),
         browserPreferences,
+        previewSound: vi.fn(),
         pipeline: createPagePipeline(),
       }),
     ).toBe(false)

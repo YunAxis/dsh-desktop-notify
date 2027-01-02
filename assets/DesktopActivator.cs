@@ -54,14 +54,44 @@ public sealed class DesktopActivator : IClassFactory, INotificationActivationCal
         }
     }
 
+    static string ReadString(RegistryKey key, string name)
+    {
+        object value = key.GetValue(name, null, RegistryValueOptions.DoNotExpandEnvironmentNames);
+        Require(value is string && key.GetValueKind(name) == RegistryValueKind.String);
+        return (string)value;
+    }
+
     static bool Owned(string path)
     {
         using (var machine = Registry.LocalMachine.OpenSubKey(path)) Require(machine == null);
         using (var key = Registry.CurrentUser.OpenSubKey(path))
         {
             if (key == null) return false;
-            Require((string)key.GetValue(Owner) == Marker &&
-                String.Equals((string)key.GetValue("StateDirectory"), state, StringComparison.OrdinalIgnoreCase));
+            Require(ReadString(key, Owner) == Marker &&
+                String.Equals(ReadString(key, "StateDirectory"), state, StringComparison.OrdinalIgnoreCase));
+            // Do not adopt or delete unrelated values or a nested external registration.
+            if (path == AppKey)
+            {
+                Require(key.SubKeyCount == 0);
+                foreach (var name in key.GetValueNames())
+                    Require(name == Owner || name == "StateDirectory" || name == "DisplayName" ||
+                        name == "IconUri" || name == "CustomActivator");
+            }
+            else
+            {
+                Require(key.ValueCount == 2 && key.SubKeyCount <= 1);
+                if (key.SubKeyCount == 1)
+                    using (var server = key.OpenSubKey("LocalServer32"))
+                    {
+                        Require(server != null && server.SubKeyCount == 0 && server.ValueCount <= 1);
+                        if (server.ValueCount == 1)
+                        {
+                            string command = ReadString(server, "");
+                            Require(command.StartsWith("\"", StringComparison.Ordinal) &&
+                                command.EndsWith("\\desktop-activator.exe\" --serve \"" + state + "\"", StringComparison.OrdinalIgnoreCase));
+                        }
+                    }
+            }
             return true;
         }
     }
@@ -104,8 +134,12 @@ public sealed class DesktopActivator : IClassFactory, INotificationActivationCal
                 bool hasApp = Owned(AppKey), hasClass = Owned(ClassKey);
                 if (icon == null)
                 {
-                    if (hasApp) Registry.CurrentUser.DeleteSubKeyTree(AppKey);
-                    if (hasClass) Registry.CurrentUser.DeleteSubKeyTree(ClassKey);
+                    if (hasApp) Registry.CurrentUser.DeleteSubKey(AppKey);
+                    if (hasClass)
+                    {
+                        Registry.CurrentUser.DeleteSubKey(ClassKey + @"\LocalServer32", false);
+                        Registry.CurrentUser.DeleteSubKey(ClassKey);
+                    }
                     Require(!Owned(AppKey) && !Owned(ClassKey));
                     return;
                 }

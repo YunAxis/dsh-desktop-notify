@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 苏拾柒 and 沐云Mvyvn
 
-import { createServer, type IncomingMessage } from 'node:http'
+import { createServer, type IncomingMessage, request } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { HostContext, LoggerLike, PeerScope, WebRouteLike } from '../../src/host/dsh.ts'
+import { IssuedDeliveries } from '../../src/host/issued-deliveries.ts'
 import { PageRegistry } from '../../src/host/page-registry.ts'
 import { createRateLimiter } from '../../src/host/rate-limit.ts'
 import { createAckHandler } from '../../src/host/routes/ack.ts'
@@ -34,9 +35,10 @@ interface World {
   readonly webServer: FakeWebServer
   readonly registry: PageRegistry
   readonly hub: SseHub
+  readonly onDesktopAck: ReturnType<typeof vi.fn>
   readonly onAck: ReturnType<typeof vi.fn>
   readonly onChatGptReport: ReturnType<typeof vi.fn>
-  readonly issued: Set<string>
+  readonly unregister: ReturnType<typeof vi.fn>
   close(): Promise<void>
 }
 
@@ -89,8 +91,12 @@ async function createWorld(options: { issued?: string[] } = {}): Promise<World> 
   const registry = new PageRegistry({ now: () => now })
   const hub = new SseHub({ now: () => now, pingMs: 60_000 })
   const onAck = vi.fn()
-  const issued = new Set(options.issued)
+  const onDesktopAck = vi.fn(() => true)
+  const issued = new IssuedDeliveries()
+  for (const id of options.issued ?? [])
+    issued.add(id, { pageId: 'p_0123456789abcdef', targetKind: 'session' })
   const onChatGptReport = vi.fn()
+  const unregister = vi.fn(async () => true)
   const disposers: (() => void)[] = []
 
   const snapshot: StatusSnapshot = {
@@ -130,7 +136,8 @@ async function createWorld(options: { issued?: string[] } = {}): Promise<World> 
       now: () => now,
       logger: silentLogger,
       onAck,
-      isIssuedDelivery: (deliveryId) => issued.has(deliveryId),
+      onDesktopAck,
+      issued,
     }),
     raise: createRaiseHandler({
       raiseWindow: async () => ({ ok: true }),
@@ -138,7 +145,7 @@ async function createWorld(options: { issued?: string[] } = {}): Promise<World> 
       limiter: createRateLimiter({ windowMs: 60_000, limit: 30 }),
       now: () => now,
     }),
-    'uninstall-windows': createUninstallWindowsHandler({ unregister: async () => true }),
+    'uninstall-windows': createUninstallWindowsHandler({ unregister }),
   }
 
   const ctx: HostContext = {
@@ -196,8 +203,9 @@ async function createWorld(options: { issued?: string[] } = {}): Promise<World> 
     registry,
     hub,
     onAck,
+    onDesktopAck,
     onChatGptReport,
-    issued,
+    unregister,
     close: async () => {
       hub.closeAll('shutdown')
       for (const dispose of disposers) dispose()
@@ -364,21 +372,27 @@ describe('route admission', () => {
     expect(response.headers.get('allow')).toBe('GET')
   })
 
-  it('requires an explicit confirmation before unregistering', async () => {
+  it('requires explicit confirmation without extra fields before unregistering', async () => {
     const w = await world()
-    const missing = await fetch(`${w.base}/dnotify/uninstall-windows`, {
-      method: 'POST',
-      headers: { ...ownerClient, 'content-type': 'application/json' },
-      body: '{}',
-    })
-    expect(missing.status).toBe(400)
-    const confirmed = await fetch(`${w.base}/dnotify/uninstall-windows`, {
-      method: 'POST',
-      headers: { ...ownerClient, 'content-type': 'application/json' },
-      body: JSON.stringify({ confirm: true }),
-    })
+    const post = (value: unknown) =>
+      fetch(`${w.base}/dnotify/uninstall-windows`, {
+        method: 'POST',
+        headers: { ...ownerClient, 'content-type': 'application/json' },
+        body: JSON.stringify(value),
+      })
+    for (const value of [
+      {},
+      { confirm: false },
+      { confirm: 'true' },
+      { confirm: true, extra: 1 },
+    ]) {
+      expect((await post(value)).status).toBe(400)
+    }
+    expect(w.unregister).not.toHaveBeenCalled()
+    const confirmed = await post({ confirm: true })
     expect(confirmed.status).toBe(200)
     expect(await confirmed.json()).toEqual({ removed: true })
+    expect(w.unregister).toHaveBeenCalledTimes(1)
   })
 
   it('requires the owner and a loopback request to unregister Windows keys', async () => {
@@ -524,6 +538,17 @@ describe('page reports and acknowledgements', () => {
     expect(await stale.json()).toEqual({ accepted: false, reason: 'stale', stream: 'reconnect' })
   })
 
+  it('requests a new stream after a restart without registering the old stream report', async () => {
+    const w = await world()
+    const response = await fetch(`${w.base}/dnotify/pages/report`, {
+      method: 'POST',
+      headers: { ...ownerClient, 'content-type': 'application/json' },
+      body: reportBody({ streamSeq: 1 }),
+    })
+    expect(await response.json()).toEqual({ accepted: false, reason: 'stale', stream: 'reconnect' })
+    expect(w.registry.size).toBe(0)
+  })
+
   it('drops the reconnect request once the page holds a stream', async () => {
     const w = await world()
     const pageId = asPageId('p_0123456789abcdef')
@@ -630,6 +655,63 @@ describe('page reports and acknowledgements', () => {
     expect(w.registry.size).toBe(0)
   })
 
+  it('responds and closes HTTP/1.1 when an oversized POST is left unfinished', async () => {
+    const w = await world()
+    const response = Promise.withResolvers<IncomingMessage>()
+    const req = request(
+      `${w.base}/dnotify/pages/report`,
+      {
+        method: 'POST',
+        headers: {
+          ...ownerClient,
+          connection: 'keep-alive',
+          'content-type': 'application/json',
+          'content-length': '8192',
+        },
+      },
+      response.resolve,
+    )
+    req.on('error', response.reject)
+    try {
+      req.write(Buffer.alloc(4097, 0x61))
+      const res = await response.promise
+      res.resume()
+      expect(res.statusCode).toBe(413)
+      expect(res.headers.connection).toBe('close')
+      expect(w.registry.size).toBe(0)
+    } finally {
+      req.destroy()
+    }
+  })
+
+  it('isolates local desktop receipts from browser capabilities and rejects forwarded receipts', async () => {
+    const deliveryId = 'd_0123456789abcdef'
+    const w = await world({ issued: [deliveryId] })
+    const ack = { clickId: 'c_0123456789abcdef', deliveryId, result: 'navigated' }
+    const desktop = {
+      ...ack,
+      entry: 'desktop',
+      targetKind: 'session',
+      pageId: 'p_0123456789abcdef',
+      streamSeq: 3,
+    }
+    const post = async (body: unknown, headers: Record<string, string> = {}) =>
+      (
+        await fetch(`${w.base}/dnotify/ack`, {
+          method: 'POST',
+          headers: { ...ownerClient, 'content-type': 'application/json', ...headers },
+          body: JSON.stringify(body),
+        })
+      ).status
+    expect(await post({ ...desktop, streamSeq: undefined })).toBe(400)
+    expect(await post(desktop, { 'x-forwarded-for': '203.0.113.9' })).toBe(400)
+    expect(await post(desktop)).toBe(204)
+    expect(w.onDesktopAck).toHaveBeenCalledExactlyOnceWith(desktop)
+    expect(w.onAck).not.toHaveBeenCalled()
+    expect(await post({ ...ack, entry: 'browser-page' })).toBe(204)
+    expect(w.onAck).toHaveBeenCalledTimes(1)
+  })
+
   it('accepts each click id once', async () => {
     const w = await world({ issued: ['d_0123456789abcdef'] })
     const ack = {
@@ -665,9 +747,7 @@ describe('page reports and acknowledgements', () => {
     expect(ignored.status).toBe(204)
     expect(w.onAck).not.toHaveBeenCalled()
 
-    // An ignored acknowledgement must not occupy the click-id dedupe slot, and
-    // the real click ids the browser generates stay unrepeatable only by the
-    // host-issued delivery id check.
+    // An unknown delivery must not consume the click ID of a valid receipt.
     const valid = { ...unknown, deliveryId: 'd_0123456789abcdef' }
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const response = await fetch(`${w.base}/dnotify/ack`, {
@@ -679,9 +759,11 @@ describe('page reports and acknowledgements', () => {
     }
     expect(w.onAck).toHaveBeenCalledTimes(1)
     expect(w.onAck).toHaveBeenCalledWith(
-      expect.objectContaining({ deliveryId: 'd_0123456789abcdef' }),
-      expect.anything(),
-      expect.any(Number),
+      expect.objectContaining({
+        clickId: valid.clickId,
+        targetKind: 'session',
+        pageId: 'p_0123456789abcdef',
+      }),
     )
   })
 })
@@ -698,6 +780,32 @@ describe('service worker and event stream', () => {
       headers: { 'if-none-match': '"test-etag"' },
     })
     expect(cached.status).toBe(304)
+  })
+
+  it('only binds UI Automation to a direct, report-bound owner stream', async () => {
+    const w = await world()
+    const id = 'p_0123456789abcdef'
+    const attempt = async (seq: number, query: string, headers: Record<string, string>) => {
+      const res = await fetch(
+        `${w.base}/dnotify/events?pageId=${id}&seq=${seq}&nativeJump=chrome${query}`,
+        { headers },
+      )
+      try {
+        return w.hub.jumpChannel(id)?.browser
+      } finally {
+        await res.body?.cancel()
+      }
+    }
+    const bound = '&reportAfter=0&bindReports=1'
+    expect(await attempt(1, '&reportAfter=0', ownerClient)).toBeUndefined()
+    expect(await attempt(2, '&bindReports=1', ownerClient)).toBeUndefined()
+    expect(
+      await attempt(3, bound, { ...ownerClient, cookie: 'dsh-test=1; role=member' }),
+    ).toBeUndefined()
+    expect(
+      await attempt(4, bound, { ...ownerClient, 'x-forwarded-for': '127.0.0.1' }),
+    ).toBeUndefined()
+    expect(await attempt(5, bound, ownerClient)).toBe('chrome')
   })
 
   it('checks the report floor before accepting presence on a new stream', async () => {

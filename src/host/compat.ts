@@ -9,9 +9,8 @@ import { SUPPORTED_DSH_RANGE } from '../shared/version.ts'
 /**
  * Whether this runtime version is inside the published compatibility window.
  *
- * DSH itself evaluates plugin `engines.dsh` with `includePrerelease: true`;
- * match that so a prerelease host line such as `0.3.0-rc.4` is accepted by the
- * self-check exactly when the host accepts the plugin.
+ * Match DSH's `engines.dsh` check with `includePrerelease: true` so the
+ * self-check also accepts in-range prereleases such as `0.4.0-rc.2`.
  */
 export function isSupportedDshVersion(version: string): boolean {
   const normalized = version.trim()

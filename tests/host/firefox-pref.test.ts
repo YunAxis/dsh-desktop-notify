@@ -510,17 +510,57 @@ describe('Firefox preference manager', () => {
     })
   })
 
-  it('removes a later assignment when writing so its own line stays effective', async () => {
+  it('recognizes an immediately adjacent override and leaves user-owned assignments intact', async () => {
     const { root, user } = await fixture(true)
     const pref = manager(root)
     pref.apply('set')
     const text = await readFile(user, 'utf8')
-    await writeFile(user, `${text}\nuser_pref("${FIREFOX_NOTIFICATION_PREF}", true);\n`)
-    expect(pref.status().configured).toBe(false)
+    const original = `${text}user_pref("${FIREFOX_NOTIFICATION_PREF}", true);\n`
+    await writeFile(user, original)
+    expect(pref.status()).toMatchObject({
+      configured: false,
+      writable: false,
+      reason: 'user-js-conflict',
+    })
+    expect(pref.apply('set').error).toBe('user-js-conflict')
+    expect(await readFile(user, 'utf8')).toBe(original)
+  })
+
+  it.each(['manual', 'modified', 'extra', 'invalid encoding', 'near limit'])(
+    'never overwrites %s user.js content',
+    async (mode) => {
+      const { root, user } = await fixture(true)
+      const pref = manager(root)
+      pref.apply('set')
+      const block = await readFile(user, 'utf8')
+      const original =
+        mode === 'manual'
+          ? Buffer.from(`  user_pref( "${FIREFOX_NOTIFICATION_PREF}", false );\r\n`)
+          : mode === 'modified'
+            ? Buffer.from(block.replace('// <<<', 'user_pref("other",true);\n// <<<'))
+            : mode === 'extra'
+              ? Buffer.from(block + block)
+              : mode === 'near limit'
+                ? Buffer.from(`//${'x'.repeat(1024 * 1024 - 12)}`)
+                : Buffer.from([0x2f, 0x2f, 0xfe])
+      await writeFile(user, original)
+      expect(pref.apply('revert').error).toBeDefined()
+      expect(await readFile(user)).toEqual(original)
+    },
+  )
+
+  it('preserves surrounding bytes and line endings when toggling its own block', async () => {
+    const { root, user } = await fixture(true)
+    const pref = manager(root)
+    const start = '\ufeff// my settings  \r\n\r\n'
+    const end = '// final line  '
+    await writeFile(user, start)
     expect(pref.apply('set').error).toBeUndefined()
-    const after = await readFile(user, 'utf8')
-    expect(after.split(`user_pref("${FIREFOX_NOTIFICATION_PREF}"`)).toHaveLength(2)
-    expect(pref.status()).toMatchObject({ configured: true, managed: true, value: false })
+    const original = await readFile(user, 'utf8')
+    expect(original.startsWith(start)).toBe(true)
+    await writeFile(user, original + end)
+    expect(pref.apply('revert').error).toBeUndefined()
+    expect(await readFile(user, 'utf8')).toBe(original.replace('false', 'true') + end)
   })
 
   it('refuses to overwrite a user.js it cannot read safely', async () => {

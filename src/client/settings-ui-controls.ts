@@ -3,12 +3,10 @@
 
 /**
  * The form controls the settings page composes: a chevron icon, a switch row,
- * and the keyboard-accessible silence menu. React is supplied through props;
+ * and keyboard-accessible menus. React is supplied through props;
  * no component closes over module state.
  */
 
-import type { SilenceMode } from '../shared/kinds.ts'
-import { SILENCE_LABELS, SILENCE_OPTIONS } from './settings-ui-copy.ts'
 import type { ReactLike } from './settings-ui-types.ts'
 
 export interface SwitchProps {
@@ -33,19 +31,26 @@ export interface RowProps {
   readonly disabled: boolean
 }
 
-export interface SelectMenuProps {
+interface Choice<T extends string> {
+  readonly value: T
+  readonly label: string
+}
+
+export interface SelectMenuProps<T extends string> {
   readonly react: ReactLike
   readonly field: string
   readonly label: string
   readonly descriptionId?: string
-  readonly value: SilenceMode
+  readonly value: T
+  readonly options: readonly Choice<T>[]
+  readonly retry?: boolean
   readonly busyKey?: string
   readonly writable: boolean
   readonly busy: string | null
-  readonly onChange: (next: SilenceMode) => void
+  readonly onChange: (next: T) => void
 }
 
-interface SelectMenuState {
+interface SelectMenuState<T extends string> {
   readonly open: boolean
   readonly active: number
   readonly setOpen: (value: boolean | ((previous: boolean) => boolean)) => void
@@ -56,7 +61,7 @@ interface SelectMenuState {
   readonly locked: boolean
   readonly pending: boolean
   readonly saving: boolean
-  readonly choose: (next: SilenceMode) => void
+  readonly choose: (next: T) => void
   readonly move: (delta: number) => void
   readonly menuId: string
 }
@@ -140,14 +145,16 @@ export function Row(props: RowProps): unknown {
   )
 }
 
-function useSelectMenuState(React: ReactLike, props: SelectMenuProps): SelectMenuState {
+function useSelectMenuState<T extends string>(
+  React: ReactLike,
+  props: SelectMenuProps<T>,
+): SelectMenuState<T> {
   const [open, setOpen] = React.useState(false)
-  const [active, setActive] = React.useState(() =>
-    Math.max(
-      0,
-      SILENCE_OPTIONS.findIndex((option) => option.value === props.value),
-    ),
+  const selected = Math.max(
+    0,
+    props.options.findIndex((option) => option.value === props.value),
   )
+  const [active, setActive] = React.useState(selected)
   const wrap = React.useRef<HTMLDivElement | null>(null)
   const trigger = React.useRef<HTMLButtonElement | null>(null)
   const items = React.useRef<(HTMLButtonElement | null)[]>([])
@@ -169,13 +176,8 @@ function useSelectMenuState(React: ReactLike, props: SelectMenuProps): SelectMen
 
   React.useEffect(() => {
     if (!open) return
-    setActive(
-      Math.max(
-        0,
-        SILENCE_OPTIONS.findIndex((option) => option.value === props.value),
-      ),
-    )
-  }, [open])
+    setActive(selected)
+  }, [open, selected])
 
   React.useEffect(() => {
     if (!open) return
@@ -183,14 +185,14 @@ function useSelectMenuState(React: ReactLike, props: SelectMenuProps): SelectMen
     if (item !== null && item !== undefined) item.focus()
   }, [open, active])
 
-  const choose = (next: SilenceMode): void => {
+  const choose = (next: T): void => {
     setOpen(false)
     trigger.current?.focus()
-    if (!locked && !pending && next !== props.value) props.onChange(next)
+    if (!locked && !pending && (next !== props.value || props.retry)) props.onChange(next)
   }
 
   const move = (delta: number): void => {
-    const next = Math.min(SILENCE_OPTIONS.length - 1, Math.max(0, active + delta))
+    const next = Math.min(props.options.length - 1, Math.max(0, active + delta))
     setActive(next)
   }
 
@@ -213,10 +215,10 @@ function useSelectMenuState(React: ReactLike, props: SelectMenuProps): SelectMen
   }
 }
 
-function renderSelectTrigger(
+function renderSelectTrigger<T extends string>(
   React: ReactLike,
-  props: SelectMenuProps,
-  state: SelectMenuState,
+  props: SelectMenuProps<T>,
+  state: SelectMenuState<T>,
 ): unknown {
   const valueId = `${state.menuId}-value`
   return React.createElement(
@@ -255,17 +257,17 @@ function renderSelectTrigger(
     React.createElement(
       'span',
       { id: valueId, className: 'ddn-select__value' },
-      SILENCE_LABELS[props.value],
+      props.options.find((option) => option.value === props.value)?.label,
     ),
     renderChevron(React),
   )
 }
 
-function renderSelectOption(
+function renderSelectOption<T extends string>(
   React: ReactLike,
-  props: SelectMenuProps,
-  state: SelectMenuState,
-  option: (typeof SILENCE_OPTIONS)[number],
+  props: SelectMenuProps<T>,
+  state: SelectMenuState<T>,
+  option: Choice<T>,
   index: number,
 ): unknown {
   return React.createElement(
@@ -310,10 +312,10 @@ function renderSelectOption(
   )
 }
 
-function renderSelectMenuList(
+function renderSelectMenuList<T extends string>(
   React: ReactLike,
-  props: SelectMenuProps,
-  state: SelectMenuState,
+  props: SelectMenuProps<T>,
+  state: SelectMenuState<T>,
 ): unknown {
   return React.createElement(
     'div',
@@ -334,7 +336,7 @@ function renderSelectMenuList(
           state.setActive(0)
         } else if (event.key === 'End') {
           event.preventDefault()
-          state.setActive(SILENCE_OPTIONS.length - 1)
+          state.setActive(props.options.length - 1)
         } else if (event.key === 'Escape') {
           event.preventDefault()
           state.setOpen(false)
@@ -344,11 +346,11 @@ function renderSelectMenuList(
         }
       },
     },
-    SILENCE_OPTIONS.map((option, index) => renderSelectOption(React, props, state, option, index)),
+    props.options.map((option, index) => renderSelectOption(React, props, state, option, index)),
   )
 }
 
-export function SelectMenu(props: SelectMenuProps): unknown {
+export function SelectMenu<T extends string>(props: SelectMenuProps<T>): unknown {
   const React = props.react
   const state = useSelectMenuState(React, props)
   return React.createElement(

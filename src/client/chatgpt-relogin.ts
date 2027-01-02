@@ -9,18 +9,11 @@ import {
   CLIENT_HEADER,
   CLIENT_HEADER_VALUE,
 } from '../shared/contract.ts'
+import { boundedRequest, SAME_ORIGIN, waitForRetry } from './request-policy.ts'
 
 const STATUS_PATH = '/_dsh/dsh-chatgpt-sub/getCodexBridgeStatus'
 const REQUEST_TIMEOUT_MS = 1_500
 const RETRY_DELAY_MS = 1_250
-
-const SAME_ORIGIN = {
-  mode: 'same-origin',
-  credentials: 'same-origin',
-  redirect: 'error',
-  cache: 'no-store',
-  referrerPolicy: 'origin',
-} as const satisfies RequestInit
 
 type Status = Pick<ChatGptReloginReport, 'code' | 'lastSyncAt'> | 'retry' | null
 
@@ -56,46 +49,8 @@ function inspectStatus(value: unknown): Status {
     : null
 }
 
-function boundedRequest<T>(
-  lifetime: AbortSignal,
-  request: (signal: AbortSignal) => Promise<T>,
-): Promise<T | null> {
-  if (lifetime.aborted) return Promise.resolve(null)
-  const controller = new AbortController()
-  return new Promise((resolve) => {
-    const settle = (value: T | null) => {
-      clearTimeout(timeout)
-      lifetime.removeEventListener('abort', cancel)
-      resolve(value)
-    }
-    const cancel = () => {
-      controller.abort()
-      settle(null)
-    }
-    const timeout = setTimeout(cancel, REQUEST_TIMEOUT_MS)
-    lifetime.addEventListener('abort', cancel, { once: true })
-    const finish = (value: T | null) => {
-      if (!controller.signal.aborted) settle(value)
-    }
-    request(controller.signal).then(finish, () => finish(null))
-  })
-}
-
-function waitForRetry(signal: AbortSignal): Promise<void> {
-  if (signal.aborted) return Promise.resolve()
-  return new Promise((resolve) => {
-    const done = () => {
-      clearTimeout(timer)
-      signal.removeEventListener('abort', done)
-      resolve()
-    }
-    const timer = setTimeout(done, RETRY_DELAY_MS)
-    signal.addEventListener('abort', done, { once: true })
-  })
-}
-
 function readStatus(signal: AbortSignal, fetchImpl: typeof fetch): Promise<Status> {
-  return boundedRequest(signal, async (requestSignal) => {
+  return boundedRequest(signal, REQUEST_TIMEOUT_MS, async (requestSignal) => {
     const response = await fetchImpl(STATUS_PATH, {
       ...SAME_ORIGIN,
       method: 'GET',
@@ -118,7 +73,7 @@ export async function confirmChatGptRelogin(
 ): Promise<void> {
   let status = await readStatus(signal, fetchImpl)
   if (status === 'retry') {
-    await waitForRetry(signal)
+    await waitForRetry(signal, RETRY_DELAY_MS)
     status = await readStatus(signal, fetchImpl)
   }
   if (status === null || status === 'retry') return
@@ -129,7 +84,7 @@ export async function confirmChatGptRelogin(
     code: status.code,
     lastSyncAt: status.lastSyncAt,
   }
-  await boundedRequest(signal, async (requestSignal) => {
+  await boundedRequest(signal, REQUEST_TIMEOUT_MS, async (requestSignal) => {
     await fetchImpl(CHATGPT_RELOGIN_REPORT_PATH, {
       ...SAME_ORIGIN,
       method: 'POST',

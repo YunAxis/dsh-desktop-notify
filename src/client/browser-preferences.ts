@@ -1,11 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 苏拾柒 and 沐云Mvyvn
 
+import { type CustomSound, isCustomSound } from './custom-sound.ts'
+import { PRESETS } from './sound-presets.ts'
+
+export const BROWSER_SOUNDS = ['silent', 'system', ...PRESETS] as const
+export type BrowserSound = (typeof BROWSER_SOUNDS)[number] | CustomSound
+export type BrowserSwitch = 'browserEnabled' | 'focusGateEnabled'
+
 /** Notification choices owned by this browser profile and origin. */
 export interface BrowserPreferences {
   readonly browserEnabled: boolean
   /** `undefined` inherits the host default without writing to this browser. */
   readonly focusGateEnabled: boolean | undefined
+  readonly sound: BrowserSound
 }
 
 export type PageOnlyPreferences = Readonly<Record<keyof BrowserPreferences, boolean>>
@@ -14,7 +22,10 @@ type SaveResult = 'saved' | 'page-only'
 export interface BrowserPreferencesStore {
   get(): BrowserPreferences
   getPageOnly(): PageOnlyPreferences
-  set(field: keyof BrowserPreferences, value: boolean): SaveResult
+  set<K extends keyof BrowserPreferences>(
+    field: K,
+    value: NonNullable<BrowserPreferences[K]>,
+  ): SaveResult
   resetFocusGate(): SaveResult
   subscribe(listener: (value: BrowserPreferences) => void): () => void
   dispose(): void
@@ -23,7 +34,11 @@ export interface BrowserPreferencesStore {
 const KEYS = {
   browserEnabled: 'dsh-desktop-notify:browser-notifications:v1',
   focusGateEnabled: 'dsh-desktop-notify:focus-gate:v1',
-} as const
+  sound: 'dsh-desktop-notify:sound:v1',
+} as const satisfies Record<keyof BrowserPreferences, string>
+
+const FIELDS = Object.keys(KEYS) as (keyof BrowserPreferences)[]
+const SAVED: PageOnlyPreferences = { browserEnabled: false, focusGateEnabled: false, sound: false }
 
 type PreferenceWindow = Pick<Window, 'localStorage' | 'addEventListener' | 'removeEventListener'>
 
@@ -31,36 +46,42 @@ function storedBoolean(value: string | null): boolean | undefined {
   return value === 'true' ? true : value === 'false' ? false : undefined
 }
 
-/** Same-origin tabs read committed values; unavailable storage leaves a page-local choice. */
-export function createBrowserPreferences(window: PreferenceWindow): BrowserPreferencesStore {
-  const listeners = new Set<(value: BrowserPreferences) => void>()
-  const read = (field: keyof BrowserPreferences): boolean | undefined => {
+function storedSound(value: string | null): BrowserSound {
+  if (isCustomSound(value)) return value
+  return BROWSER_SOUNDS.find((sound) => sound === value) ?? 'system'
+}
+
+function initialPreferences(window: PreferenceWindow): BrowserPreferences {
+  const read = (field: keyof BrowserPreferences): string | null => {
     try {
-      return storedBoolean(window.localStorage.getItem(KEYS[field]))
+      return window.localStorage.getItem(KEYS[field])
     } catch {
-      return undefined
+      return null
     }
   }
-  let value: BrowserPreferences = {
-    browserEnabled: read('browserEnabled') ?? true,
-    focusGateEnabled: read('focusGateEnabled'),
+  return {
+    browserEnabled: storedBoolean(read('browserEnabled')) ?? true,
+    focusGateEnabled: storedBoolean(read('focusGateEnabled')),
+    sound: storedSound(read('sound')),
   }
-  let pageOnly: PageOnlyPreferences = { browserEnabled: false, focusGateEnabled: false }
+}
+
+/** Same-origin tabs read committed values; unavailable storage leaves a page-local choice. */
+export function createBrowserPreferences(
+  window: PreferenceWindow,
+): BrowserPreferencesStore & { allowsNotifications(): boolean } {
+  const listeners = new Set<(value: BrowserPreferences) => void>()
+  let value = initialPreferences(window)
+  let pageOnly = SAVED
   const update = (next: BrowserPreferences, unsaved: PageOnlyPreferences): void => {
-    if (
-      next.browserEnabled === value.browserEnabled &&
-      next.focusGateEnabled === value.focusGateEnabled &&
-      unsaved.browserEnabled === pageOnly.browserEnabled &&
-      unsaved.focusGateEnabled === pageOnly.focusGateEnabled
-    )
-      return
+    if (FIELDS.every((key) => next[key] === value[key] && unsaved[key] === pageOnly[key])) return
     value = next
     pageOnly = unsaved
     for (const listener of listeners) listener(value)
   }
   const sync = (event?: StorageEvent): void => {
     const key = event?.key ?? null
-    if (key !== null && key !== KEYS.browserEnabled && key !== KEYS.focusGateEnabled) return
+    if (key !== null && !FIELDS.some((field) => key === KEYS[field])) return
     try {
       const storage = window.localStorage
       if (event !== undefined && event.storageArea !== storage) return
@@ -78,6 +99,10 @@ export function createBrowserPreferences(window: PreferenceWindow): BrowserPrefe
         next.focusGateEnabled = storedBoolean(storage.getItem(KEYS.focusGateEnabled))
         unsaved.focusGateEnabled = false
       }
+      if (readKey('sound')) {
+        next.sound = storedSound(storage.getItem(KEYS.sound))
+        unsaved.sound = false
+      }
       update(next, unsaved)
     } catch {
       // A denied read does not replace an existing page-only choice.
@@ -86,7 +111,10 @@ export function createBrowserPreferences(window: PreferenceWindow): BrowserPrefe
   const restore = (event: PageTransitionEvent): void => {
     if (event.persisted) sync()
   }
-  const save = (field: keyof BrowserPreferences, next: boolean | undefined): SaveResult => {
+  const save = <K extends keyof BrowserPreferences>(
+    field: K,
+    next: BrowserPreferences[K],
+  ): SaveResult => {
     let result: SaveResult = 'saved'
     try {
       const storage = window.localStorage
@@ -95,11 +123,7 @@ export function createBrowserPreferences(window: PreferenceWindow): BrowserPrefe
     } catch {
       result = 'page-only'
     }
-    const preferences =
-      field === 'focusGateEnabled'
-        ? { ...value, focusGateEnabled: next }
-        : { ...value, browserEnabled: next ?? true }
-    update(preferences, { ...pageOnly, [field]: result === 'page-only' })
+    update({ ...value, [field]: next }, { ...pageOnly, [field]: result === 'page-only' })
     return result
   }
   window.addEventListener('storage', sync)
@@ -107,6 +131,17 @@ export function createBrowserPreferences(window: PreferenceWindow): BrowserPrefe
   return {
     get: () => value,
     getPageOnly: () => pageOnly,
+    // A queued storage event can trail a click or a display. Check only the
+    // consent key at the side effect, without turning an unseen opt-in into
+    // permission or overriding an explicit page-only choice.
+    allowsNotifications() {
+      if (!value.browserEnabled || pageOnly.browserEnabled) return value.browserEnabled
+      try {
+        return window.localStorage.getItem(KEYS.browserEnabled) !== 'false'
+      } catch {
+        return value.browserEnabled
+      }
+    },
     set: save,
     resetFocusGate: () => save('focusGateEnabled', undefined),
     subscribe(listener) {

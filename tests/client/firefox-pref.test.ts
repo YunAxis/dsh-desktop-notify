@@ -42,6 +42,13 @@ describe('Firefox preference client', () => {
     expect(isFirefoxOnWindows()).toBe(false)
   })
 
+  it('does not read preference data from a redirected response', async () => {
+    const json = vi.fn()
+    vi.stubGlobal('fetch', async () => ({ ok: true, redirected: true, json }))
+    expect(await readFirefoxPref()).toBeNull()
+    expect(json).not.toHaveBeenCalled()
+  })
+
   it('reads and writes through the host route', async () => {
     const snapshot = {
       available: true,
@@ -75,7 +82,12 @@ describe('Firefox preference client', () => {
     expect(fetchMock).toHaveBeenNthCalledWith(
       2,
       '/dnotify/firefox-pref',
-      expect.objectContaining({ body: JSON.stringify({ action: 'set', restart: true }) }),
+      expect.objectContaining({
+        mode: 'same-origin',
+        redirect: 'error',
+        referrerPolicy: 'origin',
+        body: JSON.stringify({ action: 'set', restart: true }),
+      }),
     )
   })
 

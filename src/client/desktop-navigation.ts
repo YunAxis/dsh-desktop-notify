@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 苏拾柒 and 沐云Mvyvn
 
-import type { AckReport, AckResult } from '../shared/contract.ts'
+import type { AckResult, DesktopAckReport } from '../shared/contract.ts'
 import {
   type ClientContext,
   type SessionsLike,
@@ -26,11 +26,11 @@ export type DesktopFailure = 'archived' | 'session-failed' | 'not-ready'
 /** Only native desktop commands carry a delivery id and need verified acknowledgements. */
 export function createDesktopNavigation(
   ctx: ClientContext,
-  raise: () => void,
-  ack: (report: AckReport) => void,
+  raise: (id: string) => void,
+  ack: (report: DesktopAckReport) => void,
   notice?: (reason: DesktopFailure) => void,
 ) {
-  const completed = new Map<string, AckReport>()
+  const completed = new Map<string, DesktopAckReport>()
   let pending: { clickId: string; stop: (report: boolean) => void } | undefined
   let disposed = false
 
@@ -43,7 +43,7 @@ export function createDesktopNavigation(
       return
     }
     cancel()
-    raise()
+    raise(id)
 
     let opened = false
     let queued = false
@@ -56,7 +56,7 @@ export function createDesktopNavigation(
       off()
       for (const unsubscribe of listeners.values()) unsubscribe()
       if (!report) return
-      const value: AckReport = {
+      const value: DesktopAckReport = {
         clickId,
         deliveryId,
         entry: 'desktop',

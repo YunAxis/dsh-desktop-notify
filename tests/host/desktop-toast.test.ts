@@ -7,7 +7,7 @@ import {
   type ProcessOutcome,
   type ProcessRequest,
 } from '../../src/host/native/win32-toast.ts'
-import { createNativeReadiness } from '../../src/host/native-readiness.ts'
+import { createNativeReadiness, desktopClick } from '../../src/host/native-readiness.ts'
 
 const ticket = 'e'.repeat(64)
 const identity = 'YunAxis.DSH.DesktopNotify'
@@ -64,11 +64,13 @@ describe('durable Windows session toast', () => {
       const show = requests.find((r) => r.stdin)
       expect(show?.args).toContain(identity)
       expect(show?.args).toContain('-ExpiresAt')
+      expect(show?.args).toContain('ddn-sessions')
       expect(show?.args.join(' ')).not.toContain(ticket)
       expect(show?.stdin).toContain(`activationType="foreground" launch="${ticket}"`)
       expect(show?.stdin).toContain('完成 &amp; &lt;测试&gt;')
       expect(show?.stdin).not.toMatch(/ddn1\.|https?:|dsh:|protocol/)
       expect(backend.clickStatus?.()).toBe('ready')
+      expect(desktopClick(backend)).toBe('action')
       expect(await backend.clearHistory?.()).toBe(true)
       expect(
         requests.some((r) => r.args.includes('-Clear') || r.args.includes('--unregister')),
@@ -164,7 +166,12 @@ describe('durable Windows session toast', () => {
         expect(await backend.prepareDesktop?.()).toBe(false)
         expect((await backend.show(item)).ok).toBe(false)
         expect(
-          requests.filter((r) => r.args.includes('-Clear') && r.args.includes(identity)),
+          requests.filter(
+            (r) =>
+              r.args.includes('-Clear') &&
+              r.args.includes(identity) &&
+              r.args.includes('ddn-sessions'),
+          ),
         ).toHaveLength(fail ? 0 : 1)
       } finally {
         await backend.dispose()

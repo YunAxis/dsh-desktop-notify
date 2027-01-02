@@ -18,7 +18,9 @@ import {
   type ChatGptCheck,
   type Delivery,
   type HelloData,
+  type JumpBrowser,
   LIMITS,
+  type NativeJumpMessage,
   type NavigateCommand,
 } from '../shared/contract.ts'
 
@@ -28,6 +30,13 @@ const DEFAULT_BLOCK_TIMEOUT_MS = 60_000
 
 type EndReason = 'replaced' | 'shutdown'
 type CloseReason = EndReason | 'transport-closed' | 'transport-failed'
+type RefreshDelivery = () => Delivery | null
+
+/** Revalidate only on drain. Issue acknowledgements only after the write. */
+export interface DeliveryHooks {
+  readonly refresh?: RefreshDelivery
+  readonly onWritten?: () => void
+}
 
 interface Connection {
   readonly pageId: string
@@ -35,6 +44,7 @@ interface Connection {
   readonly onClose: (() => void) | undefined
   readonly unlisten: () => void
   readonly chatGptPeerId: string | undefined
+  readonly jumpBrowser: JumpBrowser | undefined
   pingTimer: NodeJS.Timeout | undefined
   blockTimer: NodeJS.Timeout | undefined
   readonly queue: QueuedFrame[]
@@ -42,8 +52,8 @@ interface Connection {
 }
 
 interface QueuedFrame {
-  readonly body: string
-  readonly onWritten?: () => void
+  readonly pending: string | RefreshDelivery
+  readonly onWritten: (() => void) | undefined
 }
 
 function responseEnded(res: ServerResponse): boolean {
@@ -59,6 +69,11 @@ export interface SseHubOptions {
 }
 
 interface OpenOptions {
+  readonly jumpBrowser?: JumpBrowser
+  readonly signal?: AbortSignal | undefined
+  readonly streamSeq?: number | undefined
+  /** Publish presence only once the response accepts its greeting. */
+  readonly attach?: () => boolean
   readonly startupMarket?: boolean
   readonly chatGptPeerId?: string
 }
@@ -68,6 +83,18 @@ export type SseSendResult = 'sent' | 'missing' | 'too-large' | 'backpressure'
 
 function frame(event: string, data: unknown): string {
   return `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`
+}
+
+function refreshedFrame(refresh: RefreshDelivery): string | null {
+  try {
+    const delivery = refresh()
+    if (delivery === null) return null
+    const body = frame('deliver', delivery)
+    return Buffer.byteLength(body, 'utf8') <= MAX_FRAME_BYTES ? body : null
+  } catch {
+    // Losing access to the live settings invalidates only this delivery.
+    return null
+  }
 }
 
 /** The per-page stream registry. */
@@ -88,7 +115,12 @@ export class SseHub {
   }
 
   /** Open (or replace) the stream for one page. */
-  open(pageId: string, res: ServerResponse, onClose?: () => void, options: OpenOptions = {}): void {
+  open(
+    pageId: string,
+    res: ServerResponse,
+    onClose?: () => void,
+    options: OpenOptions = {},
+  ): boolean {
     const ended = (): void => this.finish(connection, 'transport-closed')
     const failed = (): void => this.finish(connection, 'transport-failed')
     const drained = (): void => {
@@ -100,7 +132,9 @@ export class SseHub {
       res,
       onClose,
       chatGptPeerId: options.chatGptPeerId,
+      jumpBrowser: options.jumpBrowser,
       unlisten: () => {
+        options.signal?.removeEventListener('abort', failed)
         res.off('close', ended)
         res.off('finish', ended)
         res.off('error', failed)
@@ -113,8 +147,16 @@ export class SseHub {
     }
     if (responseEnded(res)) {
       ended()
-      return
+      return false
     }
+    if (options.signal?.aborted) {
+      failed()
+      return false
+    }
+    res.once('close', ended)
+    res.once('finish', ended)
+    res.on('error', failed)
+    options.signal?.addEventListener('abort', failed, { once: true })
     try {
       res.statusCode = 200
       res.setHeader('content-type', 'text/event-stream; charset=utf-8')
@@ -123,27 +165,29 @@ export class SseHub {
       res.setHeader('x-accel-buffering', 'no')
       res.setHeader('x-content-type-options', 'nosniff')
       res.setHeader('referrer-policy', 'no-referrer')
-    } catch {
-      failed()
-      return
-    }
-
-    this.close(pageId, 'replaced')
-    this.connections.set(pageId, connection)
-    res.once('close', ended)
-    res.once('finish', ended)
-    res.on('error', failed)
-
-    const hello: HelloData = {
-      pageId,
-      serverTimeMs: this.now(),
-      deliverySeq: this.deliveryCounter,
-      ...(options.startupMarket === true ? { startupMarket: true } : {}),
-    }
-    if (this.write(connection, frame('hello', hello))) {
+      const hello: HelloData = {
+        pageId,
+        ...(options.streamSeq === undefined ? {} : { streamSeq: options.streamSeq }),
+        serverTimeMs: this.now(),
+        deliverySeq: this.deliveryCounter,
+        ...(options.startupMarket === true ? { startupMarket: true } : {}),
+      }
+      if (!this.write(connection, frame('hello', hello))) return false
+      if (responseEnded(res) || options.attach?.() === false) {
+        failed()
+        return false
+      }
       res.on('drain', drained)
       this.schedulePing(connection)
+    } catch {
+      failed()
+      return false
     }
+    // Publish the new owner before cleanup can trigger any synchronous socket callbacks.
+    const previous = this.connections.get(pageId)
+    this.connections.set(pageId, connection)
+    if (previous) this.finish(previous, 'replaced')
+    return !connection.closed
   }
 
   /** Send one delivery; false means the page has no stream or the frame was dropped. */
@@ -151,23 +195,38 @@ export class SseHub {
     return this.sendDelivery(pageId, delivery) === 'sent'
   }
 
-  /** Send one delivery and say why a refusal happened, for the caller's diagnostics. */
-  sendDelivery(pageId: string, delivery: Delivery, onWritten?: () => void): SseSendResult {
-    return this.sendFrame(pageId, 'deliver', delivery, true, onWritten)
+  /** A queued delivery must still be permitted when the stream drains. */
+  sendDelivery(pageId: string, delivery: Delivery, hooks?: DeliveryHooks): SseSendResult {
+    return this.sendFrame(pageId, 'deliver', delivery, hooks)
   }
 
   /** Ask an open page to select a target without showing a notification. */
   sendNavigate(pageId: string, command: NavigateCommand): boolean {
-    return this.sendFrame(pageId, 'navigate', command, false) === 'sent'
+    return this.sendFrame(pageId, 'navigate', command) === 'sent'
+  }
+
+  /** Bind both phases to this particular authenticated transport, never its replacement. */
+  jumpChannel(pageId: string) {
+    const connection = this.connections.get(pageId)
+    if (!connection?.jumpBrowser) return null
+    const current = () =>
+      !connection.closed &&
+      this.connections.get(pageId) === connection &&
+      !responseEnded(connection.res)
+    return {
+      browser: connection.jumpBrowser,
+      current,
+      send: (message: NativeJumpMessage) =>
+        current() && this.sendFrame(pageId, 'native-jump', message) === 'sent',
+    }
   }
 
   /** Request verification from just one capable, authenticated connection. */
   requestChatGptCheck(check: ChatGptCheck) {
     for (const connection of this.connections.values()) {
       const { pageId, chatGptPeerId: peerId } = connection
-      // Expiring checks never wait behind a backpressured delivery queue.
-      if (peerId === undefined || connection.blockTimer !== undefined) continue
-      if (this.sendFrame(pageId, 'chatgpt-check', check, false) !== 'sent') continue
+      if (peerId === undefined || this.sendFrame(pageId, 'chatgpt-check', check) !== 'sent')
+        continue
       return {
         pageId,
         peerId,
@@ -182,17 +241,18 @@ export class SseHub {
 
   private sendFrame(
     pageId: string,
-    event: string,
+    event: 'deliver' | 'navigate' | 'chatgpt-check' | 'native-jump',
     data: unknown,
-    countsAsDelivery: boolean,
-    onWritten?: () => void,
+    hooks?: DeliveryHooks,
   ): SseSendResult {
     const connection = this.connections.get(pageId)
     if (connection === undefined || connection.closed) return 'missing'
+    // Navigation authority and short-lived challenges cannot wait behind notifications.
+    if (event !== 'deliver' && connection.blockTimer !== undefined) return 'backpressure'
     const body = frame(event, data)
     if (Buffer.byteLength(body, 'utf8') > MAX_FRAME_BYTES) return 'too-large'
-    const accepted = this.write(connection, body, onWritten)
-    if (accepted && countsAsDelivery) this.deliveryCounter += 1
+    const accepted = this.write(connection, body, hooks?.onWritten, hooks?.refresh)
+    if (accepted && event === 'deliver') this.deliveryCounter += 1
     if (accepted) return 'sent'
     // `write` closes the connection only when the socket itself failed; an
     // open connection that refused the frame is a bounded-queue overflow.
@@ -220,19 +280,24 @@ export class SseHub {
     return this.droppedFrames
   }
 
-  /** Highest delivery sequence written to any stream. */
+  /** Number of deliveries accepted for immediate or queued transmission. */
   get deliverySeq(): number {
     return this.deliveryCounter
   }
 
-  private write(connection: Connection, body: string, onWritten?: () => void): boolean {
+  private write(
+    connection: Connection,
+    body: string,
+    onWritten?: () => void,
+    refresh?: RefreshDelivery,
+  ): boolean {
     if (connection.closed) return false
     if (responseEnded(connection.res)) {
       this.finish(connection, 'transport-closed')
       return false
     }
     if (connection.blockTimer !== undefined) {
-      return this.enqueue(connection, onWritten === undefined ? { body } : { body, onWritten })
+      return this.enqueue(connection, { pending: refresh ?? body, onWritten })
     }
     try {
       const ready = connection.res.write(body)
@@ -266,7 +331,18 @@ export class SseHub {
   private flush(connection: Connection): void {
     while (!connection.closed && connection.blockTimer === undefined) {
       const queued = connection.queue.shift()
-      if (queued === undefined || !this.write(connection, queued.body, queued.onWritten)) return
+      if (queued === undefined) return
+      const { pending, onWritten } = queued
+      const body = typeof pending === 'string' ? pending : refreshedFrame(pending)
+      if (body === null) {
+        this.droppedFrames += 1
+        continue
+      }
+      if (!this.write(connection, body, onWritten)) {
+        // finish() accounts for the remaining queue, excluding this shifted entry.
+        this.droppedFrames += 1
+        return
+      }
     }
   }
 

@@ -5,17 +5,20 @@
  * Shared admission steps for the two OS-facing entrances.
  *
  * Both `/click` and `/activate` are anonymous at the framework layer, so the
- * handler applies a per-address limit before verifying and reserving a capability. The token is never echoed in a problem body or a log field.
+ * handler limits invalid requests by address and verified requests by token
+ * before reservation. The token is never echoed in a problem body or log field.
  */
 
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import type { RateLimitDecision } from '../rate-limit.ts'
-import type { TokenVerification } from '../token.ts'
+import type { RateLimitDecision, RateLimiter } from '../rate-limit.ts'
+import type { TokenEntrance, TokenService, TokenVerification, TokenVerified } from '../token.ts'
 import { requestUrl, sendProblem } from './http.ts'
 
 /** Read `?t=` from the request target. */
 export function readToken(req: IncomingMessage): string | null {
-  const value = requestUrl(req).searchParams.get('t')
+  const params = requestUrl(req).searchParams
+  if (params.size !== 1) return null
+  const value = params.get('t')
   return value === null || value.length === 0 ? null : value
 }
 
@@ -30,7 +33,12 @@ export function rejectToken(
     return
   }
   if (verification.reason === 'token-reused') {
-    sendProblem(res, 'token-reused', '该通知已经打开过，令牌只能使用一次。', instance)
+    sendProblem(
+      res,
+      'token-reused',
+      '本次通知的点击凭据已使用。若目标没有打开，请在 DSH 内手动选择。',
+      instance,
+    )
     return
   }
   if (verification.reason === 'token-store-failed') {
@@ -58,4 +66,31 @@ export function rejectRateLimited(
 /** Stable key for a request without an authenticated Peer. */
 export function remoteKey(req: IncomingMessage): string {
   return req.socket.remoteAddress ?? 'unknown'
+}
+
+/** Verify before selecting a budget. Only an admitted click may write the journal. */
+export function claimClick(
+  req: IncomingMessage,
+  res: ServerResponse,
+  deps: { readonly token: TokenService; readonly limiter: RateLimiter; readonly now: () => number },
+  path: '/dnotify/activate' | '/dnotify/click',
+  capability: string,
+  entrance: TokenEntrance,
+): TokenVerified | null {
+  const verified = deps.token.verify(capability, undefined, entrance)
+  const key = verified.ok ? `token:${verified.claims.jti}` : remoteKey(req)
+  const decision = deps.limiter.take(key, deps.now())
+  if (!decision.allowed) {
+    rejectRateLimited(res, decision, path)
+    return null
+  }
+  if (!verified.ok) {
+    rejectToken(res, verified, path)
+    return null
+  }
+  // Consume verifies again in the same synchronous step as reservation.
+  const claimed = deps.token.consume(capability, undefined, entrance)
+  if (claimed.ok) return claimed
+  rejectToken(res, claimed, path)
+  return null
 }

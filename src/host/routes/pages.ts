@@ -15,6 +15,7 @@ import {
   type PagePipelineDiagnostics,
   type PageReportResponse,
 } from '../../shared/contract.ts'
+import { desktopClickHint } from '../../shared/desktop-click.ts'
 import type { LoggerLike, PeerScope, WebRouteLike } from '../dsh.ts'
 import { type PageRegistry, parsePageId } from '../page-registry.ts'
 import type { RateLimiter } from '../rate-limit.ts'
@@ -35,6 +36,8 @@ export interface PageReportDeps {
   readonly now: () => number
   readonly logger: LoggerLike
   readonly nativeState: (access: PagePipelineDiagnostics['access']) => NativePipelineState
+  readonly hostBrowserEnabled?: () => boolean
+  readonly desktopClick?: () => PagePipelineDiagnostics['desktopClick']
   readonly maxBodyBytes?: number
   readonly onAttachedReport?: () => void
 }
@@ -47,7 +50,7 @@ export function createPageReportHandler(deps: PageReportDeps): WebRouteLike['han
       sendProblem(res, 'body-invalid', '请求体必须是 application/json。', '/dnotify/pages/report')
       return
     }
-    const body = await readBoundedBody(req, maxBytes)
+    const body = await readBoundedBody(req, maxBytes, peer?.signal)
     // A completed read does not extend the authorization granted at entry.
     if (peer?.signal?.aborted === true) {
       sendProblem(res, 'forbidden', '当前所有者会话已失效。', '/dnotify/pages/report')
@@ -87,14 +90,12 @@ export function createPageReportHandler(deps: PageReportDeps): WebRouteLike['han
     }
 
     const result = deps.registry.report(pageId, report, isDirectHostRequest(req))
-    // A page that lost a stream it once held — or that says it had one before
-    // this host process started — cannot receive deliveries; the client's own
-    // retries are spent, so the answer asks for a rebuild. A page that never
-    // streamed and does not claim a prior stream is still connecting, or was
-    // never able to, and is not asked here.
+    // A restart can lose the registration even before the first bound report
+    // arrives. Ask for a rebuild without allocating a page for that old stream.
     const page = deps.registry.reportTransport(pageId)
     const reconnect =
-      page?.attached === false && (page.hasStreamed || report.resume === true)
+      page?.attached !== true &&
+      (page?.hasStreamed || report.resume === true || report.streamSeq !== undefined)
         ? { stream: 'reconnect' as const }
         : {}
     if (!result.accepted) {
@@ -104,20 +105,36 @@ export function createPageReportHandler(deps: PageReportDeps): WebRouteLike['han
     if (result.inconsistent) deps.logger.warn({ pageId }, 'report.inconsistent')
     // Registered access includes any earlier remote stream for this page.
     const access = page?.access
+    const diagnostics =
+      access === undefined
+        ? undefined
+        : pipelineDiagnostics(deps, access, report.runtime === 'desktop')
     const response: PageReportResponse = {
       accepted: true,
       ...reconnect,
-      ...(access === undefined
-        ? {}
-        : {
-            diagnostics: {
-              access,
-              native: deps.nativeState(access),
-              defaultFocusGateEnabled: deps.registry.defaultFocusGateEnabled,
-            },
-          }),
+      ...(deps.hostBrowserEnabled?.() === false ? { hostBrowserDisabled: true } : {}),
+      ...(diagnostics === undefined ? {} : { diagnostics }),
     }
     sendJson(res, 200, response)
     if (page?.attached === true) deps.onAttachedReport?.()
+  }
+}
+
+function pipelineDiagnostics(
+  deps: PageReportDeps,
+  access: PagePipelineDiagnostics['access'],
+  desktop: boolean,
+): PagePipelineDiagnostics {
+  const native = deps.nativeState(access)
+  const hint =
+    desktop && access === 'local' && (native === 'ready' || native === 'unchecked')
+      ? deps.desktopClick?.()
+      : undefined
+  const desktopClick = desktopClickHint(native, hint)
+  return {
+    access,
+    native,
+    defaultFocusGateEnabled: deps.registry.defaultFocusGateEnabled,
+    ...(desktopClick === undefined ? {} : { desktopClick }),
   }
 }

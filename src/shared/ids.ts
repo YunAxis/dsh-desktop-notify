@@ -22,35 +22,37 @@ export type DeliveryId = string & { readonly [DeliveryIdBrand]: 'DeliveryId' }
 /** Identity of one observed click. */
 export type ClickId = string & { readonly [ClickIdBrand]: 'ClickId' }
 
-/** Uniform source returning a value in `[0, 1)`; `Math.random` satisfies it. */
+/** Deterministic test source returning a value in `[0, 1)`. */
 export type RandomSource = () => number
 
 const PAGE_ID_RE = /^p_[0-9a-f]{16}$/
 const DELIVERY_ID_RE = /^d_[0-9a-f]{16}$/
 const CLICK_ID_RE = /^c_[0-9a-f]{16}$/
 
-function hex(random: RandomSource, bytes: number): string {
+/** Keep the wire size stable. These identify operations and never authorize them. */
+function hex(random?: RandomSource): string {
+  const bytes = new Uint8Array(8)
+  if (random === undefined) globalThis.crypto.getRandomValues(bytes)
+  else
+    for (let index = 0; index < bytes.length; index += 1) bytes[index] = Math.floor(random() * 256)
   let out = ''
-  for (let index = 0; index < bytes; index += 1) {
-    const value = Math.floor(random() * 256) & 0xff
-    out += value.toString(16).padStart(2, '0')
-  }
+  for (const value of bytes) out += value.toString(16).padStart(2, '0')
   return out
 }
 
 /** Generate a page id (`p_` + 8 random bytes). */
-export function makePageId(random: RandomSource = Math.random): PageId {
-  return `p_${hex(random, 8)}` as PageId
+export function makePageId(random?: RandomSource): PageId {
+  return `p_${hex(random)}` as PageId
 }
 
 /** Generate a delivery id (`d_` + 8 random bytes). */
-export function makeDeliveryId(random: RandomSource = Math.random): DeliveryId {
-  return `d_${hex(random, 8)}` as DeliveryId
+export function makeDeliveryId(random?: RandomSource): DeliveryId {
+  return `d_${hex(random)}` as DeliveryId
 }
 
 /** Generate a click id (`c_` + 8 random bytes). */
-export function makeClickId(random: RandomSource = Math.random): ClickId {
-  return `c_${hex(random, 8)}` as ClickId
+export function makeClickId(random?: RandomSource): ClickId {
+  return `c_${hex(random)}` as ClickId
 }
 
 /** Narrow a wire value to a page id. */

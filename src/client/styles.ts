@@ -340,6 +340,7 @@ body[data-ds-dark-theme] [data-ddn-ui] {
   transform: translateY(1px);
 }
 
+[data-ddn-ui] .ddn-import:focus-within,
 [data-ddn-ui] .ddn-btn:focus-visible {
   outline: 2px solid var(--dsw-focus-ring-color, var(--ddn-brand));
   outline-offset: 2px;
@@ -454,6 +455,14 @@ body[data-ds-dark-theme] [data-ddn-ui] {
   box-shadow: var(--ddn-shadow);
   list-style: none;
   animation: ddn-menu-in 150ms var(--ddn-ease) both;
+}
+
+/* The sound selector can wrap to the leading edge of a narrow settings pane. */
+[data-ddn-ui] .ddn-pref-actions .ddn-menu {
+  min-inline-size: 100%;
+  inline-size: 100%;
+  max-block-size: 50vh;
+  overflow-y: auto;
 }
 
 [data-ddn-ui] .ddn-menu__item {

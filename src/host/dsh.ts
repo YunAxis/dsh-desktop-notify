@@ -76,6 +76,7 @@ export interface HostContext {
   ): () => void
   on(event: 'subagent/end', listener: (info: unknown) => void, options?: ListenOptions): () => void
   on(event: 'loader/volatile-update', listener: () => void): () => void
+  on(event: 'mcp-manager/status', listener: () => void, options?: ListenOptions): () => void
   on(
     event: 'credentials/record-updated' | 'credentials/reference-updated',
     listener: (key: unknown) => void,

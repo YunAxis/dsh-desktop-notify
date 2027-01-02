@@ -4,8 +4,7 @@
 import { EventEmitter } from 'node:events'
 import { PassThrough } from 'node:stream'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { createSpawnRunner } from '../../src/host/native/win32-process-runner.ts'
-import { OUTPUT_CAP } from '../../src/host/native/win32-toast-config.ts'
+import { createSpawnRunner, OUTPUT_CAP } from '../../src/host/native/process-runner.ts'
 
 const spawn = vi.hoisted(() => vi.fn())
 vi.mock('node:child_process', () => ({ spawn }))
@@ -30,7 +29,7 @@ afterEach(() => {
   vi.useRealTimers()
 })
 
-describe('Windows process runner', () => {
+describe('native process runner', () => {
   it('does not start a pre-cancelled request', async () => {
     const controller = new AbortController()
     controller.abort()
@@ -58,6 +57,30 @@ describe('Windows process runner', () => {
     })
     expect(vi.getTimerCount()).toBe(0)
   })
+
+  it.each(['throw', 'error'])(
+    'reports stdin %s as a failed handoff even on exit zero',
+    async (fault) => {
+      const child = new FakeChild()
+      spawn.mockReturnValue(child)
+      if (fault === 'throw')
+        vi.spyOn(child.stdin, 'end').mockImplementation(() => {
+          throw new Error('closed')
+        })
+      const result = createSpawnRunner().run(
+        { ...REQUEST, stdin: 'payload' },
+        new AbortController().signal,
+      )
+      if (fault === 'error') child.stdin.emit('error', new Error('broken pipe'))
+      child.emit('close', 0)
+      await expect(result).resolves.toMatchObject({ kind: 'error' })
+      expect(child.kill).toHaveBeenCalledExactlyOnceWith('SIGKILL')
+      expect(child.stdin.destroyed).toBe(true)
+      expect(child.stdout.destroyed).toBe(true)
+      expect(child.stderr.destroyed).toBe(true)
+      expect(vi.getTimerCount()).toBe(0)
+    },
+  )
 
   it('bounds an unconfirmed termination without allowing replacement children', async () => {
     const child = new FakeChild()

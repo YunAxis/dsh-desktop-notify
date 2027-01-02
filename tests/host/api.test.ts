@@ -110,6 +110,42 @@ describe('desktopNotify service', () => {
     ])
   })
 
+  it('does not access the legacy url when click takes precedence', () => {
+    const test = setup()
+    expect(
+      test.api.push({
+        title: 'preferred',
+        click: { type: 'page', page: 'plugins' },
+        get url(): never {
+          throw new Error('unused fallback')
+        },
+      }),
+    ).toBe(true)
+    expect(test.calls[0]?.intent.target).toEqual({ kind: 'page', page: 'plugins' })
+  })
+
+  it('sends exactly the version and session read during validation', () => {
+    const test = setup()
+    const version = vi.fn().mockReturnValueOnce('1.0.0').mockReturnValue('2.0.0')
+    const session = vi.fn().mockReturnValueOnce('expected').mockReturnValue('later')
+    const result = test.api.notify({
+      get v() {
+        return version()
+      },
+      title: 'snapshot',
+      click: {
+        type: 'session',
+        get sessionId() {
+          return session()
+        },
+      },
+    })
+    expect(result).toMatchObject({ ok: true, apiVersion: '1.0.0', unsupportedVersion: false })
+    expect(test.calls[0]?.intent.target).toEqual({ kind: 'session', sessionId: 'expected' })
+    expect(session).toHaveBeenCalledOnce()
+    expect(version).toHaveBeenCalledOnce()
+  })
+
   it('rejects a URL click that exceeds the shared target wire budget', () => {
     const test = setup()
     const tooWide = `https://example.com/${'你'.repeat(500)}`
@@ -224,6 +260,18 @@ describe('desktopNotify service', () => {
     expect(test.api.notify({ title: 'x' })).toMatchObject({ ok: false, reason: 'internal' })
   })
 
+  it('stops reading once sixteen distinct session ids have been collected', () => {
+    const test = setup()
+    const sessionId = Array.from({ length: 16 }, (_, i) => String(i))
+    Object.defineProperty(sessionId, 16, {
+      get() {
+        throw new Error('outside the gate')
+      },
+    })
+    expect(test.api.push({ title: 'many', sessionId })).toBe(true)
+    expect(test.calls[0]?.intent.sessionIds).toEqual(sessionId.slice(0, 16))
+  })
+
   it('stops walking a huge session array once the visit budget is spent', () => {
     const test = setup()
     let reads = 0
@@ -234,7 +282,8 @@ describe('desktopNotify service', () => {
       },
     })
     expect(test.api.push({ title: 'x', sessionId: sparse })).toBe(true)
-    expect(reads).toBeLessThan(100)
+    // The root array consumes the first of 64 visits.
+    expect(reads).toBe(63)
   })
 
   it('uses never silence for pushAlways', () => {

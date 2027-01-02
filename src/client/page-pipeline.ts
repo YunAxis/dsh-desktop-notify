@@ -13,6 +13,10 @@ export interface PagePipelineSnapshot {
   /** Online requires confirmation after hello and after a change in delivery eligibility. */
   readonly connection: 'checking' | 'online' | 'offline' | 'unconfirmed'
   readonly browserReady: boolean
+  /** A trusted page notification reached a DSH service in this document. */
+  readonly pageClickConfirmed?: boolean
+  /** Last local navigation outcome, without any target or notification data. */
+  readonly navigationFailed?: boolean
 }
 
 export interface PagePipelineSource {
@@ -21,13 +25,16 @@ export interface PagePipelineSource {
 }
 
 function withoutNative(host: HostObservation | null): HostObservation | null {
-  return host === null ? null : { ...host, native: null }
+  if (!host) return null
+  const { desktopClick: _, ...rest } = host
+  return { ...rest, native: null }
 }
 
 /** One snapshot per loaded page, shared by its transport and settings slot only. */
 export function createPagePipeline() {
   let value: PagePipelineSnapshot = { host: null, connection: 'checking', browserReady: true }
   let latestSeq = -1
+  let navigation = 0
   let lastSentEligible: boolean | undefined
   let greeted = false
   const listeners = new Set<() => void>()
@@ -35,8 +42,11 @@ export function createPagePipeline() {
     if (
       next.host?.access === value.host?.access &&
       next.host?.native === value.host?.native &&
+      next.host?.desktopClick === value.host?.desktopClick &&
       next.host?.defaultFocusGateEnabled === value.host?.defaultFocusGateEnabled &&
       next.connection === value.connection &&
+      Boolean(next.pageClickConfirmed) === Boolean(value.pageClickConfirmed) &&
+      Boolean(next.navigationFailed) === Boolean(value.navigationFailed) &&
       next.browserReady === value.browserReady
     )
       return
@@ -57,10 +67,12 @@ export function createPagePipeline() {
         report.browserEnabled !== false &&
         report.browserReady !== false &&
         (report.permission === undefined || report.permission === 'granted')
+      // Once a newer report is on its way an old reply can no longer order
+      // a reconnect or change the host facts, even on a normal focus beat.
+      latestSeq = Math.max(latestSeq, report.seq - 1)
       const changed = lastSentEligible !== undefined && lastSentEligible !== eligible
       lastSentEligible = eligible
       if (!changed || !greeted) return
-      latestSeq = Math.max(latestSeq, report.seq - 1)
       update({ ...value, connection: 'checking' })
     },
     /** Apply a current acknowledgement and return any still-relevant reconnect hint. */
@@ -91,8 +103,19 @@ export function createPagePipeline() {
       greeted = false
       update({ ...value, connection: 'offline', host })
     },
+    beginNavigation() {
+      // Dispatching a new target settles the previous waiter synchronously.
+      // Its cancellation is not a failed attempt to open the new target.
+      const current = ++navigation
+      return (ok: boolean) => {
+        if (current === navigation) update({ ...value, navigationFailed: !ok })
+      }
+    },
     setBrowserReady(browserReady: boolean) {
       update({ ...value, browserReady })
+    },
+    setPageClickConfirmed(pageClickConfirmed: boolean) {
+      update({ ...value, pageClickConfirmed })
     },
   }
 }

@@ -10,9 +10,12 @@
  * number here, because the host has no browser session of its own.
  */
 
+import { z } from 'zod'
 import { buildNotification } from '../domain/notification.ts'
 import type { HostContext, LoggerLike } from './dsh.ts'
+import { mcpServers } from './mcp-manager.ts'
 import type { Notifier } from './notifier.ts'
+import { MAX_PAGE_WAIT_MS, MAX_SAMPLE_MS, type StartupTiming } from './startup-history.ts'
 
 const STARTUP_FLAG = Symbol.for('dsh-desktop-notify.startup-brief.v1')
 const MARKET_NAMES = new Set(['dshmarket', 'dsh-market'])
@@ -55,8 +58,11 @@ export interface StartupReporterOptions {
   readonly browserEnabled?: () => boolean
   /** A live stream with a report confirming it can receive browser notifications. */
   readonly browserPageReady?: () => boolean
+  /** Learn from the first usable local Web page, even if it arrived after fallback. */
+  readonly pageTiming?: StartupTiming
+  readonly learnablePage?: () => boolean
   /** Read live: active integrations are allowed and the brief is enabled. */
-  readonly marketLinkEnabled?: () => boolean
+  readonly integrationsEnabled?: () => boolean
   /** Whether at least one page currently holds a stream. */
   readonly hasPage?: () => boolean
   /** Tests set false so one process can create multiple reporters. */
@@ -140,13 +146,56 @@ export function summarizeUserPlugins(
   return { loaded, abnormal, disabled, marketEnabled }
 }
 
-/** Build the one-line body, omitting upgrades when the count is unknown. */
-export function startupBody(summary: StartupSummary, updatable: number | null): string {
-  const base =
-    `共有${summary.loaded}个插件成功加载，` +
-    `${summary.abnormal}个插件运行异常，` +
-    `${summary.disabled}个插件未启用`
-  return summary.marketEnabled && updatable !== null ? `${base}，${updatable}个插件可升级` : base
+/** The two live counts are useful only when there is something to report. */
+export function startupBody(
+  summary: StartupSummary,
+  updatable: number | null,
+  connected = 0,
+  resumable = 0,
+): string {
+  const parts = [`共有${summary.loaded}个插件成功加载`]
+  if (connected > 0) parts.push(`${connected}个mcp服务器已连接`)
+  parts.push(`${summary.abnormal}个插件运行异常`, `${summary.disabled}个插件未启用`)
+  if (summary.marketEnabled && updatable !== null) parts.push(`${updatable}个插件可升级`)
+  if (resumable > 0) parts.push(`${resumable}个中断会话可继续`)
+  return parts.join('，')
+}
+
+function connectedServers(ctx: HostContext): number {
+  let count = 0
+  for (const status of mcpServers(ctx)?.values() ?? []) {
+    if (status.state === 'connected') count += 1
+  }
+  return count
+}
+
+async function waitForFirstAttempts(ctx: HostContext, signal: AbortSignal): Promise<void> {
+  const manager = ctx.get('mcpManager')
+  if (isRecord(manager) && typeof manager.whenSettled === 'function') {
+    await manager.whenSettled(signal)
+  }
+}
+
+const Candidate = z.object({
+  status: z.literal('awaiting-decision'),
+  sessionId: z.string().min(1),
+})
+
+async function resumableSessions(ctx: HostContext, signal: AbortSignal): Promise<number> {
+  const resume = ctx.get('sessionAutoResume')
+  if (!isRecord(resume) || typeof resume.watch !== 'function') return 0
+  // The stream opens with a full snapshot. Returning closes it without making a decision.
+  const frames: AsyncIterable<unknown> = resume.watch(signal)
+  for await (const frame of frames) {
+    if (!isRecord(frame) || signal.aborted) return 0
+    const ids = new Set<string>()
+    for (const item of arrayOf(frame.items)) {
+      const parsed = Candidate.safeParse(item)
+      if (parsed.success) ids.add(parsed.data.sessionId)
+    }
+    return ids.size
+  }
+  return 0
 }
 
 /** Build the reporter; it runs once per process unless `once: false`. */
@@ -156,40 +205,51 @@ export function createStartupReporter(options: StartupReporterOptions): StartupR
   const marketWaitMs = options.marketWaitMs ?? 8_000
   const settleMs = options.settleMs ?? 100
   const browserEnabled = options.browserEnabled ?? (() => false)
+  const integrationsEnabled = options.integrationsEnabled ?? (() => true)
   const hasPage = options.hasPage ?? (() => false)
   let started = false
   let finished = false
   let disposed = false
   let summary: StartupSummary | null = null
   let updatable: number | null = null
-  let reported = false
+  let marketPending = true
   let startedAt = 0
+  let learningSince: number | undefined
+  let preparing = false
   let pageSeenAt = 0
   let timer: NodeJS.Timeout | null = null
 
-  const mayUseMarket = (): boolean =>
-    (options.marketLinkEnabled?.() ?? true) && summary?.marketEnabled !== false
-
   const wantsMarketReport = (): boolean =>
-    started && !disposed && !finished && !reported && mayUseMarket()
+    started && !disposed && !finished && marketPending && integrationsEnabled()
 
   const clearTimer = (): void => {
     if (timer !== null) clearTimeout(timer)
     timer = null
   }
 
-  const send = (): void => {
-    if (disposed || finished || summary === null) return
-    finished = true
+  const send = async (): Promise<void> => {
+    if (disposed || finished || preparing || summary === null) return
+    preparing = true
     clearTimer()
+    const resumable = integrationsEnabled() ? await optionalRead(500, resumableSessions) : 0
+    preparing = false
+    if (disposed) return
+    // A stream may close while awaiting the optional session snapshot.
+    if (verdict().kind !== 'send') return maybeSend()
+    finished = true
+    const linked = integrationsEnabled()
+    const unlinkedBody = startupBody(summary, null)
     const intent = buildNotification({
       kind: 'startup',
       sessionId: null,
       sessionTitle: null,
-      detail: startupBody(summary, mayUseMarket() ? updatable : null),
+      detail: linked
+        ? startupBody(summary, updatable, connectedServers(options.ctx), resumable)
+        : unlinkedBody,
       target: { kind: 'page', page: 'plugins' },
     })
-    void options.notifier.notify(intent).catch((error: unknown) => {
+    const brief = intent.body === unlinkedBody ? intent : { ...intent, unlinkedBody }
+    void options.notifier.notify(brief).catch((error: unknown) => {
       options.logger.error(
         { error: error instanceof Error ? error.name : 'unknown' },
         'startup.notify-failed',
@@ -217,17 +277,34 @@ export function createStartupReporter(options: StartupReporterOptions): StartupR
     const needsMarket = wantsMarketReport()
     const browserReady = options.browserPageReady?.() ?? pageSeenAt !== 0
     if (!needsMarket && (!browserEnabled() || browserReady)) return { kind: 'send' }
-    const atMs =
-      needsMarket && pageSeenAt !== 0 ? pageSeenAt + marketWaitMs : startedAt + updateWaitMs
+    // An early market response (or its timeout) cannot shorten the page wait.
+    const marketDeadline = !needsMarket
+      ? 0
+      : pageSeenAt !== 0
+        ? pageSeenAt + marketWaitMs
+        : startedAt + updateWaitMs
+    let pageDeadline = 0
+    if (browserEnabled() && !browserReady) {
+      const budget = options.pageTiming?.waitMs() ?? updateWaitMs
+      pageDeadline = startedAt + budget
+      if (options.pageTiming && pageSeenAt !== 0) {
+        // Allow a late first handshake to report permission. Reconnects never renew it.
+        pageDeadline = Math.max(
+          pageDeadline,
+          Math.min(startedAt + MAX_PAGE_WAIT_MS, pageSeenAt + 3_000),
+        )
+      }
+    }
+    const atMs = Math.max(pageDeadline, marketDeadline)
     return Date.now() >= atMs ? { kind: 'send' } : { kind: 'wait-until', atMs }
   }
 
   const maybeSend = (): void => {
-    if (disposed || finished) return
+    if (disposed || finished || preparing) return
     observePage()
     const decision = verdict()
     if (decision.kind === 'send') {
-      send()
+      void send()
       return
     }
     clearTimer()
@@ -252,6 +329,25 @@ export function createStartupReporter(options: StartupReporterOptions): StartupR
       }
     })
 
+  // Startup reads run in sequence, so only one deadline needs cancellation.
+  const optionalRead = async <T>(
+    ms: number,
+    read: (ctx: HostContext, signal: AbortSignal) => Promise<T>,
+  ): Promise<T | undefined> => {
+    const controller = new AbortController()
+    try {
+      return await Promise.race([
+        read(options.ctx, controller.signal),
+        wait(ms).then(() => undefined),
+      ])
+    } catch {
+      return undefined
+    } finally {
+      cancelWait?.()
+      controller.abort()
+    }
+  }
+
   const settle = async (): Promise<void> => {
     try {
       const loader = options.ctx.get('loader')
@@ -274,10 +370,13 @@ export function createStartupReporter(options: StartupReporterOptions): StartupR
       const manager = options.ctx.get('pluginManager')
       if (!isRecord(manager) || typeof manager.listPlugins !== 'function') return null
       if (typeof manager.listBundles !== 'function') return null
-      const [plugins, bundles] = await Promise.all([
+      const inventory = Promise.all([
         (manager.listPlugins as () => Promise<unknown[]>)(),
         (manager.listBundles as () => Promise<unknown[]>)(),
       ])
+      const result = await Promise.race([inventory, wait(2_000)])
+      if (result === undefined) return null
+      const [plugins, bundles] = result
       return summarizeUserPlugins(arrayOf(plugins), arrayOf(bundles))
     } catch (error: unknown) {
       options.logger.warn(
@@ -285,6 +384,8 @@ export function createStartupReporter(options: StartupReporterOptions): StartupR
         'startup.inventory-failed',
       )
       return null
+    } finally {
+      cancelWait?.()
     }
   }
 
@@ -300,18 +401,24 @@ export function createStartupReporter(options: StartupReporterOptions): StartupR
         }
         g[STARTUP_FLAG] = true
       }
+      if (options.pageTiming && browserEnabled()) learningSince = Date.now()
       void (async () => {
         await settle()
         if (disposed) return
-        summary = await collect()
+        const inventory = await collect()
         if (disposed) return
-        if (summary === null) {
+        if (inventory === null) {
           finished = true
           options.logger.debug({}, 'startup.skipped')
           return
         }
-        options.logger.debug({ ...summary }, 'startup.summary')
         startedAt = Date.now()
+        // A page can attach during the MCP wait, before the brief is ready to send.
+        if (!inventory.marketEnabled) marketPending = false
+        if (integrationsEnabled()) await optionalRead(1_500, waitForFirstAttempts)
+        if (disposed) return
+        summary = inventory
+        options.logger.debug({ ...summary }, 'startup.summary')
         maybeSend()
       })()
     },
@@ -321,10 +428,22 @@ export function createStartupReporter(options: StartupReporterOptions): StartupR
       if (pageSeenAt === 0) pageSeenAt = Date.now()
       maybeSend()
     },
-    pageReported: maybeSend,
+    pageReported() {
+      if (disposed) return
+      if (learningSince !== undefined) {
+        const elapsed = Date.now() - learningSince
+        if (elapsed < 0 || elapsed > MAX_SAMPLE_MS || !browserEnabled()) {
+          learningSince = undefined
+        } else if (options.browserPageReady?.() && options.learnablePage?.()) {
+          learningSince = undefined
+          options.pageTiming?.observe(elapsed)
+        }
+      }
+      maybeSend()
+    },
     reportUpdatable(value) {
       if (wantsMarketReport()) {
-        reported = true
+        marketPending = false
         updatable =
           typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null
       }

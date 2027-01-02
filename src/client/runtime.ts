@@ -15,3 +15,13 @@ import type { Runtime } from '../shared/contract.ts'
 export function detectRuntime(locationLike: { readonly protocol: string }): Runtime {
   return locationLike.protocol === 'dsh-app:' ? 'desktop' : 'web'
 }
+
+/** The desktop preload marks the document with process.platform. UI hints only. */
+export function isMacDesktop(): boolean {
+  return (
+    typeof location !== 'undefined' &&
+    detectRuntime(location) === 'desktop' &&
+    typeof document !== 'undefined' &&
+    document.documentElement?.dataset?.platform === 'darwin'
+  )
+}
