@@ -26,6 +26,14 @@ export const TOAST_HELPER_SCRIPT = `param(
   [switch]$Clear
 )
 $ErrorActionPreference = 'Stop'
+function Read-NotificationSetting($notifier) {
+  try { return [string]$notifier.get_Setting() }
+  catch {
+    # A newly registered identity can lack a setting until its first Show.
+    if ($_.Exception.GetBaseException().HResult -eq 0x80070490) { return '' }
+    throw
+  }
+}
 try {
   [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
   [Windows.UI.Notifications.ToastNotification, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
@@ -38,7 +46,7 @@ try {
     exit 0
   }
   if ($Probe) {
-    [Console]::Out.WriteLine([string]$notifier.Setting)
+    [Console]::Out.WriteLine([string](Read-NotificationSetting $notifier))
     exit 0
   }
   $stdinStream = [Console]::OpenStandardInput()
@@ -52,7 +60,7 @@ try {
   if ($Tag.Length -gt 0) { $toast.Tag = $Tag }
   if ($Group.Length -gt 0) { $toast.Group = $Group }
   if ($ExpiresAt -gt 0) {
-    $setting = [string]$notifier.Setting
+    $setting = Read-NotificationSetting $notifier
     if ($setting -and $setting -ne 'Enabled') {
       [Console]::Out.WriteLine($setting)
       exit 4

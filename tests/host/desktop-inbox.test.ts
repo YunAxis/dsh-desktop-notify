@@ -38,7 +38,7 @@ async function setup() {
   let time = Date.now()
   const now = () => time
   const registry = new PageRegistry({ now })
-  const allowed = vi.fn(() => true)
+  const allowed = vi.fn<() => boolean | undefined>(() => true)
   const send = vi.fn((_pageId: string, _command: NavigateCommand) => true)
   const record = vi.fn()
   const onFirstDispatch = vi.fn()
@@ -242,6 +242,104 @@ describe('Windows desktop activation inbox', () => {
     await t.open()
     expect(t.send).not.toHaveBeenCalled()
     expect(await readdir(t.directory)).toEqual([])
+  })
+
+  it('retains a cold click while the host has no listener, without granting a new ticket', async () => {
+    const t = await setup()
+    const before = await t.open()
+    const id = await before.issue(target)
+    await before.dispose()
+    const path = await t.click(id)
+    t.allowed.mockReturnValue(undefined)
+    const next = await t.open()
+    await expect(next.issue(target)).rejects.toThrow()
+    await expect(lstat(path)).resolves.toBeDefined()
+    expect(t.send).not.toHaveBeenCalled()
+    t.allowed.mockReturnValue(true)
+    t.attach('desktop')
+    await next.refresh()
+    expect(t.send).toHaveBeenCalledTimes(1)
+  })
+
+  it('discards clicks when explicitly blocked, including during startup', async () => {
+    const t = await setup()
+    const first = await t.open()
+    const id = await first.issue(target)
+    await first.dispose()
+    const path = await t.click(id)
+    t.allowed.mockReturnValue(false)
+    const next = await t.open()
+    await expect(lstat(path)).rejects.toMatchObject({ code: 'ENOENT' })
+    t.allowed.mockReturnValue(true)
+    t.attach('desktop')
+    await next.refresh()
+    expect(t.send).not.toHaveBeenCalled()
+  })
+
+  it('does not consume a ticket for a renderer without a bound report stream', async () => {
+    const t = await setup()
+    const inbox = await t.open()
+    const page = makePageId()
+    t.registry.attach(page, true)
+    t.registry.report(
+      page,
+      {
+        runtime: 'desktop',
+        seq: 1,
+        focused: false,
+        visibility: 'hidden',
+        sessionId: null,
+        path: '/',
+      },
+      true,
+    )
+    await t.click(await inbox.issue(target))
+    await inbox.refresh()
+    await expect(lstat(join(dirname(t.directory), 'desktop-consumed.jsonl'))).rejects.toMatchObject(
+      { code: 'ENOENT' },
+    )
+    expect(t.send).not.toHaveBeenCalled()
+    t.attach('desktop')
+    await inbox.refresh()
+    expect(t.send).toHaveBeenCalledTimes(1)
+  })
+
+  it('never redirects an already sent click to another renderer after a lost ACK', async () => {
+    const t = await setup()
+    const inbox = await t.open()
+    const original = t.attach('desktop')
+    await t.click(await inbox.issue(target))
+    await inbox.refresh()
+    t.registry.detach(original)
+    t.attach('desktop')
+    t.advance(6100)
+    await inbox.refresh()
+    expect(t.send).toHaveBeenCalledTimes(1)
+  })
+
+  it('drops an older cold click when a different entrance wins before the page reports', async () => {
+    const t = await setup()
+    const inbox = await t.open()
+    const old = await t.click(await inbox.issue(target))
+    t.advance(250)
+    inbox.cancelPending()
+    t.attach('desktop')
+    await inbox.refresh()
+    expect(t.send).not.toHaveBeenCalled()
+    await expect(lstat(old)).rejects.toMatchObject({ code: 'ENOENT' })
+    t.advance(250)
+    const next = { kind: 'session', sessionId: 'new-session' } as const
+    await t.click(await inbox.issue(next))
+    await inbox.refresh()
+    expect(t.send).toHaveBeenCalledExactlyOnceWith(
+      expect.any(String),
+      expect.objectContaining({ target: next }),
+    )
+    t.advance(500)
+    inbox.cancelPending()
+    t.advance(7000)
+    await inbox.refresh()
+    expect(t.send).toHaveBeenCalledTimes(1)
   })
 
   it('does not spend the click before a desktop renderer attaches', async () => {

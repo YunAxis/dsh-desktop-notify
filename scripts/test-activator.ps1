@@ -97,6 +97,17 @@ catch {
 }
 '@
     Run "$env:windir\System32\WindowsPowerShell\v1.0\powershell.exe" @('-NoProfile','-NonInteractive','-Command',$winrt.Replace('APP_ID',$app))
+    # Also exercise the exact shipped probe on the temporary, never-shown identity.
+    $source = (Resolve-Path "$PSScriptRoot\..\src\host\native\win32-toast-scripts.ts").Path
+    $helper = "$root\probe-toast.ps1"
+    $copyHelper = @'
+import { pathToFileURL } from 'node:url'
+import { writeFileSync } from 'node:fs'
+const { TOAST_HELPER_SCRIPT } = await import(pathToFileURL(process.argv[1]).href)
+writeFileSync(process.argv[2], TOAST_HELPER_SCRIPT)
+'@
+    Run (Get-Command node.exe).Source @('--input-type=module','-e',$copyHelper,$source,$helper)
+    Run "$env:windir\System32\WindowsPowerShell\v1.0\powershell.exe" @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',$helper,'-Aumid',$app,'-Probe')
     $good = Ticket 'a.b_C-d' 7200
     $next = Ticket ('c.' + ('d'*8190)) 20
     $bad = @( (Ticket ''), (Ticket 'a!'), (Ticket "a$([char]0x80)"), (Ticket ('x'*8193)), (Ticket 'old' 259210), (Ticket 'future' -45), (Ticket 'mismatch'), (Ticket 'link') )

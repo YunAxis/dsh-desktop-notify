@@ -160,6 +160,7 @@ Linux x64 的两次对照中，长日志在 Node 24.9.0 下从 4.93–5.17 ms �
 - 路由契约：在绑定回环端口的 `node:http` 服务上挂真实 guard，覆盖匿名/有凭据/坏令牌/跨源矩阵；DSH 如何接入 `webserver/authorize`、Peer 与路由 `auth` 由宿主兼容矩阵和实际运行版本验证，本仓库单测用假宿主提供该接线。
 - 集成测试使用假页面连接与假平台后端；平台能力必须另有平台冒烟，不以 mock 宣称支持。
 - Windows x64 构建使用本机 .NET Framework 编译器生成 `lib/desktop-activator.exe`。发布流程将同一次构建的 Windows 产物加入预构建包，单独在 Linux 构建不会生成此文件。
+- `node scripts/test-desktop-history.mjs --check` 在各平台验证通知参数、凭据交接和桌面回执，使用模拟进程与临时目录，已纳入 `npm run verify`。
 - 使用 PowerShell 7 执行 `./scripts/test-activator.ps1` 检查隔离的 COM 注册、重放和清理。测试使用随机注册项及启动替身。可在已解锁的 Windows 桌面执行 `node scripts/test-desktop-history.mjs` 核对临时静默通知和真实历史记录，要求本机已安装并注册 DSH。最后手动发送会话提醒，退出 DSH 后从通知中心点击，核对窗口前台、目标会话和回执。
 - Windows 前台测试使用已解锁的交互桌面。先在另一个进程的窗口输入，再分别点击 Electron 页面通知和原生 Toast 按钮。覆盖被遮挡、隐藏、最小化、最大化后最小化和模态对话框。独立核对前台窗口所属进程、遮挡关系和会话定位。测试旧票据重放时核对只激活一次。SSH 会话 0 只适合脚本、协议和无窗口测试。参考[交互验证记录](WINDOWS-VALIDATION.md)。
 - Windows Firefox 需要将原生网页对照、页面通知、工作线程通知分开。两组偏好都要新建通知，覆盖普通最小化和 Win+D。记录回调、目标、回执、可见性与真实前台，参阅 [Firefox 对照步骤](WINDOWS-VALIDATION.md#firefox)。

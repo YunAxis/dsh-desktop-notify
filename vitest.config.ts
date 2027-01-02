@@ -9,7 +9,9 @@ const ci = process.env.CI === 'true' || process.env.CI === '1'
  * keeps a loaded runner from being reported as a hang. Locally both keep the
  * vitest defaults.
  */
-const ciLimits = ci ? { maxWorkers: 2, testTimeout: 15_000 } : {}
+// Windows integration suites start PowerShell and compile Add-Type helpers.
+// Run them without a competing file on the same small Windows runner.
+const ciLimits = ci ? { maxWorkers: process.platform === 'win32' ? 1 : 2, testTimeout: 15_000 } : {}
 
 export default defineConfig({
   test: {

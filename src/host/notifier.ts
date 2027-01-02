@@ -425,7 +425,8 @@ function resolve(
     deps.config.native &&
     intent.target.kind === 'session' &&
     deps.native.backend?.kind === 'win32-toast' &&
-    (lane.kind === 'native' || lane.page.hostDesktop) &&
+    (lane.kind === 'native' ||
+      (lane.page.hostDesktop && !deps.native.backend.desktopAlertsDisabled?.())) &&
     !deps.native.fallbackBlocked()
   ) {
     return { kind: 'native', intent, backend: deps.native.backend, laneReason: 'desktop-session' }

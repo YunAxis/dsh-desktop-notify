@@ -2,7 +2,7 @@
 // Copyright (C) 2026 苏拾柒 and 沐云Mvyvn
 
 import { describe, expect, it } from 'vitest'
-import { isLocalOnlyDeployment, resolveBrowserOrigin } from '../../src/host/advertised-origin.ts'
+import { localDeployment, resolveBrowserOrigin } from '../../src/host/advertised-origin.ts'
 
 const BIND = 'http://127.0.0.1:3080'
 
@@ -16,47 +16,60 @@ function resolve(services: Record<string, unknown>): string {
 describe('native deployment boundary', () => {
   it('blocks explicit remote authorities without treating older hosts as remote', () => {
     const bind = () => BIND
-    expect(isLocalOnlyDeployment(bind, bind, () => ({ allowsRemoteAuthorities: true }))).toBe(false)
+    expect(localDeployment(bind, bind, () => ({ allowsRemoteAuthorities: true }))).toBe(false)
     for (const service of [undefined, {}, { allowsRemoteAuthorities: false }]) {
-      expect(isLocalOnlyDeployment(bind, bind, () => service)).toBe(true)
+      expect(localDeployment(bind, bind, () => service)).toBe(true)
     }
   })
 
   it('allows only known loopback listener and browser origins', () => {
     expect(
-      isLocalOnlyDeployment(
+      localDeployment(
         () => BIND,
         () => 'https://[::1]:8443',
       ),
     ).toBe(true)
     expect(
-      isLocalOnlyDeployment(
+      localDeployment(
         () => 'http://0.0.0.0:3080',
         () => BIND,
       ),
     ).toBe(false)
     expect(
-      isLocalOnlyDeployment(
+      localDeployment(
         () => BIND,
         () => 'https://public.example',
       ),
     ).toBe(false)
     expect(
-      isLocalOnlyDeployment(
+      localDeployment(
         () => BIND,
         () => 'not a URL',
       ),
     ).toBe(false)
     expect(
-      isLocalOnlyDeployment(
+      localDeployment(
         () => {
           throw new Error('unbound')
         },
         () => BIND,
       ),
+    ).toBeUndefined()
+    expect(
+      localDeployment(
+        () => '',
+        () => BIND,
+      ),
+    ).toBeUndefined()
+    expect(
+      localDeployment(
+        () => '',
+        () => BIND,
+        () => ({ allowsRemoteAuthorities: true }),
+      ),
     ).toBe(false)
     expect(
-      isLocalOnlyDeployment(
+      localDeployment(
         () => BIND,
         () => {
           throw new Error('unavailable')

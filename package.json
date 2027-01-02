@@ -23,7 +23,7 @@
     "build": "node scripts/clean.mjs && tsc -p tsconfig.host.json && node scripts/build-client.mjs && node scripts/build-activator.mjs",
     "check": "biome check . && tsc -p tsconfig.host.json --noEmit && tsc -p tsconfig.client.json && tsc -p tsconfig.test.json",
     "check:arch": "node scripts/check-layers.mjs src",
-    "check:bundles": "node scripts/check-bundles.mjs",
+    "check:bundles": "node scripts/check-bundles.mjs && node scripts/test-desktop-history.mjs --check",
     "check:budget": "node scripts/check-budget.mjs",
     "test": "vitest run",
     "test:coverage": "vitest run --coverage",

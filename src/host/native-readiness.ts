@@ -112,7 +112,8 @@ export function createNativeReadiness(
     snapshot: (): NativeObservation =>
       backend?.desktopAlertsDisabled?.()
         ? { state: 'unavailable', reason: 'toast-disabled' }
-        : observation.state === 'ready' && lostService()
+        : (observation.state === 'ready' && lostService()) ||
+            (observation.reason === 'toast-disabled' && backend?.desktopActionReady?.())
           ? UNCHECKED
           : observation,
     preferDesktop: () => now() >= preferAfter,

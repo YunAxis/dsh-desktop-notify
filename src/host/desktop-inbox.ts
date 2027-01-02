@@ -30,7 +30,8 @@ interface InboxOptions {
   readonly secret: Uint8Array
   readonly now: () => number
   readonly registry: PageRegistry
-  readonly allowed: () => boolean
+  /** Undefined while the listener is unbound. Never issue or dispatch in that state. */
+  readonly allowed: () => boolean | undefined
   readonly deepLink: DeepLink
   readonly onFirstDispatch?: () => void
   readonly send: (page: string, command: NavigateCommand) => boolean
@@ -72,6 +73,7 @@ export class DesktopInbox {
   private closed = false
   private scheduled = false
   private writing = 0
+  private supersededAt = Number.NEGATIVE_INFINITY
 
   constructor(options: InboxOptions) {
     this.options = options
@@ -177,7 +179,13 @@ export class DesktopInbox {
       const stat = await lstat(join(this.directory, file.name)).catch(() => null)
       if (!stat?.isFile() || stat.nlink !== 1) continue
       const age = now - stat.mtimeMs
-      if (age > ttl || age < -CLOCK_SKEW_MS || stat.size > LIMITS.tokenBytes || stat.size === 0) {
+      if (
+        (kind === 'pending' && Math.floor(stat.mtimeMs) <= this.supersededAt) ||
+        age > ttl ||
+        age < -CLOCK_SKEW_MS ||
+        stat.size > LIMITS.tokenBytes ||
+        stat.size === 0
+      ) {
         await this.remove(file.name)
         continue
       }
@@ -232,7 +240,8 @@ export class DesktopInbox {
     const entries = await this.entries('pending', MAX_HISTORY)
     if (this.closed) return
     clearTimeout(this.timer)
-    if (!this.options.allowed()) {
+    const allowed = this.options.allowed()
+    if (allowed === false || (allowed === undefined && this.pending)) {
       this.pending = undefined
       for (const entry of entries) await this.remove(entry.name)
       return
@@ -242,7 +251,7 @@ export class DesktopInbox {
     if (current && now - current.at > HANDOFF_MS) this.finish(current, 'not-ready')
     // Don't spend a one-shot ticket while booting. An attached desktop report
     // wakes us immediately; this deadline just cleans up abandoned starts.
-    if (!this.pending && !this.options.registry.hasAttachedDesktopPage()) {
+    if (!this.pending && (!allowed || !this.receiver(now))) {
       const oldest = entries.at(-1)
       if (oldest) this.retry(oldest.at + HANDOFF_MS - now + 1)
       return
@@ -269,19 +278,36 @@ export class DesktopInbox {
     this.dispatch(winner)
   }
 
+  private receiver(time: number, recipient?: string | null) {
+    const { registry } = this.options
+    return pickAttachedPage(
+      registry
+        .nativeDesktopPages()
+        .filter(
+          (page) =>
+            (!recipient || page.pageId === recipient) &&
+            registry.desktopStream(page.pageId) !== undefined,
+        ),
+      time,
+    )
+  }
+
   private dispatch(item: Pending): void {
     const { registry, now, deepLink, send } = this.options
     const time = now()
-    if (!this.options.allowed() || time - item.at > HANDOFF_MS) {
+    if (
+      !this.options.allowed() ||
+      Math.floor(item.at) <= this.supersededAt ||
+      time - item.at > HANDOFF_MS
+    ) {
       this.finish(item, 'not-ready')
       this.wake()
       return
     }
-    const page = pickAttachedPage(
-      registry.nativeDesktopPages().filter((p) => registry.desktopStream(p.pageId) !== undefined),
-      time,
-    )
+    // A lost receipt is not permission to repeat the click in another window.
+    const page = this.receiver(time, item.pageId)
     if (page && time >= item.retryAt && item.attempts < 4) {
+      const streamSeq = registry.desktopStream(page.pageId)
       const command = {
         clickId: item.clickId,
         deliveryId: item.deliveryId,
@@ -289,8 +315,8 @@ export class DesktopInbox {
         atMs: Math.floor(item.at),
         deepLink: deepLink(item.target),
       }
-      if (send(page.pageId, command)) {
-        item.streamSeq = registry.desktopStream(page.pageId)
+      if (streamSeq !== undefined && send(page.pageId, command)) {
+        item.streamSeq = streamSeq
         item.pageId = page.pageId
         item.attempts++
         if (item.attempts === 1) this.options.onFirstDispatch?.()
@@ -319,6 +345,15 @@ export class DesktopInbox {
       this.scheduled = false
       if (!this.closed) await this.scan()
     }).catch(() => this.options.warn('scan-failed'))
+  }
+
+  /** A page or protocol click can arrive before the file watcher or during claim(). */
+  cancelPending(): void {
+    if (this.closed) return
+    this.supersededAt = this.options.now()
+    this.pending = undefined
+    clearTimeout(this.timer)
+    this.wake()
   }
 
   ack(ack: DesktopAck): boolean {
