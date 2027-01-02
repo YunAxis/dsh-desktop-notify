@@ -28,18 +28,32 @@ const item: NotificationItem = {
   desktopTicket: ticket,
 }
 
-function setup(fail = '', setting = 'Enabled', onShow?: () => Promise<ProcessOutcome> | undefined) {
+function setup(
+  fail = '',
+  setting: string | (() => string) = 'Enabled',
+  onShow?: () => Promise<ProcessOutcome> | undefined,
+  now = () => 0,
+) {
   const requests: ProcessRequest[] = []
   const backend = createWin32ToastBackend({
     platform: 'win32',
     desktop: registration,
+    now,
     processes: {
       async run(request) {
         requests.push(request)
         const result = request.stdin && onShow?.()
         if (result) return result
         if (request.args.includes(fail)) return { kind: 'exit', code: 1, stdout: '' }
-        return { kind: 'ok', code: 0, stdout: request.args.includes('-Probe') ? setting : 'ok' }
+        return {
+          kind: 'ok',
+          code: 0,
+          stdout: request.args.includes('-Probe')
+            ? typeof setting === 'string'
+              ? setting
+              : setting()
+            : 'ok',
+        }
       },
     },
   })
@@ -108,6 +122,80 @@ describe('durable Windows session toast', () => {
       expect(state.snapshot().state).toBe('unavailable')
       await state.show(item)
       expect(state.snapshot().state).toBe('ready')
+    } finally {
+      await backend.dispose()
+    }
+  })
+
+  it('rechecks disabled display after cooldown without registering the COM class again', async () => {
+    let now = 0
+    let state = 'DisabledForUser'
+    const { backend, requests } = setup(
+      '',
+      () => state,
+      undefined,
+      () => now,
+    )
+    try {
+      await backend.prepareDesktop?.()
+      expect(backend.desktopAlertsDisabled?.()).toBe(true)
+      state = 'Enabled'
+      now += 1000
+      await backend.prepareDesktop?.()
+      expect(backend.desktopAlertsDisabled?.()).toBe(true)
+      now += 60000
+      await Promise.all([backend.prepareDesktop?.(), backend.prepareDesktop?.()])
+      expect(backend.desktopAlertsDisabled?.()).toBe(false)
+      expect(requests.filter((r) => r.args.includes('--register'))).toHaveLength(1)
+      expect(requests.filter((r) => r.args.includes('-Probe'))).toHaveLength(2)
+    } finally {
+      await backend.dispose()
+    }
+  })
+
+  it('keeps newer display evidence when an older toast finishes last', async () => {
+    const first = Promise.withResolvers<ProcessOutcome>()
+    const entered = Promise.withResolvers<void>()
+    let count = 0
+    const { backend } = setup('', 'Enabled', () => {
+      if (++count === 1) {
+        entered.resolve()
+        return first.promise
+      }
+      return undefined
+    })
+    try {
+      await backend.prepareDesktop?.()
+      const earlier = backend.show(item)
+      await entered.promise
+      expect(await backend.show(item)).toEqual({ ok: true })
+      first.resolve({ kind: 'exit', code: 4, stdout: 'DisabledForUser' })
+      expect((await earlier).ok).toBe(false)
+      expect(backend.desktopAlertsDisabled?.()).toBe(false)
+      expect(backend.describe?.().lastError).toBeNull()
+    } finally {
+      first.resolve({ kind: 'ok', code: 0, stdout: 'shown' })
+      await backend.dispose()
+    }
+  })
+
+  it('retires a suppressed show after a later permission probe, without claiming display', async () => {
+    let now = 0
+    const { backend } = setup(
+      '',
+      'Enabled',
+      async () => ({ kind: 'exit', code: 4, stdout: 'DisabledForUser' }),
+      () => now,
+    )
+    const state = createNativeReadiness(backend, () => now)
+    try {
+      await backend.prepareDesktop?.()
+      await state.show(item)
+      expect(state.snapshot().state).toBe('unavailable')
+      now += 60000
+      await backend.prepareDesktop?.()
+      expect(state.snapshot()).toEqual({ state: 'unchecked', reason: null })
+      expect(backend.describe?.().lastError).toBeNull()
     } finally {
       await backend.dispose()
     }

@@ -174,6 +174,29 @@ describe('durable Windows desktop delivery', () => {
     expect(t.metrics.snapshot().native).toBe(1)
   })
 
+  it('uses the eligible Desktop page when Windows reports native alerts disabled', async () => {
+    const t = local()
+    t.backend.desktopAlertsDisabled = () => true
+    expect(await t.notifier.notify(intent)).toEqual({ lane: 'browser', delivered: true })
+    expect(t.hub.sendDelivery).toHaveBeenCalledTimes(1)
+    expect(t.desktop.issue).not.toHaveBeenCalled()
+    expect(t.backend.show).not.toHaveBeenCalled()
+  })
+
+  it('rechecks the Windows setting after registration and before attempting a toast', async () => {
+    const t = local()
+    let disabled = false
+    t.backend.desktopAlertsDisabled = () => disabled
+    t.desktop.issue.mockImplementationOnce(async () => {
+      disabled = true
+      return 'b'.repeat(64)
+    })
+    expect(await t.notifier.notify(intent)).toEqual({ lane: 'browser', delivered: true })
+    expect(t.desktop.discard).toHaveBeenCalledExactlyOnceWith('b'.repeat(64))
+    expect(t.backend.show).not.toHaveBeenCalled()
+    expect(t.hub.sendDelivery).toHaveBeenCalledTimes(1)
+  })
+
   it('retains the selected browser lane if registration or ticket storage failed before show', async () => {
     const t = local()
     t.desktop.issue.mockResolvedValueOnce(null).mockRejectedValueOnce(new Error('storage'))

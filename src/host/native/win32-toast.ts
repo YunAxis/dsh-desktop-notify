@@ -123,6 +123,9 @@ class Win32ToastBackend implements NotificationBackend {
   private desktopRetryAt = 0
   private desktopPreparing: Promise<boolean> | undefined
   private desktopSetting: string | null = null
+  private desktopOperation = 0
+  private desktopObserved = 0
+  private desktopCheckAt = 0
   private readonly platform: NodeJS.Platform
   private readonly runner: Win32ProcessRunner
   private readonly now: () => number
@@ -337,9 +340,21 @@ class Win32ToastBackend implements NotificationBackend {
   async prepareDesktop(): Promise<boolean> {
     if (!this.desktop || this.platform !== 'win32' || this.stopping || this.desktopDisabled)
       return false
-    if (this.desktopReady) return true
+    if (this.desktopPreparing) return this.desktopPreparing
+    if (this.desktopReady) {
+      if (!this.desktopAlertsDisabled() || this.now() < this.desktopCheckAt) return true
+      // An attached renderer can discover permission changes on its next report.
+      // An inconclusive probe must not invalidate a working COM registration.
+      this.desktopPreparing = this.probeDesktopSetting()
+        .catch(() => false)
+        .then(() => this.desktopActionReady())
+        .finally(() => {
+          this.desktopPreparing = undefined
+        })
+      return this.desktopPreparing
+    }
     if (this.now() < this.desktopRetryAt) return false
-    this.desktopPreparing ??= this.registerDesktop(this.desktop)
+    this.desktopPreparing = this.registerDesktop(this.desktop)
       .catch(() => false)
       .then((ok) => {
         this.desktopReady = ok && !this.stopping && !this.desktopDisabled
@@ -366,6 +381,12 @@ class Win32ToastBackend implements NotificationBackend {
       timeoutMs: REGISTRY_TIMEOUT_MS,
     })
     if (registration.kind !== 'ok' || this.desktopDisabled || this.stopping) return false
+    return this.probeDesktopSetting()
+  }
+
+  private async probeDesktopSetting(): Promise<boolean> {
+    const operation = ++this.desktopOperation
+    this.desktopCheckAt = this.now() + REGISTRATION_RETRY_MS
     const helper = await this.prepareHelper()
     if (!helper || this.stopping || this.desktopDisabled) return false
     const probe = await this.runProcess({
@@ -375,7 +396,12 @@ class Win32ToastBackend implements NotificationBackend {
     })
     if (probe.kind !== 'ok') return false
     // Newly registered unpackaged identities may have no Setting until the first Show.
-    this.desktopSetting = probe.stdout.trim() || null
+    if (operation > this.desktopObserved) {
+      this.desktopObserved = operation
+      this.desktopSetting = probe.stdout.trim() || null
+      if (this.desktopSetting === 'Enabled' && this.lastError?.code === 'toast-disabled')
+        this.lastError = null
+    }
     return true
   }
 
@@ -434,6 +460,7 @@ class Win32ToastBackend implements NotificationBackend {
       return { ok: false, reason: 'desktop-ticket-invalid' }
     }
     if (!this.desktopReady || this.desktopDisabled) return FAILURE_REGISTRATION
+    const operation = ++this.desktopOperation
     const helper = await this.prepareHelper()
     if (!helper) return FAILURE_HELPER
     const result = await this.pool.run<BackendResult>(async () => {
@@ -467,15 +494,26 @@ class Win32ToastBackend implements NotificationBackend {
         stdin: xml,
         timeoutMs: PROCESS_TIMEOUT_MS,
       })
+      // Concurrent helpers can exit out of order. Return each delivery's own
+      // result but only publish the newest display evidence for lane selection.
       if (outcome.kind === 'ok') {
-        this.lastError = null
-        this.desktopSetting = 'Enabled'
+        if (operation > this.desktopObserved) {
+          this.desktopObserved = operation
+          this.lastError = null
+          this.desktopSetting = 'Enabled'
+        }
         return { ok: true }
       }
       const disabled = outcome.kind === 'exit' && outcome.code === 4
-      if (disabled) this.desktopSetting = outcome.stdout.trim() || null
       const reason = disabled ? 'toast-disabled' : `toast-${outcome.kind}`
-      this.recordError('show', reason)
+      if (operation > this.desktopObserved) {
+        this.desktopObserved = operation
+        if (disabled) {
+          this.desktopSetting = outcome.stdout.trim() || 'Disabled'
+          this.desktopCheckAt = this.now() + REGISTRATION_RETRY_MS
+        }
+        this.recordError('show', reason)
+      }
       return { ok: false, reason }
     })
     if (result.kind === 'ran') return result.value
