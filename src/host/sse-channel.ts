@@ -18,7 +18,9 @@ import {
   type ChatGptCheck,
   type Delivery,
   type HelloData,
+  type JumpBrowser,
   LIMITS,
+  type NativeJumpMessage,
   type NavigateCommand,
 } from '../shared/contract.ts'
 
@@ -42,6 +44,7 @@ interface Connection {
   readonly onClose: (() => void) | undefined
   readonly unlisten: () => void
   readonly chatGptPeerId: string | undefined
+  readonly jumpBrowser: JumpBrowser | undefined
   pingTimer: NodeJS.Timeout | undefined
   blockTimer: NodeJS.Timeout | undefined
   readonly queue: QueuedFrame[]
@@ -66,6 +69,11 @@ export interface SseHubOptions {
 }
 
 interface OpenOptions {
+  readonly jumpBrowser?: JumpBrowser
+  readonly signal?: AbortSignal | undefined
+  readonly streamSeq?: number | undefined
+  /** Publish presence only once the response accepts its greeting. */
+  readonly attach?: () => boolean
   readonly startupMarket?: boolean
   readonly chatGptPeerId?: string
 }
@@ -107,7 +115,12 @@ export class SseHub {
   }
 
   /** Open (or replace) the stream for one page. */
-  open(pageId: string, res: ServerResponse, onClose?: () => void, options: OpenOptions = {}): void {
+  open(
+    pageId: string,
+    res: ServerResponse,
+    onClose?: () => void,
+    options: OpenOptions = {},
+  ): boolean {
     const ended = (): void => this.finish(connection, 'transport-closed')
     const failed = (): void => this.finish(connection, 'transport-failed')
     const drained = (): void => {
@@ -119,7 +132,9 @@ export class SseHub {
       res,
       onClose,
       chatGptPeerId: options.chatGptPeerId,
+      jumpBrowser: options.jumpBrowser,
       unlisten: () => {
+        options.signal?.removeEventListener('abort', failed)
         res.off('close', ended)
         res.off('finish', ended)
         res.off('error', failed)
@@ -132,8 +147,16 @@ export class SseHub {
     }
     if (responseEnded(res)) {
       ended()
-      return
+      return false
     }
+    if (options.signal?.aborted) {
+      failed()
+      return false
+    }
+    res.once('close', ended)
+    res.once('finish', ended)
+    res.on('error', failed)
+    options.signal?.addEventListener('abort', failed, { once: true })
     try {
       res.statusCode = 200
       res.setHeader('content-type', 'text/event-stream; charset=utf-8')
@@ -142,27 +165,29 @@ export class SseHub {
       res.setHeader('x-accel-buffering', 'no')
       res.setHeader('x-content-type-options', 'nosniff')
       res.setHeader('referrer-policy', 'no-referrer')
-    } catch {
-      failed()
-      return
-    }
-
-    this.close(pageId, 'replaced')
-    this.connections.set(pageId, connection)
-    res.once('close', ended)
-    res.once('finish', ended)
-    res.on('error', failed)
-
-    const hello: HelloData = {
-      pageId,
-      serverTimeMs: this.now(),
-      deliverySeq: this.deliveryCounter,
-      ...(options.startupMarket === true ? { startupMarket: true } : {}),
-    }
-    if (this.write(connection, frame('hello', hello))) {
+      const hello: HelloData = {
+        pageId,
+        ...(options.streamSeq === undefined ? {} : { streamSeq: options.streamSeq }),
+        serverTimeMs: this.now(),
+        deliverySeq: this.deliveryCounter,
+        ...(options.startupMarket === true ? { startupMarket: true } : {}),
+      }
+      if (!this.write(connection, frame('hello', hello))) return false
+      if (responseEnded(res) || options.attach?.() === false) {
+        failed()
+        return false
+      }
       res.on('drain', drained)
       this.schedulePing(connection)
+    } catch {
+      failed()
+      return false
     }
+    // Publish the new owner before cleanup can trigger any synchronous socket callbacks.
+    const previous = this.connections.get(pageId)
+    this.connections.set(pageId, connection)
+    if (previous) this.finish(previous, 'replaced')
+    return !connection.closed
   }
 
   /** Send one delivery; false means the page has no stream or the frame was dropped. */
@@ -178,6 +203,22 @@ export class SseHub {
   /** Ask an open page to select a target without showing a notification. */
   sendNavigate(pageId: string, command: NavigateCommand): boolean {
     return this.sendFrame(pageId, 'navigate', command) === 'sent'
+  }
+
+  /** Bind both phases to this particular authenticated transport, never its replacement. */
+  jumpChannel(pageId: string) {
+    const connection = this.connections.get(pageId)
+    if (!connection?.jumpBrowser) return null
+    const current = () =>
+      !connection.closed &&
+      this.connections.get(pageId) === connection &&
+      !responseEnded(connection.res)
+    return {
+      browser: connection.jumpBrowser,
+      current,
+      send: (message: NativeJumpMessage) =>
+        current() && this.sendFrame(pageId, 'native-jump', message) === 'sent',
+    }
   }
 
   /** Request verification from just one capable, authenticated connection. */
@@ -200,7 +241,7 @@ export class SseHub {
 
   private sendFrame(
     pageId: string,
-    event: 'deliver' | 'navigate' | 'chatgpt-check',
+    event: 'deliver' | 'navigate' | 'chatgpt-check' | 'native-jump',
     data: unknown,
     hooks?: DeliveryHooks,
   ): SseSendResult {
@@ -239,7 +280,7 @@ export class SseHub {
     return this.droppedFrames
   }
 
-  /** Highest delivery sequence written to any stream. */
+  /** Number of deliveries accepted for immediate or queued transmission. */
   get deliverySeq(): number {
     return this.deliveryCounter
   }
@@ -297,7 +338,11 @@ export class SseHub {
         this.droppedFrames += 1
         continue
       }
-      if (!this.write(connection, body, onWritten)) return
+      if (!this.write(connection, body, onWritten)) {
+        // finish() accounts for the remaining queue, excluding this shifted entry.
+        this.droppedFrames += 1
+        return
+      }
     }
   }
 

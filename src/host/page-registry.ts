@@ -77,7 +77,18 @@ interface MutablePage {
   awaitingReport: boolean
   /** Report sequence already sent when the current stream started connecting. */
   reportAfter: number
+  /** Last successful numbered handshake, retained across disconnection. */
+  stream?: { readonly seq: number; readonly bindReports: boolean }
 }
+
+type StreamAdmission =
+  | { readonly ok: false; readonly reason: 'stale' | 'capacity' }
+  | {
+      readonly ok: true
+      readonly boundSeq: number | undefined
+      readonly attach: () => boolean
+      readonly detach: () => void
+    }
 
 /** Outcome of one page report. */
 export type ReportResult =
@@ -93,7 +104,13 @@ export interface PageRegistryOptions {
 }
 
 function pageState(
-  { focusGateOverride, awaitingReport, reportAfter: _reportAfter, ...page }: MutablePage,
+  {
+    focusGateOverride,
+    awaitingReport,
+    reportAfter: _reportAfter,
+    stream: _stream,
+    ...page
+  }: MutablePage,
   defaultFocusGateEnabled: boolean,
 ): PageState {
   return {
@@ -147,6 +164,11 @@ export class PageRegistry {
     if (!local) this.sawRemote = true
     const timestamp = this.now()
     const existing = this.pages.get(pageId)
+    // A request in flight during a handshake can exceed reportAfter. Check
+    // transport ownership before it can advance the report sequence or liveness.
+    const boundSeq =
+      existing?.streams && existing.stream?.bindReports ? existing.stream.seq : undefined
+    if (update.streamSeq !== boundSeq) return { accepted: false, reason: 'stale' }
     const access = local && existing?.access !== 'remote' ? 'local' : 'remote'
     const hostDesktop = access === 'local' && update.runtime === 'desktop'
     if (existing === undefined) {
@@ -204,9 +226,62 @@ export class PageRegistry {
     // A beat cannot transfer attention into a new receiver group or revive
     // attention gathered before the previous transport ended.
     if (!waitingForStream && update.beat !== true) existing.attentionMs = timestamp
-    else if (changedReceiver || waitingForStream) existing.attentionMs = null
+    else if (
+      changedReceiver ||
+      waitingForStream ||
+      (existing.attentionMs !== null && existing.attentionMs > timestamp)
+    )
+      existing.attentionMs = null
     this.deliveryCache = undefined
     return { accepted: true, inconsistent }
+  }
+
+  /** Check before sending headers, but change presence only after the greeting succeeds. */
+  prepareStream(
+    pageId: PageId,
+    local: boolean,
+    request: {
+      readonly seq: number | undefined
+      readonly reportAfter: number | undefined
+      readonly bindReports: boolean
+    },
+  ): StreamAdmission {
+    if (!local) this.sawRemote = true
+    const { seq, reportAfter, bindReports } = request
+    const stale = (): boolean => {
+      const latest = this.pages.get(pageId)?.stream?.seq
+      return latest !== undefined && (seq === undefined || seq <= latest)
+    }
+    if (stale()) return { ok: false, reason: 'stale' }
+    if (
+      !this.pages.has(pageId) &&
+      this.pages.size >= this.maxPages &&
+      Array.from(this.pages.values()).every((page) => page.streams > 0)
+    )
+      return { ok: false, reason: 'capacity' }
+    let attached = false
+    return {
+      ok: true,
+      boundSeq: bindReports ? seq : undefined,
+      attach: () => {
+        if (attached || stale() || !this.attach(pageId, local, reportAfter)) return false
+        const page = this.pages.get(pageId)
+        if (page && seq !== undefined) {
+          page.stream = { seq, bindReports }
+          if (bindReports) {
+            page.awaitingReport = true
+            page.attentionMs = null
+          }
+        }
+        attached = true
+        return true
+      },
+      detach: () => {
+        if (!attached) return
+        attached = false
+        this.detach(pageId)
+      },
+    }
   }
 
   /** Add a stream; creates a placeholder page when the report raced the stream. */
@@ -275,6 +350,21 @@ export class PageRegistry {
   get(pageId: PageId): PageState | undefined {
     const page = this.pages.get(pageId)
     return page === undefined ? undefined : pageState(page, this.defaultFocusGateEnabled)
+  }
+
+  /** A stream replacement must report its own receiver before it can accept a native click. */
+  jumpReceiver(pageId: PageId): string | undefined {
+    const page = this.pages.get(pageId)
+    if (
+      !page ||
+      page.awaitingReport ||
+      !page.stream?.bindReports ||
+      page.streams !== 1 ||
+      page.access !== 'local' ||
+      page.runtime !== 'web'
+    )
+      return undefined
+    return page.receiverId
   }
 
   /** Transport facts used by the report acknowledgment, without copying the page. */
