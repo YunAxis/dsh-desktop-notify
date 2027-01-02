@@ -5,10 +5,9 @@
  * Page-level notifications.
  *
  * A notification created by the page keeps the click handler in the page, so
- * the click carries user activation and `window.focus()` can restore a
- * minimized Firefox window — `WindowClient.focus()` from the worker cannot.
- * This is the browser lane's primary path; the service-worker path remains a
- * fallback for an environment that cannot construct a page notification.
+ * the page can request focus in the click task. The OS and browser still
+ * decide whether to restore or foreground the window.
+ * Desktop browsers prefer this path. Mobile browsers use the worker directly.
  */
 
 import type { Delivery } from '../shared/contract.ts'
@@ -39,7 +38,7 @@ export interface NotificationLike {
   close(): void
   readonly silent?: boolean | null
   onshow: (() => void) | null
-  onclick: (() => void) | null
+  onclick: ((event: Pick<Event, 'isTrusted'>) => void) | null
   onclose: (() => void) | null
   onerror: (() => void) | null
 }
@@ -58,7 +57,8 @@ export interface PageNotifierOptions {
   readonly ctor?: PageNotificationCtor
   readonly permission?: PermissionSource
   readonly sound?: () => NotificationSound
-  readonly focus: () => void
+  readonly focus: (target: Delivery['target']) => void
+  readonly onShowError?: (delivery: Delivery) => void
   readonly onActivate: (delivery: Delivery, clickId: ClickId) => void
   readonly maxActive?: number
 }
@@ -77,11 +77,6 @@ export function createPageNotifier(options: PageNotifierOptions): PageNotifier {
   const active = new Map<ClickId, NotificationLike>()
   const maxActive = options.maxActive ?? DEFAULT_MAX_ACTIVE
   const permission = options.permission ?? notificationPermission
-  const ctor =
-    options.ctor ??
-    (typeof Notification === 'undefined'
-      ? undefined
-      : (Notification as unknown as PageNotificationCtor))
 
   const forget = (clickId: ClickId, notification: NotificationLike): void => {
     notification.onshow = null
@@ -100,11 +95,16 @@ export function createPageNotifier(options: PageNotifierOptions): PageNotifier {
     show(delivery) {
       const state = permission()
       if (state !== 'granted') return { shown: false, reason: permissionFailure(state) }
-      if (ctor === undefined) return { shown: false, reason: 'unsupported' }
       let notification: NotificationLike
       const clickId = makeClickId()
       const { silent, onShown } = options.sound?.() ?? { silent: false }
       try {
+        const ctor =
+          options.ctor ??
+          (typeof Notification === 'undefined'
+            ? undefined
+            : (Notification as unknown as PageNotificationCtor))
+        if (ctor === undefined) return { shown: false, reason: 'unsupported' }
         notification = new ctor(delivery.title, {
           body: delivery.body,
           tag: delivery.tag,
@@ -119,26 +119,39 @@ export function createPageNotifier(options: PageNotifierOptions): PageNotifier {
         if (!oldest.done) dismiss(...oldest.value)
       }
       active.set(clickId, notification)
-      if (silent && onShown) {
-        notification.onshow = () => {
-          notification.onshow = null
-          // Some implementations ignore the constructor option or omit the getter.
-          try {
-            if (notification.silent === true && permission() === 'granted') onShown()
-          } catch {
-            // An unknown mute state must not add a second sound.
-          }
+      // A constructor can succeed and then report a display error asynchronously.
+      // Once the browser has reported a show, never send the same item again.
+      let displayed = false
+      notification.onshow = () => {
+        if (displayed || active.get(clickId) !== notification) return
+        displayed = true
+        notification.onshow = null
+        if (!silent || !onShown) return
+        try {
+          if (notification.silent === true && permission() === 'granted') onShown()
+        } catch {
+          // An unknown mute state must not add a second sound.
         }
       }
-      notification.onclick = () => {
+      notification.onclick = (event) => {
+        if (event?.isTrusted !== true || active.get(clickId) !== notification) return
         // Same order as the proven page-notification path: close the system
         // notification, then focus the page from its click task.
         dismiss(clickId, notification)
-        options.focus()
+        if (permission() !== 'granted') return
+        try {
+          options.focus(delivery.target)
+        } catch {
+          // A denied focus request must not consume the user's navigation.
+        }
         options.onActivate(delivery, clickId)
       }
       notification.onclose = () => forget(clickId, notification)
-      notification.onerror = () => forget(clickId, notification)
+      notification.onerror = () => {
+        if (active.get(clickId) !== notification) return
+        forget(clickId, notification)
+        if (!displayed && permission() === 'granted') options.onShowError?.(delivery)
+      }
       return { shown: true, clickId }
     },
     closeAll() {

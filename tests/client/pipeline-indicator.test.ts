@@ -76,6 +76,17 @@ describe('overall notification pipeline indicator', () => {
     },
   )
 
+  it('separates clickable page notifications from an unchecked display-only Desktop helper', () => {
+    const page = {
+      ...local,
+      host: { access: 'local', native: 'unchecked', desktopClick: 'display' },
+    } as const
+    const { label } = state({ page })
+    expect(label).toContain('页面通知点正文')
+    expect(label).toContain('原生通知仅显示')
+    expect(state({ page, browserEnabled: false }).label).toContain('尚未确认可用')
+  })
+
   it('does not treat initial unknowns or an unchecked native backend as ready', () => {
     expect(state({ switches: null })).toMatchObject({ tone: 'warn', label: '宿主通知配置尚未确认' })
     expect(state({ page: { ...local, host: null } })).toMatchObject({

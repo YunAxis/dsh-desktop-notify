@@ -174,6 +174,43 @@ afterEach(() => {
 })
 
 describe('notification permission prompt', () => {
+  it.each(['Android', 'iPhone'])('directs insecure %s pages to remote HTTPS only', (userAgent) => {
+    const test = page({ secure: false })
+    vi.stubGlobal('navigator', { userAgent })
+    test.install()
+    const modal = test.modals()[0]
+    expect(textOf(modal)).toContain('HTTPS')
+    expect(textOf(modal)).not.toContain('localhost')
+    expect(button(modal, '申请授权')).toBeUndefined()
+  })
+
+  it('directs a denied Home Screen app to the iOS notification settings', () => {
+    const test = page({ permission: 'denied' })
+    vi.stubGlobal('navigator', {
+      userAgent: 'iPhone',
+      standalone: true,
+      serviceWorker: { register: vi.fn(), getRegistration: vi.fn() },
+    })
+    test.install()
+    const modal = test.modals()[0]
+    expect(textOf(modal)).toContain('设置 → 通知')
+    expect(textOf(modal)).not.toContain('站点权限')
+    expect(button(modal, '申请授权')).toBeUndefined()
+  })
+
+  it('shows iOS installation steps without asking a regular tab for permission', () => {
+    const test = page()
+    vi.stubGlobal('navigator', { userAgent: 'iPhone' })
+    vi.stubGlobal('Notification', undefined)
+    const request = vi.fn(async () => 'default' as const)
+    test.install({ request })
+    const modal = test.modals()[0]
+    expect(textOf(modal)).toContain('添加到主屏幕')
+    expect(button(modal, '申请授权')).toBeUndefined()
+    dismiss(test, '知道了')
+    expect(request).not.toHaveBeenCalled()
+  })
+
   it('does not recheck permission or show a prompt when only the sound changes', () => {
     const test = page({ permission: 'granted' })
     const browserPreferences = createBrowserPreferences(

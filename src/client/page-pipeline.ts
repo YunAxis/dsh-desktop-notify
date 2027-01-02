@@ -13,6 +13,8 @@ export interface PagePipelineSnapshot {
   /** Online requires confirmation after hello and after a change in delivery eligibility. */
   readonly connection: 'checking' | 'online' | 'offline' | 'unconfirmed'
   readonly browserReady: boolean
+  /** A trusted page notification reached a DSH service in this document. */
+  readonly pageClickConfirmed?: boolean
   /** Last local navigation outcome, without any target or notification data. */
   readonly navigationFailed?: boolean
 }
@@ -43,6 +45,7 @@ export function createPagePipeline() {
       next.host?.desktopClick === value.host?.desktopClick &&
       next.host?.defaultFocusGateEnabled === value.host?.defaultFocusGateEnabled &&
       next.connection === value.connection &&
+      Boolean(next.pageClickConfirmed) === Boolean(value.pageClickConfirmed) &&
       Boolean(next.navigationFailed) === Boolean(value.navigationFailed) &&
       next.browserReady === value.browserReady
     )
@@ -64,10 +67,12 @@ export function createPagePipeline() {
         report.browserEnabled !== false &&
         report.browserReady !== false &&
         (report.permission === undefined || report.permission === 'granted')
+      // Once a newer report is on its way an old reply can no longer order
+      // a reconnect or change the host facts, even on a normal focus beat.
+      latestSeq = Math.max(latestSeq, report.seq - 1)
       const changed = lastSentEligible !== undefined && lastSentEligible !== eligible
       lastSentEligible = eligible
       if (!changed || !greeted) return
-      latestSeq = Math.max(latestSeq, report.seq - 1)
       update({ ...value, connection: 'checking' })
     },
     /** Apply a current acknowledgement and return any still-relevant reconnect hint. */
@@ -108,6 +113,9 @@ export function createPagePipeline() {
     },
     setBrowserReady(browserReady: boolean) {
       update({ ...value, browserReady })
+    },
+    setPageClickConfirmed(pageClickConfirmed: boolean) {
+      update({ ...value, pageClickConfirmed })
     },
   }
 }

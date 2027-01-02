@@ -29,7 +29,7 @@ import {
 import { createPagePipeline } from './page-pipeline.ts'
 import { installPermissionPrompt } from './permission-prompt.ts'
 import {
-  readPermissionState,
+  readPagePermission,
   requestNotificationPermission,
   watchPermission,
 } from './permission-state.ts'
@@ -96,7 +96,7 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
     location,
     getSessionId: () => tracker.current(),
     getReceiverId: receiver.current,
-    ...(runtime === 'web' ? { getPermission: readPermissionState } : {}),
+    ...(runtime === 'web' ? { getPermission: readPagePermission } : {}),
     getBrowserReady: () => pipeline.get().browserReady,
     getBrowserEnabled: () => browserPreferences.get().browserEnabled,
     getFocusGateEnabled: () => browserPreferences.get().focusGateEnabled,
@@ -132,7 +132,7 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
       runtime !== 'desktop' ||
       desktopPermissionRequested ||
       !browserPreferences.get().browserEnabled ||
-      readPermissionState() !== 'default'
+      readPagePermission() !== 'default'
     ) {
       return
     }
@@ -171,7 +171,7 @@ export function apply(rawCtx: unknown, ui?: { readonly react: unknown }): void {
     ...(runtime === 'web'
       ? {
           permission: () => {
-            const state = readPermissionState()
+            const state = readPagePermission()
             return state === 'insecure' ? 'unsupported' : state
           },
         }

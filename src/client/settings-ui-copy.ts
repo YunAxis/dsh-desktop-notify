@@ -8,6 +8,7 @@ import type { NotificationKind, SilenceMode } from '../shared/kinds.ts'
 import type { BrowserSound } from './browser-preferences.ts'
 import type { LocalizedText } from './dsh-ctx.ts'
 import type { PermissionState } from './permission-state.ts'
+import { mobilePlatform } from './web-notifications.ts'
 
 export const ACTIVE_INTEGRATIONS_LABEL: LocalizedText = {
   zh: '主动联动',
@@ -107,6 +108,9 @@ export const SILENCE_OPTIONS: readonly { readonly value: SilenceMode; readonly l
 
 type Tone = 'ok' | 'warn' | 'error'
 
+export const MAC_DESKTOP_HELP =
+  '请在 macOS「系统设置 → 通知」中允许 DeepSeek Harness 发送通知，并检查专注模式。DSH 内的授权状态无法反映系统是否允许横幅。'
+
 export const PERMISSION_STATUS: Record<
   PermissionState,
   {
@@ -123,7 +127,16 @@ export const PERMISSION_STATUS: Record<
   denied: {
     label: '已被拒绝',
     tone: 'error',
-    hint: '如需接收通知，请在地址栏的站点权限中允许通知，再回到此页面。',
+    get hint() {
+      return mobilePlatform() === 'ios'
+        ? '请在「设置 → 通知」中选择主屏幕上的 DSH，开启「允许通知」，再返回 DSH。'
+        : '请在浏览器的站点权限和系统通知设置中允许通知，再回到此页面。'
+    },
+  },
+  'home-screen': {
+    label: '需从主屏幕打开',
+    tone: 'warn',
+    hint: '在 iOS 或 iPadOS 16.4 及以上版本，用 Safari 打开 DSH，点「分享」→「添加到主屏幕」。从主屏幕打开 DSH，登录后点「申请授权」。',
   },
   default: {
     label: '未授权',
@@ -133,7 +146,11 @@ export const PERMISSION_STATUS: Record<
   insecure: {
     label: '不安全上下文',
     tone: 'warn',
-    hint: '局域网 HTTP 不支持浏览器通知。使用受信任的 HTTPS（可经反向代理），或通过 SSH 隧道从本机 localhost 访问。修改站点权限不会生效。',
+    get hint() {
+      return mobilePlatform()
+        ? '局域网 HTTP 不支持浏览器通知。请用受信任的 HTTPS 地址访问远程 DSH。'
+        : '局域网 HTTP 不支持浏览器通知。使用受信任的 HTTPS（可经反向代理），或通过 SSH 隧道从本机 localhost 访问。修改站点权限不会生效。'
+    },
   },
   unsupported: {
     label: '不支持',
@@ -142,4 +159,8 @@ export const PERMISSION_STATUS: Record<
   },
 }
 
-export const FIREFOX_MANUAL_HELP = `在当前 Firefox 的 about:config 中将 ${FIREFOX_NOTIFICATION_PREF} 设为 false 后重启。`
+export const FIREFOX_MANUAL_HELP = [
+  '建议保留默认值 true。若会话已切换但窗口仍在后台，请先恢复默认模式，保留 Windows 前台授权传递。',
+  `仅当点击通知没有触发跳转时，才尝试在接收端 Firefox 的 about:config 中将 ${FIREFOX_NOTIFICATION_PREF} 设为 false。完全退出后重启，用新通知测试。无改善请恢复 true。`,
+  '如果 user.js 中也设置了此项，请在对应配置中修改，否则重启会覆盖手动选择。',
+].join('\n')
