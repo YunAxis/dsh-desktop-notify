@@ -7,6 +7,7 @@ import {
   mkdtemp,
   readdir,
   readFile,
+  realpath,
   rename,
   rm,
   symlink,
@@ -31,7 +32,7 @@ afterEach(async () => {
 })
 
 async function setup() {
-  const root = await mkdtemp(join(tmpdir(), 'ddn-click-'))
+  const root = await mkdtemp(join(await realpath(tmpdir()), 'ddn-click-'))
   rootPaths.push(root)
   const directory = join(root, 'desktop-clicks')
   let time = Date.now()
