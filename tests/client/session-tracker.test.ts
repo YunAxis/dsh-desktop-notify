@@ -27,6 +27,33 @@ function store<T>(initial: T) {
 const row = (mainView: number) => ({ retainedBy: { mainView } })
 
 describe('createSessionTracker', () => {
+  it('keeps the retained session during a transient overlap without scanning unchanged rows', () => {
+    const list = store<SessionListStateLike>({ ids: ['b'], byId: { b: row(1) } })
+    const changes = vi.fn()
+    const tracker = createSessionTracker({
+      sessions: { list, retainInfo: vi.fn() },
+      onChange: changes,
+    })
+    const old = vi.fn(() => row(1))
+    list.set({
+      ids: ['a', 'b'],
+      byId: {
+        get a() {
+          return old()
+        },
+        b: row(1),
+      },
+    })
+    expect(old).not.toHaveBeenCalled()
+    expect(tracker.current()).toBe('b')
+    list.set({ ids: ['a', 'b'], byId: { a: row(1), b: row(0) } })
+    expect(tracker.current()).toBe('a')
+    list.set({ phase: 'pending', ids: ['a'], byId: { a: row(1) } })
+    expect(tracker.current()).toBeNull()
+    expect(changes.mock.calls).toEqual([['b'], ['a'], [null]])
+    tracker.dispose()
+  })
+
   it('reads mainView from the list row without a per-session source', () => {
     const list = store<SessionListStateLike>({
       ids: ['a', 'b'],

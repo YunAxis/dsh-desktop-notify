@@ -42,7 +42,284 @@ function harness(withWorkspace = false): Harness {
 
 const target = { kind: 'session', sessionId: 'session-a' } as const
 
+function catalog() {
+  const listeners = new Set<() => void>()
+  let phase = 'pending'
+  const emit = () => {
+    for (const listener of [...listeners]) listener()
+  }
+  return {
+    list: {
+      getSnapshot: () => ({ ids: phase === 'ready' ? [target.sessionId] : [], phase }),
+      subscribe: (listener: () => void) => {
+        listeners.add(listener)
+        return () => listeners.delete(listener)
+      },
+    },
+    emit,
+    ready() {
+      phase = 'ready'
+      emit()
+    },
+    listeners: () => listeners.size,
+  }
+}
+
 describe('createNavigationQueue', () => {
+  it.each([true, false])(
+    'waits for both the workspace and the first session list (workspace first: %s)',
+    async (first) => {
+      const t = harness(first)
+      const sessions = catalog()
+      t.services.set('sessions', sessions)
+      const result = vi.fn()
+      const queue = createNavigationQueue(t.ctx)
+      // Retaining the session updates the same list synchronously.
+      t.workspace.openSession.mockImplementation(sessions.emit)
+      queue.dispatch(target, result)
+      sessions.emit()
+      expect(t.workspace.openSession).not.toHaveBeenCalled()
+      expect(result).not.toHaveBeenCalled()
+      sessions.ready()
+      await Promise.resolve()
+      if (!first) {
+        expect(result).not.toHaveBeenCalled()
+        t.services.set('uiWorkspace', t.workspace)
+        t.emit('uiWorkspace')
+      }
+      expect(t.workspace.openSession).toHaveBeenCalledExactlyOnceWith('session-a')
+      expect(result).toHaveBeenCalledExactlyOnceWith({ ok: true })
+      expect(sessions.listeners()).toBe(0)
+      expect(t.listeners()).toBe(0)
+    },
+  )
+
+  it('lets the host finish restoring its prior selection before revealing a deep link', async () => {
+    const t = harness(true)
+    const sessions = catalog()
+    t.services.set('sessions', sessions)
+    let selected = ''
+    t.workspace.openSession.mockImplementation((id: string) => {
+      selected = id
+    })
+    createNavigationQueue(t.ctx).dispatch(target)
+    sessions.ready()
+    sessions.emit()
+    // The initial retain publishes a nested list change before replaceMain returns.
+    selected = 'restored'
+    await Promise.resolve()
+    expect(selected).toBe('session-a')
+    expect(t.workspace.openSession).toHaveBeenCalledOnce()
+  })
+
+  it('holds a click through the gap between service withdrawal and replacement', async () => {
+    const t = harness(true)
+    const old = catalog()
+    const next = catalog()
+    t.services.set('sessions', old)
+    const queue = createNavigationQueue(t.ctx)
+    queue.dispatch(target)
+    t.services.delete('sessions')
+    t.emit('sessions')
+    expect(old.listeners()).toBe(0)
+    old.ready()
+    await Promise.resolve()
+    expect(t.workspace.openSession).not.toHaveBeenCalled()
+    t.services.set('sessions', next)
+    t.emit('sessions')
+    next.ready()
+    await Promise.resolve()
+    expect(t.workspace.openSession).toHaveBeenCalledExactlyOnceWith(target.sessionId)
+    expect(next.listeners()).toBe(0)
+    expect(t.listeners()).toBe(0)
+  })
+
+  it('rejects a catalog callback before the suspended tab can run its expired timer', async () => {
+    vi.useFakeTimers()
+    try {
+      const t = harness(true)
+      const sessions = catalog()
+      t.services.set('sessions', sessions)
+      const outcome = vi.fn()
+      createNavigationQueue(t.ctx, 100).dispatch(target, outcome)
+      vi.setSystemTime(Date.now() + 500)
+      sessions.ready()
+      await Promise.resolve()
+      expect(t.workspace.openSession).not.toHaveBeenCalled()
+      expect(outcome).toHaveBeenCalledExactlyOnceWith({ ok: false, reason: 'not-ready' })
+      expect(t.listeners()).toBe(0)
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('keeps a newer reentrant click when settling a superseded waiter', () => {
+    const t = harness()
+    const queue = createNavigationQueue(t.ctx)
+    const newest = { ...target, sessionId: 'newest' }
+    queue.dispatch(target, () => queue.dispatch(newest))
+    queue.dispatch({ ...target, sessionId: 'middle' })
+    expect(t.listeners()).toBe(1)
+    t.services.set('uiWorkspace', t.workspace)
+    t.emit('uiWorkspace')
+    expect(t.workspace.openSession).toHaveBeenCalledExactlyOnceWith('newest')
+    expect(t.listeners()).toBe(0)
+  })
+
+  it('observes a replacement catalog while the workspace mounts', async () => {
+    const t = harness()
+    const old = catalog()
+    const current = catalog()
+    const queue = createNavigationQueue(t.ctx)
+    queue.dispatch(target)
+    t.services.set('sessions', old)
+    t.emit('sessions')
+    t.services.set('uiWorkspace', t.workspace)
+    t.emit('uiWorkspace')
+    t.services.set('sessions', current)
+    t.emit('sessions')
+    expect(old.listeners()).toBe(0)
+    old.ready()
+    expect(t.workspace.openSession).not.toHaveBeenCalled()
+    current.ready()
+    await Promise.resolve()
+    expect(t.workspace.openSession).toHaveBeenCalledOnce()
+    expect(current.listeners()).toBe(0)
+  })
+
+  it.each(['revoked', 'replaced', 'disposed', 'timeout'])(
+    'drops a pending catalog subscription when %s',
+    async (why) => {
+      vi.useFakeTimers()
+      try {
+        const t = harness(true)
+        const sessions = catalog()
+        t.services.set('sessions', sessions)
+        const queue = createNavigationQueue(t.ctx, 100)
+        const result = vi.fn()
+        let allowed = true
+        queue.dispatch(target, result, () => allowed)
+        expect(sessions.listeners()).toBe(1)
+        sessions.ready()
+        if (why === 'revoked') allowed = false
+        if (why === 'replaced') queue.dispatch({ kind: 'none' })
+        if (why === 'disposed') queue.dispose()
+        if (why === 'timeout') vi.advanceTimersByTime(100)
+        await Promise.resolve()
+        expect(t.workspace.openSession).not.toHaveBeenCalled()
+        expect(result).toHaveBeenCalledExactlyOnceWith({ ok: false, reason: 'not-ready' })
+        expect(sessions.listeners()).toBe(0)
+        expect(t.listeners()).toBe(0)
+        expect(vi.getTimerCount()).toBe(0)
+      } finally {
+        vi.useRealTimers()
+      }
+    },
+  )
+
+  it('does not retry a missing session reported by a ready catalog', () => {
+    const t = harness(true)
+    const sessions = catalog()
+    sessions.ready()
+    t.services.set('sessions', sessions)
+    t.workspace.openSession.mockImplementation(() => {
+      throw new Error('sessions.retain: unknown session')
+    })
+    const result = vi.fn()
+    createNavigationQueue(t.ctx).dispatch({ kind: 'session', sessionId: 'missing' }, result)
+    sessions.emit()
+    expect(t.workspace.openSession).toHaveBeenCalledOnce()
+    expect(result).toHaveBeenCalledExactlyOnceWith({ ok: false, reason: 'session-failed' })
+    expect(sessions.listeners()).toBe(0)
+  })
+
+  it('handles a snapshot that becomes ready inside subscribe without another event', async () => {
+    const t = harness(true)
+    const sessions = catalog()
+    const stop = vi.fn()
+    t.services.set('sessions', {
+      list: {
+        getSnapshot: sessions.list.getSnapshot,
+        subscribe() {
+          sessions.ready()
+          return stop
+        },
+      },
+    })
+    createNavigationQueue(t.ctx).dispatch(target)
+    await Promise.resolve()
+    expect(t.workspace.openSession).toHaveBeenCalledOnce()
+    expect(stop).toHaveBeenCalledOnce()
+    expect(t.listeners()).toBe(0)
+  })
+
+  it('continues to use older session services without a phase', () => {
+    const t = harness(true)
+    const subscribe = vi.fn()
+    t.services.set('sessions', { list: { getSnapshot: () => ({ ids: [] }), subscribe } })
+    createNavigationQueue(t.ctx).dispatch(target)
+    expect(t.workspace.openSession).toHaveBeenCalledOnce()
+    expect(subscribe).not.toHaveBeenCalled()
+  })
+
+  it('waits through an unavailable service and an unmount before the workspace arrives', () => {
+    const test = harness()
+    const get = vi.fn(test.ctx.get).mockImplementationOnce(() => {
+      throw new Error('not available')
+    })
+    const outcome = vi.fn()
+    const queue = createNavigationQueue({ ...test.ctx, get })
+    queue.dispatch(target, outcome)
+    test.emit('uiWorkspace')
+    expect(outcome).not.toHaveBeenCalled()
+    test.services.set('uiWorkspace', test.workspace)
+    test.emit('uiWorkspace')
+    expect(outcome).toHaveBeenCalledExactlyOnceWith({ ok: true })
+    expect(test.listeners()).toBe(0)
+    queue.dispose()
+  })
+
+  it('ignores a queued service callback after disposal', () => {
+    const test = harness()
+    let fire: (() => void) | undefined
+    const queue = createNavigationQueue({
+      ...test.ctx,
+      on: (_name, listener) => {
+        fire = () => listener('uiWorkspace')
+        return vi.fn()
+      },
+    })
+    queue.dispatch(target)
+    queue.dispose()
+    test.services.set('uiWorkspace', test.workspace)
+    fire?.()
+    expect(test.workspace.openSession).not.toHaveBeenCalled()
+  })
+
+  it('cleans up even when the workspace arrives synchronously during subscription', () => {
+    vi.useFakeTimers()
+    try {
+      const test = harness()
+      const off = vi.fn()
+      const queue = createNavigationQueue({
+        ...test.ctx,
+        on: (_name, listener) => {
+          test.services.set('uiWorkspace', test.workspace)
+          listener('uiWorkspace')
+          return off
+        },
+      })
+      queue.dispatch(target)
+      expect(test.workspace.openSession).toHaveBeenCalledOnce()
+      expect(off).toHaveBeenCalledOnce()
+      expect(vi.getTimerCount()).toBe(0)
+      queue.dispose()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('executes immediately when the workspace service is available', () => {
     const test = harness(true)
     const outcomes: NavigateOutcome[] = []

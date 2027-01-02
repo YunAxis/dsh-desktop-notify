@@ -119,6 +119,10 @@ function openExternal(url: string): NavigateOutcome {
   // reach through `window.opener`. It also makes `window.open` return null
   // even on success, so a browser-blocked popup cannot be observed here; the
   // ack reports the attempt.
-  window.open(url, '_blank', 'noopener')
-  return { ok: true }
+  try {
+    window.open(url, '_blank', 'noopener')
+    return { ok: true }
+  } catch {
+    return { ok: false, reason: 'no-window' }
+  }
 }
