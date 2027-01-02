@@ -46,6 +46,9 @@ export function createRateLimiter(
   if (!Number.isInteger(policy.limit) || policy.limit <= 0) {
     throw new RangeError('rate limit count must be a positive integer')
   }
+  if (!Number.isSafeInteger(maxKeys) || maxKeys <= 0) {
+    throw new RangeError('rate limit key capacity must be a positive integer')
+  }
   const counters = new Map<string, Counter>()
 
   return {
@@ -57,7 +60,10 @@ export function createRateLimiter(
       let counter = counters.get(key)
       if (counter !== undefined) {
         counters.delete(key)
-        if (nowMs - counter.windowStartMs >= policy.windowMs) {
+        if (nowMs < counter.windowStartMs) {
+          // Rebase the window without granting extra requests after a clock correction.
+          counter.windowStartMs = nowMs
+        } else if (nowMs - counter.windowStartMs >= policy.windowMs) {
           counter = { windowStartMs: nowMs, count: 0 }
         }
       } else {

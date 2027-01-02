@@ -74,7 +74,7 @@ function guard(
           ? {
               id: peer.id,
               principal: peer.principal,
-              signal: peer.signal ? AbortSignal.any([mount, peer.signal]) : mount,
+              signal: AbortSignal.any(peer.signal ? [mount, peer.signal] : [mount]),
             }
           : peer
       await handler(req, res, scope)
