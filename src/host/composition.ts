@@ -23,7 +23,7 @@ import {
 } from '../shared/contract.ts'
 import { PLUGIN_VERSION } from '../shared/version.ts'
 import { type Activator, createActivator } from './activator.ts'
-import { isLocalOnlyDeployment, resolveBrowserOrigin } from './advertised-origin.ts'
+import { localDeployment, resolveBrowserOrigin } from './advertised-origin.ts'
 import { createNotifyApi } from './api.ts'
 import { createChatGptRelogin } from './chatgpt-relogin.ts'
 import { isSupportedDshVersion } from './compat.ts'
@@ -227,13 +227,14 @@ async function assemble(
       (name) => ctx.get(name),
       () => ctx.webServer.getOrigin(),
     )
-  const nativeFallbackBlocked = (): boolean =>
-    registry.remoteObserved ||
-    !isLocalOnlyDeployment(
+  const localAccess = () =>
+    !registry.remoteObserved &&
+    localDeployment(
       () => ctx.webServer.getOrigin(),
       browserOrigin,
       () => ctx.get('connection'),
     )
+  const nativeFallbackBlocked = () => localAccess() !== true
   const deepLink: DeepLink = (target) => buildDeepLink(browserOrigin(), target)
   const profileRuntime = runtimeFromProfile(profile)
   const history =
@@ -343,12 +344,13 @@ async function assemble(
   }
   const issuedDeliveries = new IssuedDeliveries()
   let desktopEnabled = true
-  const allowed = () =>
+  const desktopAccess = () =>
     desktopEnabled &&
     !lifecycle.stopped &&
     config.native &&
     runtime() === 'desktop' &&
-    !nativeFallbackBlocked()
+    localAccess()
+  const allowed = () => desktopAccess() === true
   const inbox =
     desktopConfig && backend?.kind === 'win32-toast' && backend.prepareDesktop
       ? new DesktopInbox({
@@ -357,7 +359,7 @@ async function assemble(
           now,
           registry,
           deepLink,
-          allowed,
+          allowed: desktopAccess,
           record: recordClick,
           send: (page, command) => hub.sendNavigate(page, command),
           // The native grant is independent of the browser-only /raise route.

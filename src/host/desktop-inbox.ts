@@ -30,7 +30,8 @@ interface InboxOptions {
   readonly secret: Uint8Array
   readonly now: () => number
   readonly registry: PageRegistry
-  readonly allowed: () => boolean
+  /** Undefined while the listener is unbound. Never issue or dispatch in that state. */
+  readonly allowed: () => boolean | undefined
   readonly deepLink: DeepLink
   readonly onFirstDispatch?: () => void
   readonly send: (page: string, command: NavigateCommand) => boolean
@@ -232,7 +233,8 @@ export class DesktopInbox {
     const entries = await this.entries('pending', MAX_HISTORY)
     if (this.closed) return
     clearTimeout(this.timer)
-    if (!this.options.allowed()) {
+    const allowed = this.options.allowed()
+    if (allowed === false || (allowed === undefined && this.pending)) {
       this.pending = undefined
       for (const entry of entries) await this.remove(entry.name)
       return
@@ -242,7 +244,7 @@ export class DesktopInbox {
     if (current && now - current.at > HANDOFF_MS) this.finish(current, 'not-ready')
     // Don't spend a one-shot ticket while booting. An attached desktop report
     // wakes us immediately; this deadline just cleans up abandoned starts.
-    if (!this.pending && !this.options.registry.hasAttachedDesktopPage()) {
+    if (!this.pending && (!allowed || !this.receiver(now))) {
       const oldest = entries.at(-1)
       if (oldest) this.retry(oldest.at + HANDOFF_MS - now + 1)
       return
@@ -269,6 +271,20 @@ export class DesktopInbox {
     this.dispatch(winner)
   }
 
+  private receiver(time: number, recipient?: string | null) {
+    const { registry } = this.options
+    return pickAttachedPage(
+      registry
+        .nativeDesktopPages()
+        .filter(
+          (page) =>
+            (!recipient || page.pageId === recipient) &&
+            registry.desktopStream(page.pageId) !== undefined,
+        ),
+      time,
+    )
+  }
+
   private dispatch(item: Pending): void {
     const { registry, now, deepLink, send } = this.options
     const time = now()
@@ -277,11 +293,10 @@ export class DesktopInbox {
       this.wake()
       return
     }
-    const page = pickAttachedPage(
-      registry.nativeDesktopPages().filter((p) => registry.desktopStream(p.pageId) !== undefined),
-      time,
-    )
+    // A lost receipt is not permission to repeat the click in another window.
+    const page = this.receiver(time, item.pageId)
     if (page && time >= item.retryAt && item.attempts < 4) {
+      const streamSeq = registry.desktopStream(page.pageId)
       const command = {
         clickId: item.clickId,
         deliveryId: item.deliveryId,
@@ -289,8 +304,8 @@ export class DesktopInbox {
         atMs: Math.floor(item.at),
         deepLink: deepLink(item.target),
       }
-      if (send(page.pageId, command)) {
-        item.streamSeq = registry.desktopStream(page.pageId)
+      if (streamSeq !== undefined && send(page.pageId, command)) {
+        item.streamSeq = streamSeq
         item.pageId = page.pageId
         item.attempts++
         if (item.attempts === 1) this.options.onFirstDispatch?.()

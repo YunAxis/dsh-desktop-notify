@@ -45,21 +45,26 @@ function allowsRemoteAuthorities(connection: unknown): boolean {
   )
 }
 
-/** Native fallback requires loopback origins and no declared remote authorities. */
-export function isLocalOnlyDeployment(
+/**
+ * Only an affirmative result permits a local action. During startup the host
+ * can load plugins before binding its listener. A cold click can wait for it.
+ */
+export function localDeployment(
   bind: () => string,
   advertised: () => string,
   connection?: () => unknown,
-): boolean {
+): boolean | undefined {
   try {
-    // Older hosts omit this optional capability. Only an explicit true blocks.
-    return (
-      !allowsRemoteAuthorities(connection?.()) &&
-      isLoopbackHttpOrigin(bind()) &&
-      isLoopbackHttpOrigin(advertised())
-    )
+    if (allowsRemoteAuthorities(connection?.())) return false
+    let origin: string
+    try {
+      origin = bind()
+    } catch {
+      return undefined
+    }
+    if (!origin) return undefined
+    return isLoopbackHttpOrigin(origin) && isLoopbackHttpOrigin(advertised())
   } catch {
-    // Before the listener binds, absence of pages establishes nothing.
     return false
   }
 }
