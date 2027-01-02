@@ -306,9 +306,12 @@ describe('createWindowRaiser', () => {
 })
 
 describe('raise helper asset', () => {
+  // This read-only check includes PowerShell startup and C# compilation.
+  // The interactive launch deadline is tested separately with a fake clock.
+  const smokeTimeoutMs = 30_000
   it.skipIf(process.platform !== 'win32')(
     'runs the packaged helper read-only on Windows PowerShell',
-    async () => {
+    () => {
       const scriptPath = fileURLToPath(new URL('../../assets/raise-window.ps1', import.meta.url))
       const result = spawnSync(
         windowsPowerShellPath(),
@@ -323,12 +326,14 @@ describe('raise helper asset', () => {
           String(process.pid),
           '-VerifyOnly',
         ],
-        { windowsHide: true, timeout: 10000, encoding: 'utf8' },
+        { windowsHide: true, timeout: smokeTimeoutMs, encoding: 'utf8' },
       )
+      if (result.error) throw result.error
+      expect(result.signal).toBeNull()
       expect(result.stderr).toBe('')
       expect(result.status).toBe(2)
     },
-    12000,
+    smokeTimeoutMs + 5_000,
   )
 
   it('checks the restored window and its foreground owner without synthesizing user input', async () => {
