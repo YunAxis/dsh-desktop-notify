@@ -218,7 +218,7 @@ describe('Desktop action port', () => {
       await expect(show()).resolves.toEqual({ ok: true })
       expect(backend.clickStatus?.()).toBe('failed')
       expect(xml()[0]).not.toContain('<action')
-      await expect(show()).resolves.toEqual({ ok: true })
+      await expect(show()).resolves.toEqual({ ok: true, actionAttached: true })
       expect(backend.clickStatus?.()).toBe('ready')
       expect(xml()[1]).toContain(ACTION)
       expect(portIo.writeFile).toHaveBeenCalledTimes(2)

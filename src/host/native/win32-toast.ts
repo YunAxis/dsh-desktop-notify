@@ -8,9 +8,10 @@
  * identity, so its AppUserModelId must exist under HKCU before the toast
  * manager will show anything for it. Only an optional desktop action needs
  * the `dsh-notify:` handler: a fixed command forwards an opaque ticket to
- * the current host. Web toasts use a separate browser landing URL.
+ * the current host. Web toasts use a browser landing URL by default. The
+ * optional local tab path binds WinRT events in a shared, live helper.
  *
- * WinRT has no dependency-free binding for Node, so each toast is shown by a
+ * WinRT has no dependency-free binding for Node, so ordinary toasts use a
  * short-lived PowerShell process. The toast XML travels on that process's
  * stdin and never on its command line: local processes can read command
  * lines, and the XML carries the notification text. The helper script itself
@@ -28,17 +29,22 @@ import { mkdir, mkdtemp, rename, rmdir, unlink, writeFile } from 'node:fs/promis
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import type {
-  BackendResult,
-  ClickStatus,
-  LaunchStatus,
-  NativeDiagnostics,
-  NotificationBackend,
-  NotificationItem,
+import { isLoopbackHttpOrigin } from '../advertised-origin.ts'
+import {
+  type BackendResult,
+  type ClickStatus,
+  currentBody,
+  type LaunchStatus,
+  type NativeDiagnostics,
+  type NotificationBackend,
+  type NotificationItem,
+  type RefreshBody,
+  WITHDRAWN,
 } from './backend.ts'
 import { ProcessPool } from './process-pool.ts'
-import { windowsPowerShellPath, windowsRegPath } from './system-paths.ts'
 import { createSpawnRunner } from './process-runner.ts'
+import { windowsPowerShellPath, windowsRegPath } from './system-paths.ts'
+import { Win32Jump } from './win32-jump.ts'
 import { type RegistrationOperation, registrationRequest } from './win32-registration.ts'
 import { desktopActionPort, toastLaunch } from './win32-toast-activation.ts'
 import { toastTag } from './win32-toast-command.ts'
@@ -115,6 +121,7 @@ class Win32ToastBackend implements NotificationBackend {
   private readonly portIo: Win32PortIo
   private readonly clickScriptPath: string | undefined
   private readonly activationOrigin: (() => string) | undefined
+  private readonly jump = new Win32Jump()
   private readonly group = `ddn-${randomBytes(6).toString('hex')}`
   private portTarget: number | undefined
   private portStatus: ClickStatus = 'pending'
@@ -170,7 +177,7 @@ class Win32ToastBackend implements NotificationBackend {
   constructor(options: Win32ToastOptions) {
     this.platform = options.platform ?? process.platform
     this.runner = options.processes ?? createSpawnRunner()
-    this.now = options.now ?? Date.now
+    this.now = options.now ?? (() => performance.now())
     this.portFile = options.portFile
     this.clickScriptPath = options.clickScriptPath
     this.activationOrigin = options.activationOrigin
@@ -303,7 +310,7 @@ class Win32ToastBackend implements NotificationBackend {
     stage: 'registration' | 'activation' | 'show' | 'history',
     code: string,
   ): void {
-    this.lastError = { stage, code, atMs: this.now() }
+    this.lastError = { stage, code, atMs: Date.now() }
   }
 
   /** The reason the last probe failed, or `null` when it succeeded. */
@@ -311,7 +318,7 @@ class Win32ToastBackend implements NotificationBackend {
     return this.unavailableReason
   }
 
-  async show(item: NotificationItem): Promise<BackendResult> {
+  async show(item: NotificationItem, refresh?: RefreshBody): Promise<BackendResult> {
     if (this.disposed || this.stopping) return FAILURE_DISPOSED
     if (this.platform !== 'win32') return FAILURE_PLATFORM
     if (hasInvalidXmlCharacter(item.title) || hasInvalidXmlCharacter(item.body)) {
@@ -327,25 +334,60 @@ class Win32ToastBackend implements NotificationBackend {
     const target = await this.activation(item)
     if (this.stopping) return FAILURE_DISPOSED
     const iconSrc = this.iconUriFor(item.iconPath)
-    const xml = buildToastXml({ title: item.title, body: item.body, ...target, iconSrc })
     const helper = await this.prepareHelper()
     if (helper === null) return FAILURE_HELPER
     if (this.disposed) return FAILURE_DISPOSED
     const tag = toastTag(item.tag, item.deliveryId)
     const args = [...POWERSHELL_FLAGS, '-File', helper, '-Aumid', APP_ID, '-Group', this.group]
     if (tag !== '') args.push('-Tag', tag)
-    const outcome = await this.runShowProcess({
-      file: this.powershellPath,
-      args,
-      stdin: xml,
-      timeoutMs: PROCESS_TIMEOUT_MS,
+    // Never retain a ready-to-run XML document while waiting for a process
+    // slot. The host may have revoked this item or changed its permitted copy.
+    const result = await this.pool.run<BackendResult>(async () => {
+      if (this.stopping || this.disposed) return FAILURE_DISPOSED
+      // A desktop button also carries a loopback URL inside its protocol URI.
+      // Only a validated Web body launch can be replaced by tab selection.
+      const jump =
+        item.nativeJump &&
+        !target.invalid &&
+        !target.action &&
+        target.launch &&
+        (item.targetKind === 'session' || item.targetKind === 'page') &&
+        isLoopbackHttpOrigin(target.launch)
+          ? item.nativeJump
+          : undefined
+      const ready = jump?.current() && (await this.jump.prepare(jump.browser))
+      if (this.stopping || this.disposed) return FAILURE_DISPOSED
+      const body = currentBody(item, refresh)
+      if (body === null) return WITHDRAWN
+      if (hasInvalidXmlCharacter(body)) return FAILURE_TEXT_INVALID
+      if (item.title.trim() === '' && body.trim() === '') return FAILURE_TEXT_EMPTY
+      if (ready && jump?.current()) {
+        const xml = buildToastXml({ title: item.title, body, launch: null, iconSrc })
+        this.showStarted = true
+        if (await this.jump.show(jump, xml, this.group, tag)) {
+          this.lastError = null
+          return { ok: true }
+        }
+        this.recordError('show', 'toast-jump-failed')
+        return { ok: false, reason: 'toast-jump-failed' }
+      }
+      const xml = buildToastXml({ title: item.title, body, ...target, iconSrc })
+      this.showStarted = true
+      const outcome = await this.runProcess({
+        file: this.powershellPath,
+        args,
+        stdin: xml,
+        timeoutMs: PROCESS_TIMEOUT_MS,
+      })
+      if (outcome.kind === 'ok') {
+        if (!target.invalid) this.lastError = null
+        return target.action ? { ok: true, actionAttached: true } : { ok: true }
+      }
+      this.recordError('show', `toast-${outcome.kind}`)
+      return { ok: false, reason: `toast-${outcome.kind}` }
     })
-    if (outcome.kind === 'ok') {
-      if (!target.invalid) this.lastError = null
-      return { ok: true }
-    }
-    this.recordError('show', `toast-${outcome.kind}`)
-    return { ok: false, reason: `toast-${outcome.kind}` }
+    if (result.kind === 'ran') return result.value
+    return result.reason === 'closed' ? FAILURE_DISPOSED : { ok: false, reason: 'toast-overloaded' }
   }
 
   private async activation(
@@ -429,6 +471,7 @@ class Win32ToastBackend implements NotificationBackend {
     this.stopping = true
     this.portGeneration += 1
     this.pool.close()
+    this.jump.dispose()
     for (const controller of this.active) controller.abort()
     await Promise.all([...this.pending, this.portWrite])
   }
@@ -505,6 +548,7 @@ class Win32ToastBackend implements NotificationBackend {
     if (this.platform !== 'win32' || this.stopping || this.unregistered)
       return Promise.resolve(false)
     this.clickDisabled = true
+    this.jump.dispose()
     this.portGeneration += 1
     this.removing ??= this.removeRegistration().finally(() => {
       this.removing = undefined
@@ -591,26 +635,6 @@ class Win32ToastBackend implements NotificationBackend {
       this.active.delete(controller)
       this.pending.delete(settled)
     }
-  }
-
-  /**
-   * Run one toast helper through the concurrency gate.
-   *
-   * Registry reads, the probe and the shutdown clear stay outside: they are
-   * one-shot per process, and a probe queued behind a full show queue could
-   * deadlock the first notification.
-   */
-  private async runShowProcess(request: ProcessRequest): Promise<ProcessOutcome> {
-    if (this.stopping) return { kind: 'cancelled', code: null, stdout: '' }
-    const result = await this.pool.run<ProcessOutcome>(() => {
-      // A slot can be granted after `stopShowing` already closed the pool: the
-      // task body is the last moment that can still refuse to spawn.
-      if (this.stopping) return Promise.resolve({ kind: 'cancelled', code: null, stdout: '' })
-      this.showStarted = true
-      return this.runProcess(request)
-    })
-    if (result.kind === 'ran') return result.value
-    return { kind: 'overloaded', code: null, stdout: '' }
   }
 }
 

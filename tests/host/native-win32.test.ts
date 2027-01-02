@@ -7,9 +7,10 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import type { NotificationItem } from '../../src/host/native/backend.ts'
 import { windowsPowerShellPath } from '../../src/host/native/system-paths.ts'
+import { Win32Jump } from '../../src/host/native/win32-jump.ts'
 import {
   activationPort,
   buildToastXml,
@@ -293,6 +294,106 @@ describe('toast tag', () => {
 })
 
 describe('win32 toast backend', () => {
+  it('cannot substitute tab selection for desktop, remote, display-only or URL notifications', async () => {
+    const os = createFakeOs()
+    let origin = 'http://127.0.0.1:3080'
+    const backend = createWin32ToastBackend({
+      platform: 'win32',
+      processes: os.runner,
+      activationOrigin: () => origin,
+    })
+    const prepare = vi.spyOn(Win32Jump.prototype, 'prepare').mockResolvedValue(false)
+    const nativeJump = { browser: 'chrome' as const, current: vi.fn(() => true), begin: () => null }
+    try {
+      for (const override of [
+        { activationUrl: 'dsh://open' },
+        { activationUrl: `dsh-notify:${origin}/dnotify/activate?t=ddnw1.${'a'.repeat(32)}` },
+        { activationUrl: null },
+        { targetKind: 'url' as const },
+        { activationUrl: 'http://127.0.0.1:3080/dnotify/activate?invalid' },
+      ]) {
+        expect((await backend.show(item({ nativeJump, ...override }))).ok).toBe(true)
+      }
+      origin = 'https://dsh.example'
+      expect(
+        (
+          await backend.show(
+            item({
+              nativeJump,
+              activationUrl: `${origin}/dnotify/activate?t=ddn1.payload.signature`,
+            }),
+          )
+        ).ok,
+      ).toBe(true)
+      expect(nativeJump.current).not.toHaveBeenCalled()
+      expect(prepare).not.toHaveBeenCalled()
+      const xml = toastRequests(os.requests).filter((c) => c.stdin !== undefined)
+      expect(xml).toHaveLength(6)
+      expect(xml[0]?.stdin).toContain('dsh://open')
+      expect(xml[5]?.stdin).toContain('https://dsh.example/dnotify/click')
+    } finally {
+      prepare.mockRestore()
+      await backend.dispose()
+    }
+  })
+
+  it.each(['ready', 'unavailable', 'revoked', 'failed'])(
+    'keeps native tab selection single-delivery when %s',
+    async (state) => {
+      const os = createFakeOs()
+      const backend = createWin32ToastBackend({ platform: 'win32', processes: os.runner })
+      const prepare = vi
+        .spyOn(Win32Jump.prototype, 'prepare')
+        .mockResolvedValue(state !== 'unavailable')
+      const show = vi.spyOn(Win32Jump.prototype, 'show').mockResolvedValue(state !== 'failed')
+      const nativeJump = { browser: 'chrome' as const, current: () => true, begin: () => null }
+      try {
+        const result = await backend.show(item({ nativeJump }), () =>
+          state === 'revoked' ? null : 'latest & safe',
+        )
+        expect(prepare).toHaveBeenCalledExactlyOnceWith('chrome')
+        const original = toastRequests(os.requests).filter((c) => c.stdin !== undefined)
+        if (state === 'unavailable') {
+          expect(show).not.toHaveBeenCalled()
+          expect(original).toHaveLength(1)
+          expect(original[0]?.stdin).toContain('/dnotify/click?t=')
+          expect(result.ok).toBe(true)
+        } else if (state === 'revoked') {
+          expect(show).not.toHaveBeenCalled()
+          expect(original).toHaveLength(0)
+          expect(result.ok).toBe(false)
+        } else {
+          expect(original).toHaveLength(0)
+          expect(show).toHaveBeenCalledTimes(1)
+          const xml = show.mock.calls[0]?.[1]
+          expect(xml).toContain('latest &amp; safe')
+          expect(xml).not.toMatch(/launch=|activationType=|ddn1\.|dnotify/)
+          expect(result.ok).toBe(state === 'ready')
+        }
+      } finally {
+        prepare.mockRestore()
+        show.mockRestore()
+        await backend.dispose()
+      }
+    },
+  )
+
+  it('checks eligibility after preparation and uses only the refreshed copy for XML', async () => {
+    const os = createFakeOs()
+    const backend = createWin32ToastBackend({ platform: 'win32', processes: os.runner })
+    try {
+      let body: string | null = 'old'
+      const showing = backend.show(item(), () => body)
+      body = null
+      await expect(showing).resolves.toEqual({ ok: false, reason: 'delivery-withdrawn' })
+      expect(toastRequests(os.requests)).toHaveLength(0)
+      expect(await backend.show(item(), () => 'current & clean')).toEqual({ ok: true })
+      expect(toastRequests(os.requests)[0]?.stdin).toContain('current &amp; clean')
+    } finally {
+      await backend.dispose()
+    }
+  })
+
   it('reports unsupported on a non-Windows platform without starting a process', async () => {
     const os = createFakeOs()
     const backend = createWin32ToastBackend({ platform: 'linux', processes: os.runner })
@@ -540,26 +641,30 @@ describe('win32 toast backend', () => {
 
   it('coalesces a failed registration and retries it only after the cooldown', async () => {
     const os = createFakeOs({ failProtocolAdds: true })
-    let clock = 0
+    vi.useFakeTimers({ toFake: ['Date', 'performance'] })
     const backend = createWin32ToastBackend({
       platform: 'win32',
       processes: os.runner,
-      now: () => clock,
       portFile: 'unused',
       activationOrigin: () => 'http://127.0.0.1:3080',
     })
     const show = () => backend.show(item({ activationUrl: ACTION }))
     const attempts = () => os.requests.filter((r) => r.stdin?.includes('"register"')).length
-    await Promise.all([show(), show()])
-    expect(backend.clickStatus?.()).toBe('failed')
-    expect(attempts()).toBe(1)
-    clock += 29_999
-    await show()
-    expect(attempts()).toBe(1)
-    clock += 1
-    await show()
-    expect(attempts()).toBe(2)
-    await backend.dispose()
+    try {
+      await Promise.all([show(), show()])
+      expect(backend.clickStatus?.()).toBe('failed')
+      expect(attempts()).toBe(1)
+      vi.setSystemTime(Date.now() - 3_600_000)
+      vi.advanceTimersByTime(29_999)
+      await show()
+      expect(attempts()).toBe(1)
+      vi.advanceTimersByTime(1)
+      await show()
+      expect(attempts()).toBe(2)
+    } finally {
+      vi.useRealTimers()
+      await backend.dispose()
+    }
   })
 
   it.each([
@@ -805,7 +910,10 @@ describe('win32 toast backend', () => {
       activationOrigin: () => 'http://127.0.0.1:3080',
     })
     try {
-      await expect(backend.show(item({ activationUrl: ACTION }))).resolves.toEqual({ ok: true })
+      await expect(backend.show(item({ activationUrl: ACTION }))).resolves.toEqual({
+        ok: true,
+        actionAttached: true,
+      })
       const xml = toastRequests(os.requests)[0]?.stdin
       expect(xml).toContain('launch="dsh://open"')
       expect(xml).toContain(`content="打开会话" arguments="${ACTION}"`)
@@ -938,7 +1046,7 @@ describe('win32 toast backend', () => {
     })
     try {
       await expect(backend.probe()).resolves.toBe(true)
-      await expect(backend.show(item({ activationUrl: ACTION }))).resolves.toEqual({ ok: true })
+      expect((await backend.show(item({ activationUrl: ACTION }))).ok).toBe(true)
       expect(backend.clickStatus?.()).toBe('ready')
       const expected = protocolCommand(scriptPath)
       expect(expected).not.toBeNull()
