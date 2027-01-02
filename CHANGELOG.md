@@ -6,6 +6,59 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 ## [Unreleased]
 
+### Added
+
+- Remote Android browsers and iOS/iPadOS 16.4+ Home Screen web apps can display notifications through the plugin's service worker while connected to DSH. Regular iOS tabs show setup instructions.
+- Local and remote macOS web pages support Safari's permission callback and can use the browser notification pipeline without a native backend.
+- macOS DSH Desktop supports clickable Electron notifications, targeted window activation and a local display-only fallback via the system notification service.
+- Local browser and Desktop page notifications support five two-tone chimes, one three-tone chime and a custom audio clip stored on the current origin. Remote pages use the system sound.
+
+### Changed
+
+- The experimental native navigation setting stays visible in host settings. Only eligible Windows loopback web sessions can use it. Window restoration now overlaps tab verification.
+- The Web startup brief adapts its wait to recent local browser readiness times. An early market response no longer ends that wait, and the host checks readiness again after reading the session snapshot.
+- Windows Firefox now recommends keeping the default notification server enabled. The compatibility switch is an optional trial for missing callbacks. Only a trusted page click that reaches an internal DSH target confirms that page’s click path.
+- Host events and API pushes share a limit of 32 pending native deliveries per plugin instance, including time spent waiting for a probe. Browser deliveries have a separate budget.
+- The public notification API, timeline labels and event details normalize long text in chunks and stop once the preview is complete. A new benchmark compares ordinary messages and large logs.
+- The host saves up to 600 Unicode code points per reply preview and avoids building an array of individual characters for large messages. The benchmark warms up before comparing builds.
+- Verification loads the built host, client and worker entry points. Release checks now include the macOS runner and packaged helper modules.
+- Updated the DSH target to `0.4.0-rc.2` and expanded the supported range to `>=0.2.2-rc.2 <=0.5.0`. Startup checks also read the runtime version from the DSH profile.
+- Minified the client and notification worker bundles and added Safari and iOS 16.4 build targets.
+
+### Fixed
+
+- Worker clicks now probe up to eight same-origin tabs without disclosing the target. Only the selected, ready document receives the session or page through a private message port.
+- Replayed event frames no longer repeat notifications or Desktop navigation. A replaced stream retires on the host's conflict response, and obsolete report replies cannot restart a newer connection.
+- A newer click supersedes pending window selection and Desktop navigation. Expired session waits cannot fire after the tab resumes.
+- Session tracking follows service replacement and skips a catalog scan while the current session is still retained. Notification display and click handlers honor an opt-out committed in another tab even before its storage event arrives.
+- The native click journal checks file identity and size before writing, refuses inconsistent records and retains the reservation if a release cannot be persisted.
+- Opening a session from a notification in a fresh DSH tab waits for the first session list and lets the workspace finish restoring its previous selection. This fixes valid links opening the wrong session on startup.
+- Page and worker clicks recheck permission before navigation. A current owner rejection retires the page, and a late grant cannot revive clicks after shutdown.
+- Worker registration, display, window lookup and opening have deadlines. A late display cannot dismiss its replacement. Unconfirmed opens are recorded as `open-unconfirmed` without a second attempt.
+- Native actions recheck the live listener origin. Windows Desktop releases unused tickets according to the button attached to each toast.
+- The Firefox preference writer preserves user edits and rejects conflicting or damaged managed blocks.
+- Windows Desktop verifies foreground ownership, handles minimized and modal windows and checks the result of one application fallback. Concurrent clicks share the restore and the host reports unconfirmed focus separately.
+- Click capabilities now bind the platform and runtime. Local browser redirects recheck native access before spending a token. The host rechecks permission before starting a fallback.
+- Revoking browser access retires stale notifications. Mobile notification clicks can reach the selected page even if the browser never settles its focus request.
+- Late stream requests and failed greetings no longer displace a working connection. Updated pages bind presence reports to the confirmed stream while remaining compatible with older hosts.
+- Native backends recheck delivery permissions, focus and notification text immediately before handing off to the OS. A delayed probe can no longer overwrite a newer macOS display result.
+- Each browser delivery can produce one click record. The host supplies the original page and target type and rejects native entry types on the browser receipt endpoint.
+- Clock corrections no longer stall page heartbeats or native cooldowns. Queue diagnostics count the in-flight frame when a socket fails during drain.
+- Replacing the configuration service keeps the notification stream running. Settings retain their last values while the host refreshes. Writes wait for the next revision, report timeouts and ignore late results from earlier saves.
+- Incomplete JSON requests now stop on owner revocation, plugin shutdown or a ten-second deadline. Invalid UTF-8 is rejected and clock corrections no longer extend rate limits by hours.
+- The public API reads click targets and versions once, skips unused legacy URLs and stops reading session IDs when the gate is full.
+- Click diagnostics preserve unfinished rows in a rotated file and recover after directory loss or stalled disk operations.
+- Desktop launch failures release process references. A failed transfer to a native helper is reported even if it exits successfully.
+- Completion notices only quote the current turn. Concurrent sessions keep separate approval requests, terminal calls and terminal labels. Closing, failed and completed terminal operations have distinct notifications.
+- Complete heartbeats and accepted messages reset stream backoff. Partial or invalid data cannot keep a silent stream alive.
+- A failed first worker installation retries without a page reload. Cancelled displays cannot replay a sound or dismiss a replacement notification.
+- Opening a notification preserves browser history state and unrelated fragment encoding. Disposed navigation callbacks no longer select a session.
+- Startup market reads and retries stop on plugin teardown, a terminal stream event or withdrawal of the request.
+- A newer successful macOS display clears the cooldown from a concurrent helper failure.
+- Desktop browsers can retry a notification through the same browser's worker if the page reports an error before display. Mobile pages wait for an active notification worker before advertising readiness.
+- Restoring a cached page or returning to an expired connection after sleep triggers a new notification stream.
+- Electron display errors temporarily remove the renderer from delivery selection. A refused focus request no longer prevents session navigation.
+
 ## [3.0.0-rc.10] - 2026-12-20
 
 ### Added
