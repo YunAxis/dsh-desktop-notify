@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 苏拾柒 and 沐云Mvyvn
 
+import * as fc from 'fast-check'
 import { describe, expect, it } from 'vitest'
 import {
   buildMcpFailureNotice,
@@ -8,6 +9,7 @@ import {
   locationPrefix,
   NOTIFICATION_KINDS,
   type NotificationEvent,
+  normalizedPreview,
   normalizeText,
   truncateCodePoints,
 } from '../../src/domain/notification.ts'
@@ -217,6 +219,39 @@ describe('text helpers', () => {
 
   it('collapses mixed control characters and Unicode whitespace in the same run', () => {
     expect(normalizeText('\u007f\u3000鲸🐋\r\u0000\u00a0\u2028\t鱼\u001f')).toBe('鲸🐋 鱼')
+  })
+
+  it('preserves split surrogate pairs, space runs and an exact fit after trimming', () => {
+    const padding = '\u0000\r\u2028'.repeat(10_000)
+    expect(normalizedPreview(`${' '.repeat(11)}🐋中${padding}😀鱼${padding}`, 5)).toBe('🐋中 😀鱼')
+    expect(normalizedPreview(`${padding}🐋中${padding}😀鱼x`, 5)).toBe('🐋中 😀…')
+    expect(normalizedPreview(padding, 5)).toBe('')
+  })
+
+  it('matches full normalization followed by code point truncation', () => {
+    const atom = fc.constantFrom(
+      '🐋',
+      '🙂',
+      '中',
+      'a',
+      ' ',
+      '\u0000',
+      '\u007f',
+      '\r',
+      '\u00a0',
+      '\t'.repeat(23),
+    )
+    fc.assert(
+      fc.property(
+        fc.array(atom, { minLength: 20, maxLength: 128 }),
+        fc.integer({ min: 0, max: 30 }),
+        (parts, max) => {
+          const value = parts.join('')
+          expect(normalizedPreview(value, max)).toBe(truncateCodePoints(normalizeText(value), max))
+        },
+      ),
+      { numRuns: 500 },
+    )
   })
 
   it('truncateCodePoints appends one ellipsis when cutting', () => {

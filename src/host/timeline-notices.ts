@@ -2,11 +2,7 @@
 // Copyright (C) 2026 苏拾柒 and 沐云Mvyvn
 
 import { z } from 'zod'
-import {
-  type NotificationVariant,
-  normalizeText,
-  truncateCodePoints,
-} from '../domain/notification.ts'
+import { type NotificationVariant, normalizedPreview } from '../domain/notification.ts'
 import type { HostContext } from './dsh.ts'
 import type { SessionNoticeSender } from './sessions.ts'
 
@@ -205,7 +201,7 @@ function leafChange(
 }
 
 function quotedTitle(title: string, fallback: string): string {
-  return `「${truncateCodePoints(normalizeText(title), 48) || fallback}」`
+  return `「${normalizedPreview(title, 48) || fallback}」`
 }
 
 function noticeOf(tree: Tree, before: Statuses, after: Statuses): Notice | undefined {

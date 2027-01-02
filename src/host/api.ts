@@ -13,7 +13,7 @@
  * expose only stable reason codes rather than backend text.
  */
 
-import { normalizeText, truncateCodePoints } from '../domain/notification.ts'
+import { normalizedPreview } from '../domain/notification.ts'
 import {
   NOTIFY_API_CAPABILITIES,
   NOTIFY_API_VERSION,
@@ -99,14 +99,12 @@ function sessionIdsOf(input: unknown): string[] | null {
     visits += 1
     // Counted before the null check: a sparse array yields `undefined` for
     // every hole, and holes are exactly what a hostile payload is made of.
-    if (visits > MAX_SESSION_VISITS) {
-      stopped = true
-      return
-    }
+    if (visits === MAX_SESSION_VISITS) stopped = true
     if (value === undefined || value === null) return
-    if (depth > MAX_SESSION_DEPTH) return
+    if (typeof value === 'object' && (stopped || depth >= MAX_SESSION_DEPTH)) return
     if (Array.isArray(value)) {
-      for (let index = 0; index < value.length; index += 1) {
+      const length = value.length
+      for (let index = 0; index < length; index += 1) {
         if (invalid || stopped) return
         visit(value[index], depth + 1)
       }
@@ -124,7 +122,8 @@ function sessionIdsOf(input: unknown): string[] | null {
     }
     // The gate is an optimization, not the delivery itself: keep the first
     // sixteen ids and ignore the rest instead of dropping the notification.
-    if (text !== '' && out.length < MAX_SESSION_IDS && !out.includes(text)) out.push(text)
+    if (text !== '' && !out.includes(text)) out.push(text)
+    if (out.length === MAX_SESSION_IDS) stopped = true
   }
 
   visit(input, 0)
@@ -155,21 +154,26 @@ function urlTargetOf(value: unknown): ClickTargetResult {
  * only when `click` is absent or `null`; a primitive `click` is a malformed
  * click, not an absent one.
  */
-function clickTargetOf(raw: unknown, legacyUrl: unknown): ClickTargetResult {
-  if (typeof raw === 'object' && raw !== null) {
+function clickTargetOf(fields: Record<string, unknown>): ClickTargetResult {
+  const raw = fields.click
+  if (raw === undefined || raw === null) return urlTargetOf(fields.url)
+  if (typeof raw === 'object') {
     const record = raw as Record<string, unknown>
-    const type = typeof record.type === 'string' ? record.type : record.kind
+    const explicitType = record.type
+    const type = typeof explicitType === 'string' ? explicitType : record.kind
     switch (type) {
       case 'none':
         return { target: { kind: 'none' }, oversized: false }
-      case 'session':
+      case 'session': {
+        const sessionId = record.sessionId
         return {
           target:
-            typeof record.sessionId === 'string' && SESSION_ID_PATTERN.test(record.sessionId)
-              ? { kind: 'session', sessionId: record.sessionId }
+            typeof sessionId === 'string' && SESSION_ID_PATTERN.test(sessionId)
+              ? { kind: 'session', sessionId }
               : { kind: 'none' },
           oversized: false,
         }
+      }
       case 'page':
         return {
           target: record.page === 'plugins' ? { kind: 'page', page: 'plugins' } : { kind: 'none' },
@@ -181,20 +185,19 @@ function clickTargetOf(raw: unknown, legacyUrl: unknown): ClickTargetResult {
         return { target: { kind: 'none' }, oversized: false }
     }
   }
-  if (raw === undefined || raw === null) return urlTargetOf(legacyUrl)
   return { target: { kind: 'none' }, oversized: false }
 }
 
-/** Normalize one public payload; `null` means the title is empty. */
+/** Normalize one public payload, returning null on invalid input. */
 function normalizeItem(item: unknown): NormalizedItem | null {
   if (item === null || typeof item !== 'object') return null
   const fields = item as Record<string, unknown>
-  const title = truncateCodePoints(normalizeText(String(fields.title ?? '')), TITLE_MAX)
+  const title = normalizedPreview(String(fields.title ?? ''), TITLE_MAX)
   if (title === '') return null
-  const message = truncateCodePoints(normalizeText(String(fields.message ?? '')), MESSAGE_MAX)
+  const message = normalizedPreview(String(fields.message ?? ''), MESSAGE_MAX)
   const sessionIds = sessionIdsOf(fields.sessionId)
   if (sessionIds === null) return null
-  const click = clickTargetOf(fields.click, fields.url)
+  const click = clickTargetOf(fields)
   if (click.oversized) return null
   return {
     title,
@@ -208,13 +211,10 @@ function normalizeItem(item: unknown): NormalizedItem | null {
 function declaredVersionOf(item: unknown): DeclaredVersion {
   const fields =
     item !== null && typeof item === 'object' ? (item as Record<string, unknown>) : undefined
-  const raw =
-    typeof fields?.v === 'string'
-      ? fields.v
-      : typeof fields?.apiVersion === 'string'
-        ? fields.apiVersion
-        : ''
-  if (raw === '') return { version: NOTIFY_API_VERSION, unsupported: false }
+  const version = fields?.v
+  const raw = typeof version === 'string' ? version : fields?.apiVersion
+  if (typeof raw !== 'string' || raw === '')
+    return { version: NOTIFY_API_VERSION, unsupported: false }
   const text = raw.length > MAX_VERSION_LENGTH ? raw.slice(0, MAX_VERSION_LENGTH) : raw
   const major = Number(text.split('.')[0])
   const ownMajor = Number(NOTIFY_API_VERSION.split('.')[0])
