@@ -88,6 +88,7 @@ describe('parseAck', () => {
     expect(result.ok).toBe(true)
     if (result.ok) expect(result.value.detail).toBe('session')
     expect(parseAck({ ...validAck, result: 'exploded' }).ok).toBe(false)
+    expect(parseAck({ ...validAck, result: 'open-unconfirmed', targetKind: 'url' }).ok).toBe(true)
   })
 
   it('keeps a separate target kind and accepts focused acks', () => {

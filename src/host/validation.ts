@@ -13,6 +13,7 @@ import { z } from 'zod'
 import {
   ACK_RESULTS,
   type AckReport,
+  BROWSER_CLICK_ENTRIES,
   CHATGPT_CHECK_ID_PATTERN,
   CHATGPT_RELOGIN_CODES,
   type ChatGptReloginReport,
@@ -29,6 +30,7 @@ const PageReportSchema = z
   .object({
     pageId: z.string().regex(PAGE_ID_PATTERN),
     seq: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER),
+    streamSeq: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
     focused: z.boolean(),
     visibility: z.enum(['visible', 'hidden']),
     sessionId: z.string().regex(SESSION_ID_PATTERN).nullable(),
@@ -49,7 +51,7 @@ const AckSchema = z
   .object({
     clickId: z.string().regex(CLICK_ID_PATTERN),
     deliveryId: z.string().regex(DELIVERY_ID_PATTERN),
-    entry: z.enum(['browser-sw', 'browser-page', 'http', 'protocol', 'desktop']),
+    entry: z.enum(BROWSER_CLICK_ENTRIES),
     result: z.enum(ACK_RESULTS),
     detail: z.string().max(200).optional(),
     targetKind: z.enum(TARGET_KINDS).optional(),

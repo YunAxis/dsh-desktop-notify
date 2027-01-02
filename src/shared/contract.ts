@@ -15,8 +15,18 @@ import type { ClickTarget, TargetKind } from './target.ts'
 export const ROUTE_PREFIX = '/dnotify'
 /** Last presence sequence emitted before the client opens a stream. */
 export const REPORT_AFTER_QUERY = 'reportAfter'
+/** Ask the host to echo the connection sequence for use in presence reports. */
+export const BIND_REPORTS_QUERY = 'bindReports'
 export const CHATGPT_RELOGIN_REPORT_PATH = `${ROUTE_PREFIX}/chatgpt-relogin-report`
 export const CHATGPT_CHECK_QUERY = 'chatgptRelogin'
+export const NATIVE_JUMP_QUERY = 'nativeJump'
+export const NATIVE_JUMP_WINDOW_MS = 4_000
+export type JumpBrowser = 'firefox' | 'chrome'
+export type JumpTarget = Extract<ClickTarget, { kind: 'session' | 'page' }>
+export type NativeJumpMessage = { readonly marker: string; readonly atMs: number } & (
+  | { readonly step: 'mark' | 'cancel' }
+  | { readonly step: 'open'; readonly target: JumpTarget }
+)
 export const CHATGPT_CHECK_ID_PATTERN = /^[0-9a-f]{32}$/
 export const CHATGPT_RELOGIN_CODES = ['token.refresh-terminal', 'state.no-login'] as const
 
@@ -225,6 +235,7 @@ export interface Delivery {
 /** First SSE frame on every connection. */
 export interface HelloData {
   readonly pageId: string
+  readonly streamSeq?: number
   readonly serverTimeMs: number
   readonly deliverySeq: number
   /** Explicit request to enrich an outstanding startup brief. */
@@ -240,6 +251,8 @@ export interface ByeData {
 export interface PageReport {
   readonly pageId: string
   readonly seq: number
+  /** Echoed only after a supporting host greets this connection. */
+  readonly streamSeq?: number | undefined
   readonly focused: boolean
   readonly visibility: PageVisibility
   readonly sessionId: string | null
@@ -291,7 +304,7 @@ export interface PagePipelineDiagnostics {
 /** Body of a successful page report; 200 even when the update is refused as stale. */
 export interface PageReportResponse {
   readonly accepted: boolean
-  /** Desktop must not warm up page permissions on a native-only host. */
+  /** Withdraw stale browser notifications and skip Desktop permission warmup. */
   readonly hostBrowserDisabled?: true
   readonly reason?: 'stale' | 'capacity'
   /** Optional for compatibility with hosts that predate the indicator. */
@@ -313,19 +326,24 @@ export const ACK_RESULTS = [
   'not-ready',
   'no-window',
   'open-failed',
+  'open-unconfirmed',
 ] as const
 
 /** One click outcome. */
 export type AckResult = (typeof ACK_RESULTS)[number]
 
+/** Only these two observers may originate a browser acknowledgement. */
+export const BROWSER_CLICK_ENTRIES = ['browser-sw', 'browser-page'] as const
+type BrowserClickEntry = (typeof BROWSER_CLICK_ENTRIES)[number]
+
 /** Which entrance observed the click. */
-export type ClickEntry = 'browser-sw' | 'browser-page' | 'http' | 'protocol' | 'desktop'
+export type ClickEntry = BrowserClickEntry | 'http' | 'protocol' | 'desktop'
 
 /** Payload of `POST /dnotify/ack`. */
 export interface AckReport {
   readonly clickId: string
   readonly deliveryId: string
-  readonly entry: ClickEntry
+  readonly entry: BrowserClickEntry
   readonly result: AckResult
   /** Free-form failure/observation detail; the ledger does not parse it as a target. */
   readonly detail?: string
@@ -360,9 +378,11 @@ export interface PageStatus {
   readonly clickReady?: boolean
 }
 
+export type NativeBackendKind = 'win32-toast' | 'linux-dbus' | 'macos-osascript'
+
 /** Native backend facts in `/status`. */
 export interface NativeStatus {
-  readonly backend: 'win32-toast' | 'linux-dbus' | 'none'
+  readonly backend: NativeBackendKind | 'none'
   readonly available: boolean
   /** Whether the native click path is registered; display does not depend on it. */
   readonly click: 'ready' | 'pending' | 'failed' | 'unsupported'
@@ -414,6 +434,13 @@ export interface RecentClick {
   readonly atMs: number
 }
 
+/** Only the most recent host-side window attempt. No handle, PID or target. */
+export interface WindowRaiseObservation {
+  readonly path: 'window' | 'shell'
+  readonly result: 'foreground' | 'requested' | 'unconfirmed' | 'failed'
+  readonly atMs: number
+}
+
 /** Payload of `GET /dnotify/status`; never contains a token, cookie, or full URL. */
 export interface StatusSnapshot {
   readonly version: string
@@ -424,6 +451,7 @@ export interface StatusSnapshot {
   /** Host-native fallback is blocked by remote use or a nonlocal/unknown deployment. */
   readonly nativeFallbackBlocked?: boolean
   readonly native: NativeStatus
+  readonly lastWindowRaise?: WindowRaiseObservation
   readonly counters: CounterSnapshot
   /** Frames the SSE hub refused because one page stopped reading. */
   readonly sseDropped: number
@@ -445,6 +473,7 @@ export const PROBLEM_CODES = {
   'client-header-required': { status: 403, title: 'Client header required' },
   'body-invalid': { status: 400, title: 'Request body invalid' },
   'body-too-large': { status: 413, title: 'Request body too large' },
+  'stream-replaced': { status: 409, title: 'A newer notification stream was accepted' },
   'rate-limited': { status: 429, title: 'Too many requests' },
   'target-invalid': { status: 403, title: 'Notification target invalid' },
   'desktop-unsupported': { status: 410, title: 'Desktop runtime cannot use this entrance' },
@@ -525,6 +554,7 @@ export const FIREFOX_PREF_REASONS = [
   'default-profile-outside-root',
   'default-profile-unavailable',
   'user-js-unreadable',
+  'user-js-conflict',
   'user-js-symlink',
 ] as const
 

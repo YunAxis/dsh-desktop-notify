@@ -10,7 +10,7 @@
  * injected so the order can be tested without a worker.
  */
 
-import type { AckReport, AckResult, ClickEntry } from '../shared/contract.ts'
+import type { AckReport, AckResult } from '../shared/contract.ts'
 import type { ClickTarget } from '../shared/target.ts'
 import { notificationLink } from './deeplink.ts'
 import { closeNotification } from './notify.ts'
@@ -29,7 +29,7 @@ export interface NotificationClickPort {
 }
 
 /** Entrance recorded for every ack this module sends. */
-const ENTRY: ClickEntry = 'browser-sw'
+const ENTRY = 'browser-sw'
 
 /**
  * How long a click id stays remembered. A notification can only be clicked

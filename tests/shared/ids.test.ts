@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 苏拾柒 and 沐云Mvyvn
 
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import {
   asClickId,
   asDeliveryId,
@@ -18,6 +18,19 @@ const zero = (): number => 0
 const high = (): number => 0.999999
 
 describe('branded ids', () => {
+  it('draws a fresh eight bytes from the runtime for each wire identifier', () => {
+    const fill = vi.fn((values: Uint8Array) => values.fill(42))
+    vi.stubGlobal('crypto', { getRandomValues: fill })
+    try {
+      expect(makePageId()).toBe('p_2a2a2a2a2a2a2a2a')
+      expect(makeDeliveryId()).toBe('d_2a2a2a2a2a2a2a2a')
+      expect(makeClickId()).toBe('c_2a2a2a2a2a2a2a2a')
+      expect(fill).toHaveBeenCalledTimes(3)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
   it('generates fixed-shape ids', () => {
     expect(makePageId(zero)).toBe('p_0000000000000000')
     expect(makeDeliveryId(zero)).toBe('d_0000000000000000')
